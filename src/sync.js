@@ -96,31 +96,48 @@ async function syncCategory(categoryLabel, fetcher, category) {
       }
     }
 
-    // Skip game upsert if nothing user-visible changed (name/publisher/image/
-    // category). All other sync-maintained fields are constant per sync.
+    // Games carry admin-edited copy (name rewrites, sort_order inside picker
+    // groups, instructions in English, input_fields with locked/select
+    // customizations, group_slug). UniPlay sync must NOT clobber those on
+    // every poll — insert full gameData on first-see only; on subsequent
+    // polls update just the "upstream wins" fields (publisher + image_url
+    // + category). Never touch name / sort_order / instructions / input_fields.
     let upsertedGame;
-    const gameChanged = !existingGame
-      || existingGame.name !== gameData.name
-      || (existingGame.publisher || null) !== gameData.publisher
-      || (existingGame.image_url || null) !== gameData.image_url
-      || existingGame.category !== gameData.category;
-
-    if (gameChanged) {
+    if (!existingGame) {
       const { data: g, error: gameErr } = await supabase
         .from("games")
-        .upsert(gameData, { onConflict: "slug", ignoreDuplicates: false })
-        .select("id, created_at")
+        .insert(gameData)
+        .select("id")
         .single();
       if (gameErr) {
-        console.error(`  ✗ Game error (${item.name}):`, gameErr.message);
+        console.error(`  ✗ Game insert error (${item.name}):`, gameErr.message);
         continue;
       }
       upsertedGame = g;
-      const isNewGame = new Date(g.created_at) > new Date(Date.now() - 60000);
-      if (isNewGame) newGames++; else updatedGames++;
+      newGames++;
     } else {
+      const upstreamChanged =
+        (existingGame.publisher || null) !== gameData.publisher ||
+        (existingGame.image_url || null) !== gameData.image_url ||
+        existingGame.category !== gameData.category;
+      if (upstreamChanged) {
+        const { error: gameErr } = await supabase
+          .from("games")
+          .update({
+            publisher: gameData.publisher,
+            image_url: gameData.image_url,
+            category: gameData.category,
+          })
+          .eq("id", existingGame.id);
+        if (gameErr) {
+          console.error(`  ✗ Game update error (${item.name}):`, gameErr.message);
+          continue;
+        }
+        updatedGames++;
+      } else {
+        unchangedGames++;
+      }
       upsertedGame = { id: existingGame.id };
-      unchangedGames++;
     }
     syncedGameIds.add(upsertedGame.id);
 
