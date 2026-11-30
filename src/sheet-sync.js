@@ -10,9 +10,10 @@ import { supabase } from "./supabase.js";
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
 
-// Sheet is a REAL financial book — don't pollute with Midtrans sandbox orders.
-// Hera's Claude-chat explicitly asked to gate on MIDTRANS_IS_PRODUCTION.
-const MIDTRANS_IS_PRODUCTION = (process.env.MIDTRANS_ENV || "sandbox").toLowerCase() === "production";
+// Sheet is a REAL financial book — don't pollute with DOKU sandbox orders.
+// Hera's Claude-chat explicitly asked to gate on *_IS_PRODUCTION. Was
+// MIDTRANS_IS_PRODUCTION / MIDTRANS_ENV before 2026-11-30 payment gateway swap.
+const DOKU_IS_PRODUCTION = (process.env.DOKU_ENV || "sandbox").toLowerCase() === "production";
 
 // ─────────────────────────────────────────────
 // Pull pricelist from Sheet → upsert products
@@ -146,7 +147,7 @@ export async function pullPricelist() {
 // ─────────────────────────────────────────────
 export async function pushOrderToSheet(order) {
   if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) return { success: false };
-  if (!MIDTRANS_IS_PRODUCTION) {
+  if (!DOKU_IS_PRODUCTION) {
     console.log(`📊 Sheet push SKIPPED for ${order.order_code} (sandbox mode — not a real order)`);
     return { success: true, skipped: "sandbox" };
   }
@@ -162,8 +163,8 @@ export async function pushOrderToSheet(order) {
       subtotal_idr: Number(order.subtotal_idr) || 0,
       voucher_discount_idr: Number(order.voucher_discount_idr) || 0,
       total_idr: Number(order.total_idr) || 0,
-      fee_idr: Number(order.fee_idr) || 0, // Midtrans fee kalau ada
-      payment_method: order.payment_method || "midtrans",
+      fee_idr: Number(order.fee_idr) || 0, // DOKU fee per transaksi kalau ada (TODO: fee table dari DOKU)
+      payment_method: order.payment_method || "doku",
       payment_channel: order.payment_channel || null,
       status: order.status || "done",
       paid_at: order.paid_at || order.fulfilled_at || order.created_at,
