@@ -460,6 +460,7 @@ async function handleCommand(msg) {
         `/orders — 5 order terakhir\n` +
         `/pending — order yg butuh action\n` +
         `/status &lt;code&gt; — detail order\n` +
+        `/confirm &lt;code&gt; — approve manual payment (PayPal/Wise) → auto-fulfill\n` +
         `/revenue [day|week|month] — omzet\n\n` +
         `<b>💰 Supplier & Sync</b>\n` +
         `/saldo — saldo UniPlay\n` +
@@ -806,6 +807,35 @@ async function handleCommand(msg) {
     const { data } = await supabase.from("orders").select("*").eq("order_code", code).single();
     if (!data) return await send(`❌ Order <code>${esc(code)}</code> not found`);
     await send(fmtOrder(data));
+    return;
+  }
+
+  // Manual-payment approval. The customer transferred via PayPal or Wise and
+  // sent the receipt to admin; this flips the order from pending_payment to
+  // paid so poller.js picks it up and fulfill.js runs the supplier call.
+  if (text.startsWith("/confirm ")) {
+    const code = text.slice(9).trim();
+    if (!code) return await send("Usage: <code>/confirm &lt;ORDER_CODE&gt;</code>");
+    const { data: ord, error: qErr } = await supabase
+      .from("orders")
+      .select("id, order_code, status, payment_method, total_idr")
+      .eq("order_code", code)
+      .maybeSingle();
+    if (qErr) return await send(`❌ Query failed: ${esc(qErr.message)}`);
+    if (!ord) return await send(`❌ Order <code>${esc(code)}</code> not found`);
+    if (ord.status !== "pending_payment") {
+      return await send(`⚠ Order <code>${esc(code)}</code> status = <b>${ord.status}</b>, bukan pending_payment. Skip.`);
+    }
+    const { error: uErr } = await supabase
+      .from("orders")
+      .update({ status: "paid", paid_at: new Date().toISOString() })
+      .eq("id", ord.id);
+    if (uErr) return await send(`❌ Update failed: ${esc(uErr.message)}`);
+    await send(
+      `✅ Order <b>${esc(code)}</b> → <b>paid</b>\n` +
+        `Method: ${ord.payment_method} · ${fmtIDR(ord.total_idr)}\n` +
+        `Auto-fulfill triggered.`,
+    );
     return;
   }
 }
