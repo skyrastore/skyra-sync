@@ -121,6 +121,13 @@ function fmtOrder(o) {
   const originalMethod = meta.method && meta.method !== o.payment_method
     ? ` <i>(originally ${esc(meta.method)})</i>`
     : "";
+  // DOKU customer-picked channel: shown on its own line below the method
+  // because the admin wants to know the actual bank/wallet at a glance
+  // ("VA BCA") not just "QRIS / E-Wallet / Bank". Admin fee mirrors the
+  // settlement expectation so Hera can reconcile against the dashboard.
+  const channelLine = o.doku_channel
+    ? `\n   └ ${esc(String(o.doku_channel).replace(/_/g, " "))}${o.admin_fee_idr ? ` · fee ${fmtIDR(o.admin_fee_idr)}` : ""}`
+    : "";
 
   return (
     `${statusEmoji} <b>${esc(o.order_code)}</b> · <i>${esc(o.status)}</i>\n` +
@@ -129,7 +136,7 @@ function fmtOrder(o) {
     `💎 ${esc(o.product_name)}${qtyLine}\n` +
     `💰 ${fmtIDR(o.total_idr)}` +
     (o.voucher_code ? ` <i>(voucher ${esc(o.voucher_code)} -${fmtIDR(o.voucher_discount_idr)})</i>` : "") +
-    `\n💱 ${pmLabel}${metaSuffix}${originalMethod}\n` +
+    `\n💱 ${pmLabel}${metaSuffix}${originalMethod}${channelLine}\n` +
     `${contactLines || "(no contact)"}\n` +
     (custom ? `\n<b>Data Akun:</b>\n${custom}\n` : "") +
     (o.notes ? `\n📝 <i>${esc(o.notes)}</i>\n` : "") +
