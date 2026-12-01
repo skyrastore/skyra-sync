@@ -101,6 +101,27 @@ function fmtOrder(o) {
     o.email ? `📧 ${esc(o.email)}` : null,
   ].filter(Boolean).join("\n");
 
+  // Payment method line. Appears on every notification so admin can tell at
+  // a glance whether the order was paid via QRIS (DOKU), wallet, or needs
+  // manual confirmation (PayPal/Wise). For PayPal we append the USD figure
+  // from payment_meta so admin can cross-check the receipt amount without
+  // opening the order page.
+  const pmMap = {
+    doku: "💳 QRIS / E-Wallet / Bank",
+    wallet: "👛 Wallet",
+    paypal: "🌐 PayPal",
+    wise: "🏦 Wise / bank transfer",
+    manual: "✋ Manual (confirmed)",
+  };
+  const pmLabel = pmMap[o.payment_method] || o.payment_method || "(unknown)";
+  const meta = o.payment_meta || {};
+  const metaSuffix = o.payment_method === "paypal" && meta.usd_total
+    ? ` · $${Number(meta.usd_total).toFixed(2)}`
+    : "";
+  const originalMethod = meta.method && meta.method !== o.payment_method
+    ? ` <i>(originally ${esc(meta.method)})</i>`
+    : "";
+
   return (
     `${statusEmoji} <b>${esc(o.order_code)}</b> · <i>${esc(o.status)}</i>\n` +
     `━━━━━━━━━━━━━━━\n` +
@@ -108,7 +129,8 @@ function fmtOrder(o) {
     `💎 ${esc(o.product_name)}${qtyLine}\n` +
     `💰 ${fmtIDR(o.total_idr)}` +
     (o.voucher_code ? ` <i>(voucher ${esc(o.voucher_code)} -${fmtIDR(o.voucher_discount_idr)})</i>` : "") +
-    `\n${contactLines || "(no contact)"}\n` +
+    `\n💱 ${pmLabel}${metaSuffix}${originalMethod}\n` +
+    `${contactLines || "(no contact)"}\n` +
     (custom ? `\n<b>Data Akun:</b>\n${custom}\n` : "") +
     (o.notes ? `\n📝 <i>${esc(o.notes)}</i>\n` : "") +
     `\n📦 supplier: <code>${esc(o.supplier)}</code>` +
