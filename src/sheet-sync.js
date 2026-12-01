@@ -117,17 +117,29 @@ export async function pullPricelist() {
     }
   }
 
-  // Mark manual products that disappeared from Sheet as unavailable
+  // Mark manual products that disappeared from Sheet as unavailable.
+  // Scoped to games that THIS sync actually touched — a game whose slug
+  // appeared in `items` is being managed by the Sheet, so any of its
+  // manual products not in the sheet are stale. Games that aren't in the
+  // sheet at all (e.g. app-netflix, app-canva-pro, app-capcut-pro inserted
+  // straight into Supabase) stay untouched here; deactivating them would
+  // silently kill newly-added catalog the moment /pullsheet runs.
   const seenSkus = new Set(items.map((i) => i.supplier_sku));
-  const { data: allManual } = await supabase
-    .from("products")
-    .select("id, supplier_sku")
-    .eq("supplier", "manual");
+  const syncedGameIds = new Set(
+    items.map((i) => gameBySlug.get(i.game_slug)).filter(Boolean),
+  );
   let deactivated = 0;
-  for (const p of allManual || []) {
-    if (!seenSkus.has(p.supplier_sku)) {
-      await supabase.from("products").update({ is_available: false }).eq("id", p.id);
-      deactivated++;
+  if (syncedGameIds.size > 0) {
+    const { data: allManual } = await supabase
+      .from("products")
+      .select("id, supplier_sku, game_id")
+      .eq("supplier", "manual")
+      .in("game_id", [...syncedGameIds]);
+    for (const p of allManual || []) {
+      if (!seenSkus.has(p.supplier_sku)) {
+        await supabase.from("products").update({ is_available: false }).eq("id", p.id);
+        deactivated++;
+      }
     }
   }
 
