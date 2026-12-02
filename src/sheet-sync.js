@@ -63,16 +63,27 @@ export async function pullPricelist() {
   let unchanged = 0;
 
   // Games whose is_available is owned by the LPH Apps Script
-  // (recomputeManualStock → set_product_available RPC). sheet-sync must not
-  // write is_available for these or every /pullsheet would stomp a saldo-
-  // driven NO back to YES before the next hourly check restored it.
-  // Status-override from the Sheet (NONAKTIF / PRE-ORDER) still reaches the
-  // DB through the same Apps Script path, so nothing is lost here.
+  // (recomputeManualStock / STOK APP PREMIUM → set_product_available RPC).
+  // sheet-sync must not write is_available for these, otherwise every
+  // /pullsheet would stomp a saldo-driven or stock-driven NO back to YES
+  // before the next hourly check restored it. Status override from the
+  // Sheet (NONAKTIF / PRE-ORDER / STOK ≤ 0) still reaches the DB through
+  // the same Apps Script path.
+  //
+  // Two groups land here for the same reason (field is owned elsewhere):
+  //   1. Saldo-driven: iTunes / Xbox / Gifter balance vs USD per item.
+  //   2. Manual stock count: 13 app-premium SKUs with a per-paket STOK ✏️
+  //      column in the STOK APP PREMIUM tab.
   const SALDO_DRIVEN_GAMES = new Set([
+    // Saldo-driven (iTunes / Xbox / Gifter)
     "sky-via-login",
     "sky-via-gift",
     "roblox-login",
     "heartopia",
+    // Manual stock count (STOK APP PREMIUM tab)
+    "app-canva-pro",
+    "app-capcut-pro",
+    "app-netflix",
   ]);
 
   for (const item of items) {
