@@ -84,6 +84,7 @@ export async function pullPricelist() {
     "app-canva-pro",
     "app-capcut-pro",
     "app-netflix",
+    "app-alight-motion",
   ]);
 
   for (const item of items) {
