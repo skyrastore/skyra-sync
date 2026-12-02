@@ -9,10 +9,6 @@ import { supabase } from "./supabase.js";
 
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
-// Separate token: gates the STOK MANUAL OTOMATIS recompute route in
-// SYNC WEB.gs so random callers can't force a stock sync. Same string as
-// the Apps Script Script Property + Supabase private.app_secrets row.
-const SHEET_ADMIN_TOKEN = process.env.SHEET_ADMIN_TOKEN;
 
 // Sheet is a REAL financial book — don't pollute with DOKU sandbox orders.
 // Hera's Claude-chat explicitly asked to gate on *_IS_PRODUCTION. Was
@@ -195,29 +191,51 @@ export async function pullPricelist() {
 
 // ─────────────────────────────────────────────
 // Fire-and-forget: tell SYNC WEB.gs to recompute manual stock right now,
-// bypassing the hourly cron. Used after /pullsheet (saldo cells may have
-// changed) and after an order flips to DONE (saldo / stock_qty went down).
-// Returns quickly — doesn't block the caller on a slow Apps Script run.
+// bypassing the hourly cron. Called after pushOrderToSheet succeeds with
+// status 'done' and after pullPricelist completes — so saldo/stock-driven
+// games reflect decrements within seconds instead of up to an hour.
 //
-// Silently skipped when:
-//   - APPS_SCRIPT_URL or SHEET_ADMIN_TOKEN env isn't set (misconfig)
-//   - DOKU is in sandbox mode (sandbox orders should never move real stock)
-//   - The fetch itself times out (10s)
+// Contract agreed with CCH:
+//   POST APPS_SCRIPT_URL
+//   body: {action: "recompute_stock", key: APPS_SCRIPT_SECRET, source: "..."}
+//   → {success: true|false, message: "..."}
+//   success=false when another recompute is already running (safe to retry).
+//
+// 30-second debounce prevents hammering when orders arrive back-to-back;
+// recompute itself takes 5–15s on the Apps Script side so one call covers
+// everything flipped in that window.
 // ─────────────────────────────────────────────
+let lastRecomputePokeTs = 0;
+const RECOMPUTE_POKE_DEBOUNCE_MS = 30_000;
+
 export async function pokeStockRecompute(source) {
-  if (!APPS_SCRIPT_URL || !SHEET_ADMIN_TOKEN) return;
+  if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) return;
   if (!DOKU_IS_PRODUCTION) return;
-  const url = `${APPS_SCRIPT_URL}?aksi=stok&token=${encodeURIComponent(SHEET_ADMIN_TOKEN)}&src=${encodeURIComponent(source)}`;
+  const now = Date.now();
+  if (now - lastRecomputePokeTs < RECOMPUTE_POKE_DEBOUNCE_MS) {
+    console.log(`📦 stock-recompute debounced (${source})`);
+    return;
+  }
+  lastRecomputePokeTs = now;
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
-    const res = await fetch(url, { method: "GET", redirect: "follow", signal: controller.signal });
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    const res = await fetch(APPS_SCRIPT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "recompute_stock", key: APPS_SCRIPT_SECRET, source }),
+      redirect: "follow",
+      signal: controller.signal,
+    });
     clearTimeout(timer);
-    if (!res.ok) {
-      console.warn(`stock-recompute poke HTTP ${res.status} (${source})`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.success === false) {
+      console.warn(`📦 stock-recompute poke not-ok (${source}):`, data?.message || `HTTP ${res.status}`);
+    } else {
+      console.log(`📦 stock-recompute poked (${source}): ${data.message || "ok"}`);
     }
   } catch (e) {
-    console.warn(`stock-recompute poke failed (${source}):`, e?.message || e);
+    console.warn(`📦 stock-recompute poke failed (${source}):`, e?.message || e);
   }
 }
 
