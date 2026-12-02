@@ -42,10 +42,15 @@ export async function pullPricelist() {
   const items = data.items || [];
   if (!items.length) return { success: true, inserted: 0, updated: 0 };
 
-  // Fetch all games we need in one query
+  // Fetch all games we need in one query, including stock_mode so we can
+  // honour the owner's sheet-driven game management: a slug's stock_mode
+  // decides whether sheet-sync may write is_available for it or must leave
+  // that column alone (Apps Script owns it for saldo_driven / stock_qty,
+  // uniplay sync owns it for uniplay).
   const slugs = [...new Set(items.map((i) => i.game_slug))];
-  const { data: games } = await supabase.from("games").select("id, slug").in("slug", slugs);
+  const { data: games } = await supabase.from("games").select("id, slug, stock_mode").in("slug", slugs);
   const gameBySlug = new Map((games || []).map((g) => [g.slug, g.id]));
+  const stockModeBySlug = new Map((games || []).map((g) => [g.slug, g.stock_mode]));
 
   // Pre-fetch current state of every sku we might touch so we can skip no-op
   // writes. Cutting ~90% of upsert calls here is the quickest way to stop
@@ -62,30 +67,20 @@ export async function pullPricelist() {
   let skipped = 0;
   let unchanged = 0;
 
-  // Games whose is_available is owned by the LPH Apps Script
-  // (recomputeManualStock / STOK APP PREMIUM → set_product_available RPC).
-  // sheet-sync must not write is_available for these, otherwise every
-  // /pullsheet would stomp a saldo-driven or stock-driven NO back to YES
-  // before the next hourly check restored it. Status override from the
-  // Sheet (NONAKTIF / PRE-ORDER / STOK ≤ 0) still reaches the DB through
-  // the same Apps Script path.
+  // Which slugs' is_available is owned by someone other than sheet-sync.
+  // Sourced from games.stock_mode now that the owner manages the catalog
+  // from the sheet — one less place to edit when she adds a new app
+  // premium / saldo-driven game.
   //
-  // Two groups land here for the same reason (field is owned elsewhere):
-  //   1. Saldo-driven: iTunes / Xbox / Gifter balance vs USD per item.
-  //   2. Manual stock count: 13 app-premium SKUs with a per-paket STOK ✏️
-  //      column in the STOK APP PREMIUM tab.
-  const SALDO_DRIVEN_GAMES = new Set([
-    // Saldo-driven (iTunes / Xbox / Gifter)
-    "sky-via-login",
-    "sky-via-gift",
-    "roblox-login",
-    "heartopia",
-    // Manual stock count (STOK APP PREMIUM tab)
-    "app-canva-pro",
-    "app-capcut-pro",
-    "app-netflix",
-    "app-alight-motion",
-  ]);
+  //   saldo_driven : Apps Script recompute from iTunes/Xbox/Gifter balance
+  //   stock_qty    : Apps Script recompute from per-SKU STOK ✏️ count
+  //   uniplay      : UniPlay sync owns the field
+  //
+  // Writing is_available here for any of them would stomp a NO back to YES
+  // between hourly recomputes and let out-of-stock items be bought.
+  const EXTERNAL_IS_AVAILABLE_MODES = new Set(["saldo_driven", "stock_qty", "uniplay"]);
+  const isExternallyManaged = (slug) =>
+    EXTERNAL_IS_AVAILABLE_MODES.has(stockModeBySlug.get(slug));
 
   for (const item of items) {
     const game_id = gameBySlug.get(item.game_slug);
@@ -94,7 +89,7 @@ export async function pullPricelist() {
       continue;
     }
 
-    const isSaldoDriven = SALDO_DRIVEN_GAMES.has(item.game_slug);
+    const isSaldoDriven = isExternallyManaged(item.game_slug);
     const next = {
       game_id,
       name: item.name,
@@ -153,15 +148,14 @@ export async function pullPricelist() {
   }
 
   // Mark manual products that disappeared from Sheet as unavailable.
-  // Scoped to games that THIS sync actually touched AND aren't saldo-driven:
-  // a game whose slug is in `items` AND NOT in SALDO_DRIVEN_GAMES is being
-  // managed by the Sheet, so any of its manual products not in the sheet are
-  // stale. Saldo-driven games have is_available owned exclusively by the
-  // Apps Script stock recompute — we must not deactivate here either.
+  // Scoped to games that THIS sync actually touched AND whose is_available
+  // is sheet-owned (stock_mode='unlimited'). Externally-managed games
+  // (saldo_driven / stock_qty / uniplay) keep their is_available untouched
+  // here so an hourly recompute's NO never flips back to YES.
   const seenSkus = new Set(items.map((i) => i.supplier_sku));
   const syncedGameIds = new Set(
     items
-      .filter((i) => !SALDO_DRIVEN_GAMES.has(i.game_slug))
+      .filter((i) => !isExternallyManaged(i.game_slug))
       .map((i) => gameBySlug.get(i.game_slug))
       .filter(Boolean),
   );
