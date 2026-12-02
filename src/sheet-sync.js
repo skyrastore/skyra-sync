@@ -210,7 +210,11 @@ const RECOMPUTE_POKE_DEBOUNCE_MS = 30_000;
 
 export async function pokeStockRecompute(source) {
   if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) return;
-  if (!DOKU_IS_PRODUCTION) return;
+  // Intentionally NOT gating on DOKU_IS_PRODUCTION: the trigger already
+  // decremented products.stock_qty in the DB regardless of DOKU env, so
+  // the sheet MUST follow to stay consistent. pushOrderToSheet keeps its
+  // sandbox guard because ORDER WEB is a financial book; stock is
+  // operational and always needs to track the DB.
   const now = Date.now();
   if (now - lastRecomputePokeTs < RECOMPUTE_POKE_DEBOUNCE_MS) {
     console.log(`📦 stock-recompute debounced (${source})`);
