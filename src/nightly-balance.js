@@ -46,16 +46,23 @@ export function clearBalanceWait() {
 }
 
 // Parses a free-text multiline reply. Format per line (pipes or commas ok):
-//   <nama_gifter> | <saldo_usd> | <saldo_login_idr_or_dash> | <saldo_roblox_idr_or_dash>
-// First column that matches a known special line
-//   login | <idr>     → writes to HEARTOPIA LOGIN!M15
-//   roblox | <idr>    → writes to ROBLOX LOGIN!K16
+//   <KODE_gifter> | <saldo_usd>
+// Plus two special rows for the non-gifter balances:
+//   login  | <usd>   → writes to HEARTOPIA LOGIN!M15  (iTunes/Xbox USD)
+//   roblox | <usd>   → writes to ROBLOX LOGIN!K16     (iTunes/Xbox USD)
+//
+// Everything is USD per CCH spec v2 — M15/K16 cells store the iTunes balance
+// that pays for login/roblox purchases, not the IDR amount owner paid for it.
 // Dashes or empty = skip that cell.
+//
+// Gifter KODE must match sheet GIFTER col A exactly (NAT, RASKY, SELRA,
+// SELRA 1, SELRA 2, VOLTA, VEVE) — case-insensitive upstream; we just ship
+// whatever the owner typed and CCH's handler does the match.
 export function parseBalanceReply(text) {
   if (!text || typeof text !== "string") return null;
   const gifters = [];
-  let loginIdr = null;
-  let robloxIdr = null;
+  let loginUsd = null;
+  let robloxUsd = null;
 
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   for (const line of lines) {
@@ -66,30 +73,24 @@ export function parseBalanceReply(text) {
 
     if (first === "login" || first === "heartopia" || first === "heartopia login") {
       const v = parseAmount(parts[1]);
-      if (v !== null) loginIdr = v;
+      if (v !== null) loginUsd = v;
       continue;
     }
     if (first === "roblox" || first === "roblox login") {
       const v = parseAmount(parts[1]);
-      if (v !== null) robloxIdr = v;
+      if (v !== null) robloxUsd = v;
       continue;
     }
 
-    // Gifter row. columns: name | usd | login_idr | roblox_idr
+    // Gifter row: <KODE> | <saldo_usd>. Extra columns silently ignored —
+    // CCH's handler only reads gifters[].saldo_usd anyway.
     const usd = parseAmount(parts[1]);
     if (usd === null) continue;
-    gifters.push({
-      name: parts[0],
-      saldo_usd: usd,
-      // Optional per-gifter extra balances — ignored by CCH's E-column writer
-      // but kept on the wire so a future expansion doesn't need a new format.
-      saldo_login_idr: parts[2] ? parseAmount(parts[2]) : null,
-      saldo_roblox_idr: parts[3] ? parseAmount(parts[3]) : null,
-    });
+    gifters.push({ name: parts[0], saldo_usd: usd });
   }
 
-  if (!gifters.length && loginIdr === null && robloxIdr === null) return null;
-  return { gifters, login_idr: loginIdr, roblox_idr: robloxIdr };
+  if (!gifters.length && loginUsd === null && robloxUsd === null) return null;
+  return { gifters, login_usd: loginUsd, roblox_usd: robloxUsd };
 }
 
 function parseAmount(raw) {
@@ -108,8 +109,8 @@ export async function postBalanceUpdate(payload) {
     action: "update_real_balance",
     key: APPS_SCRIPT_SECRET,
     gifters: payload.gifters,
-    login_idr: payload.login_idr,
-    roblox_idr: payload.roblox_idr,
+    login_usd: payload.login_usd,
+    roblox_usd: payload.roblox_usd,
     checked_at: new Date().toISOString(),
   };
   try {

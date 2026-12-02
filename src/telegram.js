@@ -650,16 +650,17 @@ async function sendBalancePrompt() {
   await send(
     `🌙 <b>Saldo real malam ini yuk 💰</b>\n\n` +
       `<b>Reply format</b> (1 baris per gifter, pakai | atau koma):\n` +
-      `<code>nama_gifter | saldo_usd | login_idr | roblox_idr</code>\n\n` +
-      `Dash (<code>-</code>) kalau gifter itu ga handle login/roblox.\n` +
-      `Tambahin 2 baris khusus (ga per-gifter):\n` +
-      `<code>login | &lt;idr&gt;</code> → HEARTOPIA LOGIN M15\n` +
-      `<code>roblox | &lt;idr&gt;</code> → ROBLOX LOGIN K16\n\n` +
+      `<code>KODE_gifter | saldo_usd</code>\n\n` +
+      `KODE = NAT, RASKY, SELRA, SELRA 1, SELRA 2, VOLTA, VEVE (case-insensitive).\n\n` +
+      `Tambahin 2 baris khusus (saldo iTunes/Xbox buat login & roblox, SATUAN USD):\n` +
+      `<code>login | &lt;usd&gt;</code> → HEARTOPIA LOGIN M15\n` +
+      `<code>roblox | &lt;usd&gt;</code> → ROBLOX LOGIN K16\n\n` +
       `<b>Contoh:</b>\n` +
-      `<code>hera | 42.50 | - | -\n` +
-      `seina | 18.00 | - | -\n` +
-      `login | 850000\n` +
-      `roblox | 250000</code>\n\n` +
+      `<code>NAT | 42.50\n` +
+      `RASKY | 18.00\n` +
+      `SELRA | 60.00\n` +
+      `login | 55.00\n` +
+      `roblox | 12.00</code>\n\n` +
       `<i>Reply sampai 2 jam ke depan, nanti bot bales selisih per gifter.</i>`,
   );
 }
@@ -696,24 +697,29 @@ async function processBalanceReply(text) {
     return `   • ${esc(g.name)}: selisih ${sign}$${diff.toFixed(2)}${flag}`;
   });
 
-  const loginBit = parsed.login_idr !== null && parsed.login_idr !== undefined
-    ? `\n🧾 Login: Rp ${Number(parsed.login_idr).toLocaleString("id-ID")}` +
-      (d.login_selisih_idr !== undefined
-        ? ` (selisih ${d.login_selisih_idr >= 0 ? "+" : ""}Rp ${Number(d.login_selisih_idr).toLocaleString("id-ID")})`
+  const loginBit = parsed.login_usd !== null && parsed.login_usd !== undefined
+    ? `\n🧾 Login: $${Number(parsed.login_usd).toFixed(2)}` +
+      (d.login_selisih_usd !== undefined
+        ? ` (selisih ${d.login_selisih_usd >= 0 ? "+" : ""}$${Number(d.login_selisih_usd).toFixed(2)})`
         : "")
     : "";
-  const robloxBit = parsed.roblox_idr !== null && parsed.roblox_idr !== undefined
-    ? `\n🎮 Roblox: Rp ${Number(parsed.roblox_idr).toLocaleString("id-ID")}` +
-      (d.roblox_selisih_idr !== undefined
-        ? ` (selisih ${d.roblox_selisih_idr >= 0 ? "+" : ""}Rp ${Number(d.roblox_selisih_idr).toLocaleString("id-ID")})`
+  const robloxBit = parsed.roblox_usd !== null && parsed.roblox_usd !== undefined
+    ? `\n🎮 Roblox: $${Number(parsed.roblox_usd).toFixed(2)}` +
+      (d.roblox_selisih_usd !== undefined
+        ? ` (selisih ${d.roblox_selisih_usd >= 0 ? "+" : ""}$${Number(d.roblox_selisih_usd).toFixed(2)})`
         : "")
+    : "";
+
+  const warnings = Array.isArray(d.warnings) && d.warnings.length
+    ? `\n\n⚠️ Warnings:\n${d.warnings.map((w) => `   • ${esc(w)}`).join("\n")}`
     : "";
 
   await send(
     `✅ <b>Saldo real tercatat</b>\n\n` +
       (lines.length ? lines.join("\n") : "   (tidak ada gifter)") +
       loginBit +
-      robloxBit,
+      robloxBit +
+      warnings,
   );
   clearBalanceWait();
 }
@@ -1070,6 +1076,28 @@ async function handleCommand(msg) {
   if (text === "/saldocek" || text === "/saldo_cek") {
     await sendBalancePrompt();
     markBalanceSent();
+    return;
+  }
+
+  // Debug: dump the raw ?action=gifters response so owner can forward it
+  // to CCH and confirm whether rate_idr is present per gifter (needed by
+  // the marketplace auto-pick). Temporary — remove once the shape is
+  // verified in the wild.
+  if (text === "/gifters_debug") {
+    const res = await fetchGifters();
+    if (!res) {
+      await send("❌ fetchGifters returned null (check APPS_SCRIPT env)");
+      return;
+    }
+    const sample = (res.gifters || []).slice(0, 3);
+    await send(
+      `🔍 <b>?action=gifters</b>\n` +
+      `count: ${res.count ?? (res.gifters?.length ?? "?")}\n` +
+      `fetched_at: ${esc(res.fetched_at || "?")}\n\n` +
+      `<b>First 3 gifters (full keys):</b>\n` +
+      `<pre>${esc(JSON.stringify(sample, null, 2))}</pre>\n\n` +
+      `Cek apakah <b>rate_idr</b> ada di tiap row. Kalau ga ada → kabari CCH tambahin dari LPH GIFTER!E "RATE AKTIF".`
+    );
     return;
   }
 
