@@ -19,6 +19,14 @@ const inflight = new Set();
 // Remember which have already been notified so we don't re-notify every tick.
 const manualNotified = new Set();
 
+// Same idea for pending_payment notifications. Without this, a slow Telegram
+// API call (>POLL_INTERVAL_MS) lets setInterval fire the next tick while the
+// first tick's notifyNewOrder is still awaiting — lastSeenCreatedAt hasn't
+// been bumped yet, so the second tick re-fetches the same row and sends a
+// duplicate "ORDER BARU" card to the admin (Hera reported this on
+// SKY-20261202-39BE9E: two identical cards, same second).
+const pendingNotified = new Set();
+
 // Track last notification cutoff so we don't re-announce old orders on restart
 let lastSeenCreatedAt = new Date().toISOString();
 
@@ -38,12 +46,19 @@ async function pollNewPendingOrders() {
   if (!data?.length) return;
 
   for (const order of data) {
+    if (pendingNotified.has(order.id)) continue;
+    // Claim BEFORE await so an overlapping tick sees the id and skips.
+    pendingNotified.add(order.id);
+
     try {
       await notifyNewOrder(order);
+      if (order.created_at > lastSeenCreatedAt) lastSeenCreatedAt = order.created_at;
     } catch (e) {
       console.error("notifyNewOrder error:", e);
+      // Release so the next tick retries — admin shouldn't miss an order
+      // because of one transient Telegram timeout.
+      pendingNotified.delete(order.id);
     }
-    if (order.created_at > lastSeenCreatedAt) lastSeenCreatedAt = order.created_at;
   }
 }
 
