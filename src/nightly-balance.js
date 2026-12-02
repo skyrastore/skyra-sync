@@ -95,7 +95,12 @@ export function parseBalanceReply(text) {
 
 function parseAmount(raw) {
   if (!raw) return null;
-  const cleaned = String(raw).replace(/[rRpP$\s]/g, "").replace(/\./g, "").replace(",", ".");
+  // Strip currency symbols (Rp, $), whitespace, and thousands commas.
+  // The dot stays — it's the decimal separator in the USD values this parser
+  // receives ("150.94", "36.20"). Earlier version stripped dots under the
+  // assumption of Indonesian thousands format ("150.000") and multiplied every
+  // USD input by 100 before shipping it to the sheet.
+  const cleaned = String(raw).replace(/[rRpP$\s,]/g, "");
   if (cleaned === "" || cleaned === "-") return null;
   const n = Number(cleaned);
   return Number.isFinite(n) ? n : null;
