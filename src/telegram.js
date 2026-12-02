@@ -10,7 +10,7 @@
 import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { getSaldo } from "./uniplay.js";
-import { pushOrderToSheet, pullPricelist, fetchGifters } from "./sheet-sync.js";
+import { pushOrderToSheet, pullPricelist, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
@@ -420,6 +420,7 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Marked DONE ✅");
       await notifyFulfilled(order);
       await pushOrderToSheet(order); // manual done → ORDER WEB
+      pokeStockRecompute(`telegram:done:${order.order_code}`).catch(() => {});
     } else {
       await answerCallback(cb.id, "Can't mark done (status ga match)");
     }
@@ -445,6 +446,7 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, `Gifter ${gifterName} ✓`);
       await notifyFulfilled(order);
       await pushOrderToSheet(order);
+      pokeStockRecompute(`telegram:gift-done:${order.order_code}`).catch(() => {});
     } else {
       await answerCallback(cb.id, "Can't mark done (status ga match)");
     }

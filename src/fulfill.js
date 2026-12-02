@@ -7,6 +7,7 @@
 
 import { supabase } from "./supabase.js";
 import { inquiryPayment, confirmPayment, checkOrder, getDTU, getVoucher, getPPOB } from "./uniplay.js";
+import { pokeStockRecompute } from "./sheet-sync.js";
 
 const PINCODE = process.env.UNIPLAY_PINCODE;
 
@@ -261,6 +262,11 @@ async function fulfillUniPlay(order) {
     .eq("id", order.id);
 
   await appendLog(order.id, { action: "fulfilled", uniplayOrderId });
+
+  // Fire-and-forget: saldo/stock-driven games need an instant recompute
+  // after an order consumes resource, otherwise the next hourly tick could
+  // leave an out-of-stock item buyable for up to ~60 minutes.
+  pokeStockRecompute(`fulfill:done:${order.order_code}`).catch(() => {});
 
   return {
     success: true,

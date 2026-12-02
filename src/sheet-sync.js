@@ -9,6 +9,10 @@ import { supabase } from "./supabase.js";
 
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
+// Separate token: gates the STOK MANUAL OTOMATIS recompute route in
+// SYNC WEB.gs so random callers can't force a stock sync. Same string as
+// the Apps Script Script Property + Supabase private.app_secrets row.
+const SHEET_ADMIN_TOKEN = process.env.SHEET_ADMIN_TOKEN;
 
 // Sheet is a REAL financial book — don't pollute with DOKU sandbox orders.
 // Hera's Claude-chat explicitly asked to gate on *_IS_PRODUCTION. Was
@@ -180,7 +184,41 @@ export async function pullPricelist() {
   }
 
   console.log(`📊 Sheet pull: ${upserted} upserted, ${unchanged} unchanged, ${skipped} skipped, ${deactivated} deactivated`);
+
+  // Nudge SYNC WEB.gs to re-run STOK MANUAL OTOMATIS so saldo-driven /
+  // stock-driven games pick up any price/qty changes we just pulled. Fire
+  // and forget — the hourly cron still covers us if this call fails.
+  pokeStockRecompute("sheet-sync:pull").catch(() => {});
+
   return { success: true, upserted, unchanged, skipped, deactivated };
+}
+
+// ─────────────────────────────────────────────
+// Fire-and-forget: tell SYNC WEB.gs to recompute manual stock right now,
+// bypassing the hourly cron. Used after /pullsheet (saldo cells may have
+// changed) and after an order flips to DONE (saldo / stock_qty went down).
+// Returns quickly — doesn't block the caller on a slow Apps Script run.
+//
+// Silently skipped when:
+//   - APPS_SCRIPT_URL or SHEET_ADMIN_TOKEN env isn't set (misconfig)
+//   - DOKU is in sandbox mode (sandbox orders should never move real stock)
+//   - The fetch itself times out (10s)
+// ─────────────────────────────────────────────
+export async function pokeStockRecompute(source) {
+  if (!APPS_SCRIPT_URL || !SHEET_ADMIN_TOKEN) return;
+  if (!DOKU_IS_PRODUCTION) return;
+  const url = `${APPS_SCRIPT_URL}?aksi=stok&token=${encodeURIComponent(SHEET_ADMIN_TOKEN)}&src=${encodeURIComponent(source)}`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    const res = await fetch(url, { method: "GET", redirect: "follow", signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) {
+      console.warn(`stock-recompute poke HTTP ${res.status} (${source})`);
+    }
+  } catch (e) {
+    console.warn(`stock-recompute poke failed (${source}):`, e?.message || e);
+  }
 }
 
 // ─────────────────────────────────────────────
