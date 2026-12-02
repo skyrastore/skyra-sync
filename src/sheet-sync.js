@@ -275,6 +275,12 @@ export async function pushOrderToSheet(order) {
       // Hanya untuk sky-via-gift — admin pilih gifter saat mark done via Telegram.
       // Apps Script menulis ini ke ORDER WEB kolom T (GIFTER).
       gifter_code: order.custom_data?.gifter_code || null,
+      // Sky-via-gift schedule — ISO timestamps written to the ORDER WEB sheet
+      // so admin can see "estimasi kirim" alongside the row. CCH needs to add
+      // FRIEND_ADDED_AT + SCHEDULED_SEND_AT columns (after T/GIFTER) and the
+      // upsert_order handler needs to write them. Null for non-gift orders.
+      friend_added_at: order.friend_added_at || null,
+      scheduled_send_at: order.scheduled_send_at || null,
     },
   };
 

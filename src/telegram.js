@@ -11,6 +11,14 @@ import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { getSaldo } from "./uniplay.js";
 import { pushOrderToSheet, pullPricelist, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
+import {
+  isAwaitingBalance,
+  markBalanceSent,
+  clearBalanceWait,
+  parseBalanceReply,
+  postBalanceUpdate,
+  startNightlyBalance,
+} from "./nightly-balance.js";
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
@@ -140,9 +148,30 @@ function fmtOrder(o) {
     `${contactLines || "(no contact)"}\n` +
     (custom ? `\n<b>Data Akun:</b>\n${custom}\n` : "") +
     (o.notes ? `\n📝 <i>${esc(o.notes)}</i>\n` : "") +
+    // Gift schedule: shown only for sky-via-gift so other orders stay clean.
+    // Three states per the auto-pick spec — "waiting friend add", "sent in Xh",
+    // "ready to send now" (preselect fast path).
+    (o.game_slug === "sky-via-gift" && o.scheduled_send_at
+      ? `\n⏰ jadwal kirim: <code>${esc(fmtJakarta(o.scheduled_send_at))}</code>`
+      : "") +
+    (o.game_slug === "sky-via-gift" && !o.scheduled_send_at && o.custom_data?.gifter_code
+      ? `\n⏰ menunggu friend add (admin tap "Friend Added")`
+      : "") +
     `\n📦 supplier: <code>${esc(o.supplier)}</code>` +
     (o.uniplay_order_id ? `\n🔗 uniplay: <code>${esc(o.uniplay_order_id)}</code>` : "")
   );
+}
+
+// Jakarta-time formatter for human-readable schedule display in Telegram
+// (admin reads these on her phone and expects WIB, not UTC).
+function fmtJakarta(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return d.toLocaleString("id-ID", {
+    weekday: "short", day: "numeric", month: "short",
+    hour: "2-digit", minute: "2-digit",
+    timeZone: "Asia/Jakarta",
+  }) + " WIB";
 }
 
 // ─────────────────────────────────────────────
@@ -201,24 +230,74 @@ export async function notifyNewOrder(order) {
 
 export async function notifyPaid(order) {
   const isManual = order.supplier === "manual" || order.supplier === "lapakgaming";
-  const msg = isManual
-    ? `💰 <b>PAYMENT RECEIVED</b> — perlu fulfillment manual\n\n${fmtOrder(order)}`
-    : `💰 <b>PAYMENT RECEIVED</b> — auto-fulfilling…\n\n${fmtOrder(order)}`;
+  const isSkyGift = order.game_slug === "sky-via-gift";
+  const hasGifter = !!order.custom_data?.gifter_code;
+  const needsFriendAdd =
+    isSkyGift && hasGifter && !order.friend_added_at && !order.custom_data?.friend_preselected;
+  const needsAdminPick = isSkyGift && !hasGifter;
 
-  // Manual orders get action buttons so admin can override status
-  const keyboard = isManual
-    ? {
-        inline_keyboard: [
-          [
-            { text: "▶ Set Processing", callback_data: `set_processing:${order.id}` },
-            { text: "✅ Mark DONE", callback_data: `mark_done:${order.id}` },
-          ],
-          [
-            { text: "❌ Mark FAILED", callback_data: `mark_failed:${order.id}` },
-          ],
+  let msg;
+  if (isSkyGift && needsAdminPick) {
+    msg = `💰 <b>PAYMENT RECEIVED</b> — gift order, admin assign gifter\n\n${fmtOrder(order)}`;
+  } else if (isSkyGift && needsFriendAdd) {
+    msg = `💰 <b>PAYMENT RECEIVED</b> — buyer harus add gifter dulu\n\n${fmtOrder(order)}`;
+  } else if (isSkyGift && order.custom_data?.friend_preselected) {
+    msg = `💰 <b>PAYMENT RECEIVED</b> — buyer sudah berteman, bisa langsung kirim\n\n${fmtOrder(order)}`;
+  } else {
+    msg = isManual
+      ? `💰 <b>PAYMENT RECEIVED</b> — perlu fulfillment manual\n\n${fmtOrder(order)}`
+      : `💰 <b>PAYMENT RECEIVED</b> — auto-fulfilling…\n\n${fmtOrder(order)}`;
+  }
+
+  // Keyboard matrix:
+  //   sky-via-gift + no gifter_code → [Pilih Gifter] [Mark FAILED]
+  //   sky-via-gift + gifter_code + !friend_added_at + !preselected →
+  //                                   [Friend Added] [Mark DONE] [Mark FAILED]
+  //   sky-via-gift + gifter_code + (friend_added_at OR preselected) →
+  //                                   [Mark DONE] [Mark FAILED]
+  //   other manual order            → [Set Processing] [Mark DONE] [Mark FAILED]
+  //   auto-fulfilled (uniplay)      → no keyboard (handled by poller)
+  let keyboard;
+  if (isSkyGift && needsAdminPick) {
+    keyboard = {
+      inline_keyboard: [
+        [{ text: "🎁 Pilih Gifter", callback_data: `assign_gifter:${order.id}` }],
+        [{ text: "❌ Mark FAILED", callback_data: `mark_failed:${order.id}` }],
+      ],
+    };
+  } else if (isSkyGift && needsFriendAdd) {
+    keyboard = {
+      inline_keyboard: [
+        [{ text: "👋 Friend Added (mulai 72h)", callback_data: `friend_added:${order.id}` }],
+        [
+          { text: "✅ Mark DONE", callback_data: `mark_done:${order.id}` },
+          { text: "❌ Mark FAILED", callback_data: `mark_failed:${order.id}` },
         ],
-      }
-    : undefined;
+      ],
+    };
+  } else if (isSkyGift) {
+    // Preselected or friend already added — can send anytime.
+    keyboard = {
+      inline_keyboard: [
+        [
+          { text: "✅ Mark DONE", callback_data: `mark_done:${order.id}` },
+          { text: "❌ Mark FAILED", callback_data: `mark_failed:${order.id}` },
+        ],
+      ],
+    };
+  } else if (isManual) {
+    keyboard = {
+      inline_keyboard: [
+        [
+          { text: "▶ Set Processing", callback_data: `set_processing:${order.id}` },
+          { text: "✅ Mark DONE", callback_data: `mark_done:${order.id}` },
+        ],
+        [{ text: "❌ Mark FAILED", callback_data: `mark_failed:${order.id}` }],
+      ],
+    };
+  } else {
+    keyboard = undefined;
+  }
 
   const mid = orderMessageMap.get(order.id);
   const opts = keyboard ? { reply_markup: keyboard } : {};
@@ -284,6 +363,26 @@ async function showPickGifter(cb, order) {
   if (mid) await editMessage(mid, text, { reply_markup: keyboard });
   else await send(text, { reply_markup: keyboard });
   await answerCallback(cb.id, "Pilih gifter dulu");
+}
+
+// Same picker UI, but the callback is assign_gifter (sets gifter_code WITHOUT
+// marking done). Used for needs_admin_pick=true orders where admin still has
+// to wait for the buyer to send a friend request before the gift can go out.
+async function showAssignGifter(cb, order) {
+  const giftersRes = await fetchGifters();
+  if (!giftersRes?.gifters?.length) {
+    await answerCallback(cb.id, "Gagal fetch gifter list (cek Apps Script)");
+    return;
+  }
+  const buttons = giftersRes.gifters.map((g) => ([
+    { text: `${g.name} — sisa $${g.sisa_usd.toFixed(2)}`, callback_data: `assign_gifter:${order.id}:${g.name}` },
+  ]));
+  const keyboard = { inline_keyboard: buttons };
+  const mid = orderMessageMap.get(order.id) || cb.message?.message_id;
+  const text = `🎁 <b>ASSIGN GIFTER</b>\n\n${fmtOrder(order)}\n\n<i>Buyer akan diminta add friend gifter ini. Pilih yang saldonya cukup.</i>`;
+  if (mid) await editMessage(mid, text, { reply_markup: keyboard });
+  else await send(text, { reply_markup: keyboard });
+  await answerCallback(cb.id, "Pilih gifter untuk di-assign");
 }
 
 // ─────────────────────────────────────────────
@@ -428,7 +527,8 @@ async function handleCallback(cb) {
   }
 
   // Admin pilih gifter untuk sky-via-gift. Simpan ke custom_data.gifter_code
-  // lalu lanjut mark_done (reuse flow).
+  // lalu lanjut mark_done (reuse flow). Dipanggil otomatis dari mark_done
+  // kalau gifter_code belum ada, sebagai fallback.
   if (action === "pick_gifter") {
     const gifterName = extra;
     if (!gifterName) { await answerCallback(cb.id, "Gifter kosong"); return; }
@@ -450,6 +550,69 @@ async function handleCallback(cb) {
     } else {
       await answerCallback(cb.id, "Can't mark done (status ga match)");
     }
+    return;
+  }
+
+  // Assign gifter WITHOUT marking done. Used when checkout's auto-pick
+  // failed (needs_admin_pick=true) — admin picks a gifter at paid stage,
+  // then waits for buyer to add friend, then taps "Friend Added".
+  // Fresh action here so the old pick_gifter stays as the mark-done shortcut.
+  if (action === "assign_gifter") {
+    const gifterName = extra;
+    if (!gifterName) {
+      // No gifter picked yet — show the picker. Fetch latest state so the
+      // list reflects current balances, not checkout-time snapshot.
+      const { data: fresh } = await supabase.from("orders").select("*").eq("id", orderId).single();
+      if (!fresh) { await answerCallback(cb.id, "Order not found"); return; }
+      await showAssignGifter(cb, fresh);
+      return;
+    }
+    const { data: cur } = await supabase.from("orders").select("*").eq("id", orderId).single();
+    if (!cur) { await answerCallback(cb.id, "Order not found"); return; }
+    const newCustom = { ...(cur.custom_data || {}), gifter_code: gifterName, needs_admin_pick: false };
+    const { data: order } = await supabase
+      .from("orders")
+      .update({ custom_data: newCustom })
+      .eq("id", orderId)
+      .select()
+      .single();
+    if (order) {
+      await answerCallback(cb.id, `Gifter ${gifterName} ✓`);
+      // Re-render the paid card so the "Friend Added" button shows up.
+      await notifyPaid(order);
+    } else {
+      await answerCallback(cb.id, "Assign gagal");
+    }
+    return;
+  }
+
+  // Friend request accepted by admin → kick off the 72h countdown.
+  // scheduled_send_at = now + 72h so the status page can show "Estimasi kirim: …".
+  if (action === "friend_added") {
+    const now = new Date();
+    const scheduled = new Date(now.getTime() + 72 * 60 * 60 * 1000);
+    const { data: order } = await supabase
+      .from("orders")
+      .update({
+        friend_added_at: now.toISOString(),
+        scheduled_send_at: scheduled.toISOString(),
+      })
+      .eq("id", orderId)
+      .is("friend_added_at", null)
+      .select()
+      .single();
+    if (!order) {
+      await answerCallback(cb.id, "Sudah di-mark (atau order ga ditemukan)");
+      return;
+    }
+    const schedStr = scheduled.toLocaleString("id-ID", {
+      weekday: "short", day: "numeric", month: "short",
+      hour: "2-digit", minute: "2-digit",
+    });
+    await answerCallback(cb.id, `Jadwal kirim: ${schedStr}`);
+    // Re-render the paid card without the "Friend Added" button — the
+    // next useful action is Mark DONE once the 72h window elapses.
+    await notifyPaid(order);
     return;
   }
 
@@ -480,8 +643,91 @@ async function handleCallback(cb) {
 // ─────────────────────────────────────────────
 // Command handlers
 // ─────────────────────────────────────────────
+// ─────────────────────────────────────────────
+// Nightly balance check — prompt + reply handling
+// ─────────────────────────────────────────────
+async function sendBalancePrompt() {
+  await send(
+    `🌙 <b>Saldo real malam ini yuk 💰</b>\n\n` +
+      `<b>Reply format</b> (1 baris per gifter, pakai | atau koma):\n` +
+      `<code>nama_gifter | saldo_usd | login_idr | roblox_idr</code>\n\n` +
+      `Dash (<code>-</code>) kalau gifter itu ga handle login/roblox.\n` +
+      `Tambahin 2 baris khusus (ga per-gifter):\n` +
+      `<code>login | &lt;idr&gt;</code> → HEARTOPIA LOGIN M15\n` +
+      `<code>roblox | &lt;idr&gt;</code> → ROBLOX LOGIN K16\n\n` +
+      `<b>Contoh:</b>\n` +
+      `<code>hera | 42.50 | - | -\n` +
+      `seina | 18.00 | - | -\n` +
+      `login | 850000\n` +
+      `roblox | 250000</code>\n\n` +
+      `<i>Reply sampai 2 jam ke depan, nanti bot bales selisih per gifter.</i>`,
+  );
+}
+
+async function processBalanceReply(text) {
+  const parsed = parseBalanceReply(text);
+  if (!parsed) {
+    await send(
+      `❌ Format ga kena. Minimal 1 baris <code>nama|usd</code> atau <code>login|idr</code>. Coba lagi.`,
+    );
+    return;
+  }
+
+  const result = await postBalanceUpdate(parsed);
+  if (!result.success) {
+    await send(`❌ Gagal kirim ke sheet: ${esc(result.error || "unknown")}`);
+    return;
+  }
+
+  // Apps Script replies with { gifters: [{name, selisih_usd}], login_selisih_idr, roblox_selisih_idr }
+  // after writing to the sheet. Bot renders the diff so owner sees over/under
+  // at a glance without opening the sheet. Falls back to counts-only if the
+  // handler isn't returning selisih yet (CCH hasn't shipped the richer reply).
+  const d = result.data || {};
+  const giftersOut = Array.isArray(d.gifters) ? d.gifters : parsed.gifters;
+  const lines = giftersOut.map((g) => {
+    const diffRaw = g.selisih_usd ?? g.selisih ?? null;
+    if (diffRaw === null || diffRaw === undefined) {
+      return `   • ${esc(g.name)}: $${Number(g.saldo_usd ?? 0).toFixed(2)} written`;
+    }
+    const diff = Number(diffRaw);
+    const sign = diff > 0 ? "+" : "";
+    const flag = Math.abs(diff) >= 5 ? " ⚠️" : "";
+    return `   • ${esc(g.name)}: selisih ${sign}$${diff.toFixed(2)}${flag}`;
+  });
+
+  const loginBit = parsed.login_idr !== null && parsed.login_idr !== undefined
+    ? `\n🧾 Login: Rp ${Number(parsed.login_idr).toLocaleString("id-ID")}` +
+      (d.login_selisih_idr !== undefined
+        ? ` (selisih ${d.login_selisih_idr >= 0 ? "+" : ""}Rp ${Number(d.login_selisih_idr).toLocaleString("id-ID")})`
+        : "")
+    : "";
+  const robloxBit = parsed.roblox_idr !== null && parsed.roblox_idr !== undefined
+    ? `\n🎮 Roblox: Rp ${Number(parsed.roblox_idr).toLocaleString("id-ID")}` +
+      (d.roblox_selisih_idr !== undefined
+        ? ` (selisih ${d.roblox_selisih_idr >= 0 ? "+" : ""}Rp ${Number(d.roblox_selisih_idr).toLocaleString("id-ID")})`
+        : "")
+    : "";
+
+  await send(
+    `✅ <b>Saldo real tercatat</b>\n\n` +
+      (lines.length ? lines.join("\n") : "   (tidak ada gifter)") +
+      loginBit +
+      robloxBit,
+  );
+  clearBalanceWait();
+}
+
 async function handleCommand(msg) {
   const text = (msg.text || "").trim();
+
+  // Nightly balance reply — intercept BEFORE slash routing so owner's free-text
+  // reply (name|usd|…) doesn't get mistaken for a bad command. Only triggers
+  // when the 22:00 prompt is still within its 2h reply window.
+  if (!text.startsWith("/") && isAwaitingBalance()) {
+    await processBalanceReply(text);
+    return;
+  }
 
   if (text === "/start" || text === "/help") {
     await send(
@@ -495,6 +741,7 @@ async function handleCommand(msg) {
         `/revenue [day|week|month] — omzet\n\n` +
         `<b>💰 Supplier & Sync</b>\n` +
         `/saldo — saldo UniPlay\n` +
+        `/saldocek — mulai cek saldo real malam ini (manual trigger; auto-fire 22:00 WIB)\n` +
         `/pullsheet — sync pricelist dari Sheet\n\n` +
         `<b>👤 User</b>\n` +
         `/user &lt;email&gt; — lookup user\n` +
@@ -816,6 +1063,16 @@ async function handleCommand(msg) {
     return;
   }
 
+  // Fire the nightly balance prompt right now (manual trigger — useful
+  // for testing, or when owner misses the 22:00 ping and wants to update
+  // balances mid-day). markBalanceSent lives inside sendBalancePrompt via
+  // the caller so a /saldocek followed by a reply works the same as the cron.
+  if (text === "/saldocek" || text === "/saldo_cek") {
+    await sendBalancePrompt();
+    markBalanceSent();
+    return;
+  }
+
   if (text === "/pullsheet" || text === "/pull-sheet") {
     await send("⏳ Pulling pricelist dari Sheet…");
     const result = await pullPricelist();
@@ -917,6 +1174,10 @@ export async function startBot() {
   }
   console.log("🤖 Telegram bot started (long polling)");
   await send("🚀 <b>Skyra Worker Online</b> — ready to process orders");
+
+  // Nightly 22:00 WIB balance-check prompt + reply parser. Lives inside the
+  // bot so the same long-poll loop handles the reply (owner just types back).
+  startNightlyBalance(sendBalancePrompt);
 
   // Infinite long-poll loop
   (async function loop() {
