@@ -62,6 +62,19 @@ export async function pullPricelist() {
   let skipped = 0;
   let unchanged = 0;
 
+  // Games whose is_available is owned by the LPH Apps Script
+  // (recomputeManualStock → set_product_available RPC). sheet-sync must not
+  // write is_available for these or every /pullsheet would stomp a saldo-
+  // driven NO back to YES before the next hourly check restored it.
+  // Status-override from the Sheet (NONAKTIF / PRE-ORDER) still reaches the
+  // DB through the same Apps Script path, so nothing is lost here.
+  const SALDO_DRIVEN_GAMES = new Set([
+    "sky-via-login",
+    "sky-via-gift",
+    "roblox-login",
+    "heartopia",
+  ]);
+
   for (const item of items) {
     const game_id = gameBySlug.get(item.game_slug);
     if (!game_id) {
@@ -69,6 +82,7 @@ export async function pullPricelist() {
       continue;
     }
 
+    const isSaldoDriven = SALDO_DRIVEN_GAMES.has(item.game_slug);
     const next = {
       game_id,
       name: item.name,
@@ -77,7 +91,11 @@ export async function pullPricelist() {
       supplier: "manual",
       supplier_sku: item.supplier_sku,
       price_vip_idr: item.price_vip_idr ?? null, // VIP rate swap (NULL = sama dengan price_idr)
-      is_available: item.available !== false, // KATALOG WEB passes `available: false` for HABIS rows; legacy PRODUK rows don't set this so default to true
+      // is_available only when the game isn't saldo-driven. For saldo-driven
+      // games the Apps Script stock recompute owns the field exclusively.
+      ...(isSaldoDriven
+        ? {}
+        : { is_available: item.available !== false }),
       sort_order: Number(item.row_index) || 0, // urut sesuai baris sheet (Apps Script kirim row_index)
       // category intentionally omitted — owner now manages category via the
       // RPC update_product_category called from PRODUK UNIPLAY / PRODUK
@@ -89,8 +107,13 @@ export async function pullPricelist() {
     // Skip write if nothing user-visible changed. Normalise types since
     // PostgREST may hand back numeric strings for bigint columns. Category
     // is not in `next`, so it's not in the comparison either — leaving it
-    // untouched in the DB is the whole point.
+    // untouched in the DB is the whole point. is_available is only compared
+    // when sheet-sync owns it (non-saldo-driven); saldo-driven games have
+    // next.is_available === undefined, so skip the field-level check.
     const cur = existingBySku.get(item.supplier_sku);
+    const availMatches = next.is_available === undefined
+      ? true
+      : !!cur?.is_available === !!next.is_available;
     if (
       cur &&
       cur.game_id === next.game_id &&
@@ -98,7 +121,7 @@ export async function pullPricelist() {
       Number(cur.price_idr) === Number(next.price_idr) &&
       Number(cur.cost_idr || 0) === Number(next.cost_idr || 0) &&
       (cur.price_vip_idr == null ? null : Number(cur.price_vip_idr)) === (next.price_vip_idr == null ? null : Number(next.price_vip_idr)) &&
-      !!cur.is_available === !!next.is_available &&
+      availMatches &&
       Number(cur.sort_order || 0) === Number(next.sort_order || 0)
     ) {
       unchanged++;
@@ -118,15 +141,17 @@ export async function pullPricelist() {
   }
 
   // Mark manual products that disappeared from Sheet as unavailable.
-  // Scoped to games that THIS sync actually touched — a game whose slug
-  // appeared in `items` is being managed by the Sheet, so any of its
-  // manual products not in the sheet are stale. Games that aren't in the
-  // sheet at all (e.g. app-netflix, app-canva-pro, app-capcut-pro inserted
-  // straight into Supabase) stay untouched here; deactivating them would
-  // silently kill newly-added catalog the moment /pullsheet runs.
+  // Scoped to games that THIS sync actually touched AND aren't saldo-driven:
+  // a game whose slug is in `items` AND NOT in SALDO_DRIVEN_GAMES is being
+  // managed by the Sheet, so any of its manual products not in the sheet are
+  // stale. Saldo-driven games have is_available owned exclusively by the
+  // Apps Script stock recompute — we must not deactivate here either.
   const seenSkus = new Set(items.map((i) => i.supplier_sku));
   const syncedGameIds = new Set(
-    items.map((i) => gameBySlug.get(i.game_slug)).filter(Boolean),
+    items
+      .filter((i) => !SALDO_DRIVEN_GAMES.has(i.game_slug))
+      .map((i) => gameBySlug.get(i.game_slug))
+      .filter(Boolean),
   );
   let deactivated = 0;
   if (syncedGameIds.size > 0) {
