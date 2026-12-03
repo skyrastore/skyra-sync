@@ -267,7 +267,13 @@ export async function pushOrderToSheet(order) {
       subtotal_idr: Number(order.subtotal_idr) || 0,
       voucher_discount_idr: Number(order.voucher_discount_idr) || 0,
       total_idr: Number(order.total_idr) || 0,
-      fee_idr: Number(order.fee_idr) || 0, // DOKU fee per transaksi kalau ada (TODO: fee table dari DOKU)
+      // DOKU acquiring cost for this specific transaction — the figure
+      // DOKU deducts on settlement. admin_fee_idr on the order row already
+      // tracks this because the notification webhook recomputes it from the
+      // channel DOKU actually settled on (not the one originally picked in
+      // the UI). Sending this as fee_idr so sheet laba = subtotal − cost −
+      // DOKU fee is accurate even when buyer swapped methods mid-checkout.
+      fee_idr: Number(order.admin_fee_idr) || 0,
       payment_method: order.payment_method || "doku",
       payment_channel: order.payment_channel || null,
       status: order.status || "done",
