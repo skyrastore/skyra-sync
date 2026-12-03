@@ -1,0 +1,253 @@
+// ═══════════════════════════════════════════════════════════
+// Skyra-sync HTTP server
+//
+// Two public endpoints (both mounted on the same process as the poller so
+// the shared Supabase client is reused):
+//
+//   POST /ipaymu/create  — called by skyra.id Edge Function with HMAC.
+//                          Builds and signs an iPaymu v2 payment request,
+//                          returns the hosted URL + sessionId to Edge.
+//   POST /ipaymu/notify  — called by iPaymu with webhook payload.
+//                          Re-verifies the trx with iPaymu's transaction
+//                          API, updates the order row, fires Telegram.
+//
+// Minimal — Node built-in http, no framework. Everything the VPS already
+// needs (supabase client, telegram helpers, iPaymu client) ships in this
+// repo so there are no new runtime deps.
+// ═══════════════════════════════════════════════════════════
+
+import http from "node:http";
+import crypto from "node:crypto";
+import { URL } from "node:url";
+import { supabase } from "./supabase.js";
+import { createPayment, fetchTransaction, mapIpaymuStatus } from "./ipaymu.js";
+
+const PORT = Number(process.env.HTTP_PORT || 3001);
+const BRIDGE_SECRET = process.env.GATEWAY_BRIDGE_SECRET || "";
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000; // 5-minute window
+
+function sha256Base64(input) {
+  return crypto.createHash("sha256").update(input, "utf8").digest("base64");
+}
+
+function hmacSha256Base64(key, input) {
+  return crypto.createHmac("sha256", key).update(input, "utf8").digest("base64");
+}
+
+function timingSafeEqualStr(a, b) {
+  try {
+    const bufA = Buffer.from(a);
+    const bufB = Buffer.from(b);
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function respond(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function verifyBridgeSignature(req, bodyStr) {
+  if (!BRIDGE_SECRET) return { ok: false, reason: "bridge secret not set" };
+  const sig = req.headers["signature"] || "";
+  const reqId = req.headers["request-id"] || "";
+  const ts = req.headers["request-timestamp"] || "";
+  if (!sig || !reqId || !ts) return { ok: false, reason: "missing signature headers" };
+  const tsMs = Date.parse(String(ts));
+  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > MAX_CLOCK_SKEW_MS) {
+    return { ok: false, reason: "stale request timestamp" };
+  }
+  const digest = sha256Base64(bodyStr);
+  const raw = [
+    `Request-Id:${reqId}`,
+    `Request-Timestamp:${ts}`,
+    `Digest:${digest}`,
+  ].join("\n");
+  const expected = `HMACSHA256=${hmacSha256Base64(BRIDGE_SECRET, raw)}`;
+  return timingSafeEqualStr(expected, String(sig))
+    ? { ok: true }
+    : { ok: false, reason: "signature mismatch" };
+}
+
+async function handleIpaymuCreate(req, res) {
+  const bodyStr = await readBody(req);
+  const auth = verifyBridgeSignature(req, bodyStr);
+  if (!auth.ok) {
+    console.warn(`[ipaymu/create] rejected: ${auth.reason}`);
+    return respond(res, 401, { error: auth.reason });
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(bodyStr);
+  } catch {
+    return respond(res, 400, { error: "invalid JSON body" });
+  }
+
+  if (!payload.orderCode || !payload.grossAmount || !payload.paymentMethod || !payload.paymentChannel) {
+    return respond(res, 400, { error: "missing orderCode / grossAmount / paymentMethod / paymentChannel" });
+  }
+
+  const origin = process.env.PUBLIC_WEB_ORIGIN || "https://skyra.id";
+  try {
+    const result = await createPayment({
+      orderCode: payload.orderCode,
+      grossAmount: payload.grossAmount,
+      itemName: payload.itemName,
+      customerName: payload.customerName,
+      customerEmail: payload.customerEmail,
+      customerPhone: payload.customerPhone,
+      paymentMethod: payload.paymentMethod,
+      paymentChannel: payload.paymentChannel,
+      returnUrl: payload.returnUrl || `${origin}/order/${payload.orderCode}`,
+      notifyUrl: `${process.env.PUBLIC_VPS_ORIGIN || "https://api.skyra.id"}/ipaymu/notify`,
+    });
+    return respond(res, 200, {
+      paymentUrl: result.paymentUrl,
+      sessionId: result.sessionId,
+      reference: payload.orderCode,
+    });
+  } catch (err) {
+    console.error("[ipaymu/create] error:", err?.message || err);
+    return respond(res, 502, { error: String(err?.message || err) });
+  }
+}
+
+async function handleIpaymuNotify(req, res) {
+  const bodyStr = await readBody(req);
+
+  // Accept both JSON and form-urlencoded; iPaymu has used both over time.
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  let payload = {};
+  try {
+    if (ct.includes("application/json")) {
+      payload = JSON.parse(bodyStr || "{}");
+    } else {
+      const params = new URLSearchParams(bodyStr);
+      payload = Object.fromEntries(params.entries());
+    }
+  } catch (e) {
+    console.warn("[ipaymu/notify] could not parse body:", e?.message || e);
+    return respond(res, 400, { error: "invalid body" });
+  }
+
+  const trxId = payload.trx_id || payload.TransactionId || payload.transactionId;
+  const referenceId = payload.reference_id || payload.ReferenceId || payload.referenceId;
+  if (!trxId && !referenceId) {
+    console.warn("[ipaymu/notify] missing trx_id / reference_id in payload", payload);
+    return respond(res, 400, { error: "missing trx_id or reference_id" });
+  }
+
+  // iPaymu's classic webhook is not cryptographically signed. Confirm the
+  // transaction by calling iPaymu back — anyone spoofing this endpoint
+  // without a live trx will get rejected here.
+  let trxDetail = null;
+  if (trxId) {
+    try {
+      trxDetail = await fetchTransaction(trxId);
+    } catch (e) {
+      console.warn("[ipaymu/notify] fetchTransaction failed:", e?.message || e);
+    }
+  }
+  if (!trxDetail) {
+    console.warn(`[ipaymu/notify] trx ${trxId} not found on iPaymu — refusing`);
+    return respond(res, 404, { error: "transaction not found on iPaymu" });
+  }
+
+  const orderCode = trxDetail.referenceId || referenceId;
+  if (!orderCode) {
+    return respond(res, 400, { error: "no referenceId in trx detail" });
+  }
+
+  const newStatus = mapIpaymuStatus(trxDetail.status);
+  if (!newStatus) {
+    console.log(`[ipaymu/notify] unmapped status "${trxDetail.status}" for ${orderCode}`);
+    return respond(res, 200, { ok: true, info: "unmapped status" });
+  }
+
+  const { data: order, error: fetchErr } = await supabase
+    .from("orders")
+    .select("id, status, order_code, game_slug, custom_data")
+    .eq("order_code", orderCode)
+    .single();
+
+  if (fetchErr || !order) {
+    console.warn(`[ipaymu/notify] order ${orderCode} not found`);
+    return respond(res, 404, { error: "order not found" });
+  }
+
+  if (["done", "fulfilling"].includes(order.status) && newStatus === "paid") {
+    return respond(res, 200, { ok: true, info: "already fulfilled" });
+  }
+
+  const updates = {
+    status: newStatus,
+    midtrans_transaction_id: String(trxId || ""),
+    payment_channel: `${trxDetail.paymentMethod}/${trxDetail.paymentChannel}`.toUpperCase(),
+    midtrans_raw: payload,
+  };
+  if (newStatus === "paid") {
+    const paidAt = new Date().toISOString();
+    updates.paid_at = paidAt;
+    const custom = order.custom_data;
+    if (order.game_slug === "sky-via-gift" && custom && custom.friend_preselected === true) {
+      updates.friend_added_at = paidAt;
+      updates.scheduled_send_at = paidAt;
+    }
+  }
+
+  const { error: updErr } = await supabase.from("orders").update(updates).eq("id", order.id);
+  if (updErr) {
+    console.error("[ipaymu/notify] update failed:", updErr);
+    return respond(res, 500, { error: "update failed" });
+  }
+
+  // Poller watches the orders table and fires Telegram notifications +
+  // supplier fulfillment on status transitions. This webhook's job is
+  // just to flip the status; duplicating notify here would double-fire
+  // on iPaymu's retry storms.
+
+  return respond(res, 200, { ok: true, orderCode, newStatus });
+}
+
+async function handleRequest(req, res) {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+    if (req.method === "GET" && url.pathname === "/health") {
+      return respond(res, 200, { ok: true, service: "skyra-sync-http" });
+    }
+    if (req.method === "POST" && url.pathname === "/ipaymu/create") {
+      return handleIpaymuCreate(req, res);
+    }
+    if (req.method === "POST" && url.pathname === "/ipaymu/notify") {
+      return handleIpaymuNotify(req, res);
+    }
+    if (req.method === "GET" && url.pathname === "/ipaymu/notify") {
+      return respond(res, 200, { ok: true, info: "iPaymu webhook endpoint (POST expected)" });
+    }
+    return respond(res, 404, { error: "not found" });
+  } catch (err) {
+    console.error("[http] unhandled:", err);
+    return respond(res, 500, { error: "server error" });
+  }
+}
+
+export function startHttpServer() {
+  const server = http.createServer(handleRequest);
+  server.listen(PORT, () => {
+    console.log(`[http] listening on :${PORT}`);
+  });
+  return server;
+}
