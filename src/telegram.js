@@ -309,21 +309,30 @@ export async function notifyPaid(order) {
   }
 }
 
+// Refund button row for final-status orders. refund_order RPC rejects
+// orders that are already refunded, so leaving the button on an edited
+// message after a refund is harmless — the second click errors cleanly.
+function refundRow(order) {
+  return [{ text: "💸 REFUND", callback_data: `refund_start:${order.id}` }];
+}
+
 export async function notifyFulfilled(order) {
   const msg = `✅ <b>ORDER FULFILLED</b>\n\n${fmtOrder(order)}`;
 
   // Click-to-WA / Email invoice button — Hera clicks, WA/Mail opens with pre-filled text to customer
   const waUrl = buildInvoiceWaUrl(order);
   const mailUrl = buildInvoiceMailtoUrl(order);
-  const buttons = [];
-  if (waUrl) buttons.push({ text: "📤 Kirim Invoice (WA)", url: waUrl });
-  if (mailUrl) buttons.push({ text: "📧 Kirim Invoice (Email)", url: mailUrl });
-  const keyboard = buttons.length ? { inline_keyboard: [buttons] } : undefined;
-  const opts = keyboard ? { reply_markup: keyboard } : {};
+  const inviteRow = [];
+  if (waUrl) inviteRow.push({ text: "📤 Kirim Invoice (WA)", url: waUrl });
+  if (mailUrl) inviteRow.push({ text: "📧 Kirim Invoice (Email)", url: mailUrl });
+  const rows = [];
+  if (inviteRow.length) rows.push(inviteRow);
+  rows.push(refundRow(order));
+  const keyboard = { inline_keyboard: rows };
 
   const mid = orderMessageMap.get(order.id);
-  if (mid) await editMessage(mid, msg, opts);
-  else await send(msg, opts);
+  if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
+  else await send(msg, { reply_markup: keyboard });
 }
 
 export async function notifyFailed(order, reason) {
@@ -333,12 +342,26 @@ export async function notifyFailed(order, reason) {
         { text: "🔁 Retry", callback_data: `retry:${order.id}` },
         { text: "🔍 Recheck UniPlay", callback_data: `recheck:${order.id}` },
       ],
+      refundRow(order),
     ],
   };
   const msg = `❌ <b>ORDER FAILED</b>\n\n${fmtOrder(order)}\n\n⚠️ <i>${esc(reason)}</i>`;
   const mid = orderMessageMap.get(order.id);
   if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
   else await send(msg, { reply_markup: keyboard });
+}
+
+async function notifyRefunded(order, refundResult, adminLabel) {
+  const header = `💸 <b>ORDER REFUNDED</b>`;
+  const modeText =
+    refundResult.mode === "wallet"
+      ? `👛 <b>Wallet credit</b> ${fmtIDR(refundResult.total_idr)} → saldo baru ${fmtIDR(refundResult.new_balance ?? 0)}`
+      : `📤 <b>Manual transfer</b> ${fmtIDR(refundResult.total_idr)} (admin kirim ke user via WA)`;
+  const by = adminLabel ? `\n\n<i>By: ${esc(adminLabel)}</i>` : "";
+  const msg = `${header}\n\n${fmtOrder(order)}\n\n${modeText}${by}`;
+  const mid = orderMessageMap.get(order.id);
+  if (mid) await editMessage(mid, msg, {}); // strip keyboard — nothing left to action
+  else await send(msg);
 }
 
 // ─────────────────────────────────────────────
@@ -631,6 +654,141 @@ async function handleCallback(cb) {
     return;
   }
 
+  // ─── Refund flow (3 steps: pick-mode → confirm → execute) ───
+  // All three rejections (wrong status, already refunded, no user_id for
+  // wallet mode) are enforced in refund_order RPC; the bot just gives
+  // the caller nice buttons and surfaces the error text.
+  if (action === "refund_start") {
+    const { data: order } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("id", orderId)
+      .single();
+    if (!order) {
+      await answerCallback(cb.id, "Order not found");
+      return;
+    }
+    if (!["done", "failed"].includes(order.status)) {
+      await answerCallback(cb.id, `Status ${order.status} — refund hanya untuk done/failed`);
+      return;
+    }
+    if (order.refunded_at) {
+      await answerCallback(cb.id, `Sudah di-refund (${order.refund_mode}) ${new Date(order.refunded_at).toLocaleString("id-ID")}`);
+      return;
+    }
+    const canWallet = !!order.user_id;
+    const walletBtn = canWallet
+      ? { text: "👛 Ke Wallet", callback_data: `refund_confirm:${orderId}:wallet` }
+      : { text: "👛 Ke Wallet (guest ✗)", callback_data: `refund_noop:${orderId}:nouser` };
+    const keyboard = {
+      inline_keyboard: [
+        [walletBtn, { text: "📤 Manual", callback_data: `refund_confirm:${orderId}:manual` }],
+        [{ text: "◀ Batal", callback_data: `refund_cancel:${orderId}` }],
+      ],
+    };
+    const text =
+      `💸 <b>PILIH MODE REFUND</b>\n\n${fmtOrder(order)}\n\n` +
+      `• <b>Wallet</b>: saldo user ditambah ${fmtIDR(order.total_idr)} otomatis\n` +
+      `• <b>Manual</b>: kamu transfer sendiri ke user via WA, bot tandai refunded` +
+      (canWallet ? "" : `\n\n<i>⚠️ Order guest (tanpa akun) — wallet mode nggak bisa.</i>`);
+    const mid = cb.message?.message_id;
+    if (mid) await editMessage(mid, text, { reply_markup: keyboard });
+    await answerCallback(cb.id, "");
+    return;
+  }
+
+  if (action === "refund_noop") {
+    await answerCallback(cb.id, extra === "nouser" ? "Guest order — pakai Manual" : "Tidak bisa");
+    return;
+  }
+
+  if (action === "refund_confirm") {
+    const mode = extra;
+    if (!["wallet", "manual"].includes(mode)) {
+      await answerCallback(cb.id, "Mode invalid");
+      return;
+    }
+    const { data: order } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("id", orderId)
+      .single();
+    if (!order) { await answerCallback(cb.id, "Order not found"); return; }
+    if (order.refunded_at) {
+      await answerCallback(cb.id, "Sudah di-refund");
+      return;
+    }
+    const modeLabel = mode === "wallet"
+      ? `👛 Wallet credit (${fmtIDR(order.total_idr)} → saldo user)`
+      : `📤 Manual (kamu transfer sendiri ${fmtIDR(order.total_idr)})`;
+    const userLine = order.user_id
+      ? `User: <code>${esc(order.email || order.user_id)}</code>`
+      : `User: <i>guest</i> (${esc(order.email || order.phone || "no contact")})`;
+    const keyboard = {
+      inline_keyboard: [
+        [{ text: `✅ YA, REFUND ${fmtIDR(order.total_idr)}`, callback_data: `refund_do:${orderId}:${mode}` }],
+        [{ text: "◀ Batal", callback_data: `refund_cancel:${orderId}` }],
+      ],
+    };
+    const text =
+      `💸 <b>KONFIRMASI REFUND</b>\n\n` +
+      `Order: <code>${esc(order.order_code)}</code>\n` +
+      `${userLine}\n` +
+      `Jumlah: <b>${fmtIDR(order.total_idr)}</b>\n` +
+      `Mode: ${modeLabel}\n\n` +
+      `<i>Tekan YA untuk eksekusi. Tidak bisa dibatalkan setelahnya.</i>`;
+    const mid = cb.message?.message_id;
+    if (mid) await editMessage(mid, text, { reply_markup: keyboard });
+    await answerCallback(cb.id, "");
+    return;
+  }
+
+  if (action === "refund_do") {
+    const mode = extra;
+    if (!["wallet", "manual"].includes(mode)) {
+      await answerCallback(cb.id, "Mode invalid");
+      return;
+    }
+    const adminLabel = cb.from?.username
+      ? `@${cb.from.username}`
+      : (cb.from?.first_name || `tg:${cb.from?.id || "?"}`);
+
+    const { data: result, error } = await supabase.rpc("refund_order", {
+      p_order_id: orderId,
+      p_mode: mode,
+      p_admin_label: adminLabel,
+    });
+    if (error) {
+      await answerCallback(cb.id, `Gagal: ${error.message?.slice(0, 190) || "unknown"}`);
+      await send(`❌ <b>Refund gagal</b>\n\nOrder id: <code>${esc(orderId)}</code>\nError: <code>${esc(error.message || "unknown")}</code>`);
+      return;
+    }
+    // Re-fetch full order so notifyRefunded has fresh state (refunded_at, status).
+    const { data: freshOrder } = await supabase.from("orders").select("*").eq("id", orderId).single();
+    if (freshOrder) {
+      await notifyRefunded(freshOrder, result, adminLabel);
+      await pushOrderToSheet(freshOrder); // refunded → sheet (saldo balik)
+      // Stock implications: a refund on a 'done' order doesn't re-add
+      // supplier stock (the item was actually delivered). Skip poke.
+    }
+    await answerCallback(cb.id, `Refunded ${fmtIDR(result?.total_idr || 0)} ✓`);
+    return;
+  }
+
+  if (action === "refund_cancel") {
+    const { data: order } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("id", orderId)
+      .single();
+    if (!order) { await answerCallback(cb.id, "Order not found"); return; }
+    // Re-render the original done/failed card so the admin can still act.
+    if (order.status === "done") await notifyFulfilled(order);
+    else if (order.status === "failed") await notifyFailed(order, "(refund cancelled)");
+    await answerCallback(cb.id, "Batal");
+    return;
+  }
+
   if (action === "recheck") {
     const result = await recheckUniPlayOrder(orderId);
     await answerCallback(cb.id, result.success ? "Recheck done — see logs" : `Fail: ${result.message}`);
@@ -744,6 +902,7 @@ async function handleCommand(msg) {
         `/pending — order yg butuh action\n` +
         `/status &lt;code&gt; — detail order\n` +
         `/confirm &lt;code&gt; — approve manual payment (PayPal/Wise) → auto-fulfill\n` +
+        `/refund &lt;code&gt; — refund order (done/failed), pilih mode\n` +
         `/revenue [day|week|month] — omzet\n\n` +
         `<b>💰 Supplier & Sync</b>\n` +
         `/saldo — saldo UniPlay\n` +
@@ -1152,6 +1311,45 @@ async function handleCommand(msg) {
         `Method: ${ord.payment_method} · ${fmtIDR(ord.total_idr)}\n` +
         `Auto-fulfill triggered.`,
     );
+    return;
+  }
+
+  // /refund <order_code> — shortcut that opens the same mode-pick dialog
+  // the REFUND button on a done/failed card shows. Lets admin refund an
+  // older order whose original Telegram message has scrolled out of reach.
+  if (text.startsWith("/refund ")) {
+    const code = text.slice(8).trim();
+    if (!code) return await send("Usage: <code>/refund &lt;ORDER_CODE&gt;</code>");
+    const { data: order } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("order_code", code)
+      .maybeSingle();
+    if (!order) return await send(`❌ Order <code>${esc(code)}</code> not found`);
+    if (!["done", "failed"].includes(order.status)) {
+      return await send(`⚠ Status <b>${order.status}</b> — refund hanya buat <b>done</b>/<b>failed</b>.`);
+    }
+    if (order.refunded_at) {
+      return await send(`⚠ Sudah di-refund (${order.refund_mode}) ${new Date(order.refunded_at).toLocaleString("id-ID")} by ${esc(order.refunded_by || "?")}`);
+    }
+    const canWallet = !!order.user_id;
+    const walletBtn = canWallet
+      ? { text: "👛 Ke Wallet", callback_data: `refund_confirm:${order.id}:wallet` }
+      : { text: "👛 Ke Wallet (guest ✗)", callback_data: `refund_noop:${order.id}:nouser` };
+    const keyboard = {
+      inline_keyboard: [
+        [walletBtn, { text: "📤 Manual", callback_data: `refund_confirm:${order.id}:manual` }],
+        [{ text: "◀ Batal", callback_data: `refund_cancel:${order.id}` }],
+      ],
+    };
+    const result = await send(
+      `💸 <b>PILIH MODE REFUND</b>\n\n${fmtOrder(order)}\n\n` +
+        `• <b>Wallet</b>: saldo user ditambah ${fmtIDR(order.total_idr)} otomatis\n` +
+        `• <b>Manual</b>: kamu transfer sendiri ke user via WA, bot tandai refunded` +
+        (canWallet ? "" : `\n\n<i>⚠️ Order guest (tanpa akun) — wallet mode nggak bisa.</i>`),
+      { reply_markup: keyboard },
+    );
+    if (result?.ok) orderMessageMap.set(order.id, result.result.message_id);
     return;
   }
 }
