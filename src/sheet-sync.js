@@ -10,10 +10,15 @@ import { supabase } from "./supabase.js";
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
 
-// Sheet is a REAL financial book — don't pollute with DOKU sandbox orders.
+// Sheet is a REAL financial book — don't pollute with sandbox test orders.
 // Hera's Claude-chat explicitly asked to gate on *_IS_PRODUCTION. Was
-// MIDTRANS_IS_PRODUCTION / MIDTRANS_ENV before 2026-11-30 payment gateway swap.
+// MIDTRANS_IS_PRODUCTION / MIDTRANS_ENV before 2026-11-30 payment gateway
+// swap. Now gated on EITHER gateway being production, because
+// active_payment_gateway can route through DOKU or iPaymu and either
+// path produces real settlement rows that belong in the sheet.
 const DOKU_IS_PRODUCTION = (process.env.DOKU_ENV || "sandbox").toLowerCase() === "production";
+const IPAYMU_IS_PRODUCTION = (process.env.IPAYMU_ENV || "sandbox").toLowerCase() === "production";
+const ANY_GATEWAY_IS_PRODUCTION = DOKU_IS_PRODUCTION || IPAYMU_IS_PRODUCTION;
 
 // ─────────────────────────────────────────────
 // Pull pricelist from Sheet → upsert products
@@ -251,8 +256,8 @@ export async function pokeStockRecompute(source) {
 // ─────────────────────────────────────────────
 export async function pushOrderToSheet(order) {
   if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) return { success: false };
-  if (!DOKU_IS_PRODUCTION) {
-    console.log(`📊 Sheet push SKIPPED for ${order.order_code} (sandbox mode — not a real order)`);
+  if (!ANY_GATEWAY_IS_PRODUCTION) {
+    console.log(`📊 Sheet push SKIPPED for ${order.order_code} (both gateways sandbox — not a real order)`);
     return { success: true, skipped: "sandbox" };
   }
 
