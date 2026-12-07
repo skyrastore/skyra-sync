@@ -50,6 +50,13 @@ function getTimestamp() {
   return d.toISOString().replace("T", " ").split(".")[0];
 }
 
+// Per-request timeout. With the mutex in place, a single hung
+// UniPlay call would freeze the whole queue — fulfilment, inquiry,
+// polling, reconcile — forever. 20s is enough for UniPlay's p99
+// but low enough that a dropped connection doesn't stall the worker
+// until someone notices.
+const REQUEST_TIMEOUT_MS = 20_000;
+
 // ─────────────────────────────────────────────
 // Raw request helper — DOES NOT acquire the mutex. Only callers
 // already inside the lock may use it.
@@ -65,6 +72,7 @@ async function uplRequestRaw(endpoint, body, accessToken = null) {
     method: "POST",
     headers,
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const data = await res.json();
   if (data.status !== "200") {
@@ -104,6 +112,13 @@ function isInvalidTokenError(err) {
   return /\[2000\]/.test(msg) && /invalid access token/i.test(msg);
 }
 
+function isTimeoutError(err) {
+  // AbortSignal.timeout() rejects fetch with DOMException. Depending
+  // on the Node version the name is TimeoutError (spec) or
+  // AbortError (older) — treat both as timeouts.
+  return err?.name === "TimeoutError" || err?.name === "AbortError";
+}
+
 // Inside-lock token acquire. Caller MUST be running under withLock.
 async function ensureToken(forceRefresh = false) {
   if (!forceRefresh && cachedToken && Date.now() - cachedTokenAt < TOKEN_TTL_MS) {
@@ -120,16 +135,31 @@ async function ensureToken(forceRefresh = false) {
 // Wrap a token-using UniPlay call. `buildBody()` returns a fresh
 // body dict (with a fresh timestamp) so the retry path doesn't
 // resend a stale request.
+//
+// Retry predicates, both one-shot:
+//   - Invalid Access Token ([2000]): token UniPlay saw is dead.
+//     Invalidate the cache, fetch a new one, retry with a fresh
+//     body (fresh timestamp + signature).
+//   - Timeout (AbortSignal fired): the request never came back.
+//     Retry once UNLESS this is /confirm-payment — a confirm may
+//     have reached UniPlay and already deducted the point balance
+//     before the client aborted; retrying would double-charge.
+//     Everything else (catalog reads, inquiry, saldo, check-order)
+//     is idempotent and safe to retry.
 async function uplCall(endpoint, buildBody) {
   return withLock(async () => {
     let token = await ensureToken();
     try {
       return await uplRequestRaw(endpoint, buildBody(), token);
     } catch (err) {
-      if (!isInvalidTokenError(err)) throw err;
-      // Token UniPlay rejected is dead; refresh and retry once.
-      cachedToken = null;
-      token = await ensureToken(true);
+      const isTokenErr = isInvalidTokenError(err);
+      const isTimeout = isTimeoutError(err);
+      const canRetryTimeout = isTimeout && endpoint !== "/confirm-payment";
+      if (!isTokenErr && !canRetryTimeout) throw err;
+      if (isTokenErr) {
+        cachedToken = null;
+        token = await ensureToken(true);
+      }
       return await uplRequestRaw(endpoint, buildBody(), token);
     }
   });
