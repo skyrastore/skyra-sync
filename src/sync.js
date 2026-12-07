@@ -53,7 +53,7 @@ async function syncCategory(categoryLabel, fetcher, category) {
   const allSlugs = list.map((item) => `${category}-${slugify(item.name)}`);
   const { data: existingGames } = await supabase
     .from("games")
-    .select("id, slug, name, publisher, image_url, category")
+    .select("id, slug, name, publisher, image_url, category, image_locked")
     .in("slug", allSlugs);
   const existingGameBySlug = new Map((existingGames || []).map((g) => [g.slug, g]));
 
@@ -128,18 +128,27 @@ async function syncCategory(categoryLabel, fetcher, category) {
       upsertedGame = g;
       newGames++;
     } else {
+      // Admin-locked image: honor games.image_locked. When set, publisher
+      // and category still follow UniPlay (they're factual metadata), but
+      // the image stays as whatever the admin uploaded — we never clobber
+      // it with the upstream value, and an upstream image change alone
+      // doesn't count as "changed" for the write-skip optimization.
+      const imageLocked = existingGame.image_locked === true;
       const upstreamChanged =
         (existingGame.publisher || null) !== gameData.publisher ||
-        (existingGame.image_url || null) !== gameData.image_url ||
+        (!imageLocked && (existingGame.image_url || null) !== gameData.image_url) ||
         existingGame.category !== gameData.category;
       if (upstreamChanged) {
+        const updatePatch = {
+          publisher: gameData.publisher,
+          category: gameData.category,
+        };
+        if (!imageLocked) {
+          updatePatch.image_url = gameData.image_url;
+        }
         const { error: gameErr } = await supabase
           .from("games")
-          .update({
-            publisher: gameData.publisher,
-            image_url: gameData.image_url,
-            category: gameData.category,
-          })
+          .update(updatePatch)
           .eq("id", existingGame.id);
         if (gameErr) {
           console.error(`  ✗ Game update error (${item.name}):`, gameErr.message);
