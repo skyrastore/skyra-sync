@@ -8,40 +8,13 @@
 // Run from the VPS (or anywhere with UNIPLAY_API_KEY + SUPABASE
 // env vars) with `node scripts/audit-resolver.mjs`.
 //
-// Output:
-//   - counts per strategy that landed the match (exact / stripped)
-//   - the games that nothing resolved + the closest catalog slug
-//     by three-word prefix (the admin uses this to set
-//     games.uniplay_name_override)
+// Shares src/uniplay-resolver.js with fulfilment + inquiry so the
+// three can never diverge.
 // ═══════════════════════════════════════════════════════════
 
 import { getDTU, getVoucher, getPPOB } from "../src/uniplay.js";
 import { supabase } from "../src/supabase.js";
-
-function slugify(str) {
-  return String(str)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 60);
-}
-
-const COUNTRY_SUFFIXES = [
-  "all-bind", "non-bind", "bind",
-  "exc-id-my-ph-ru-sg-tr",
-  "indonesia", "malaysia", "thailand", "philippines", "russia", "turkey", "singapore",
-  "global", "garena", "sea",
-  "id", "my", "ph", "ru", "tr", "sg", "th",
-];
-
-function stripCountrySuffix(slug) {
-  for (const suf of COUNTRY_SUFFIXES) {
-    if (slug.endsWith(`-${suf}`)) {
-      return slug.slice(0, -(suf.length + 1));
-    }
-  }
-  return slug;
-}
+import { resolveUniplayItem, buildCatalogIndex, slugify } from "../src/uniplay-resolver.js";
 
 const [dtu, voucher, ppob] = await Promise.all([
   getDTU().catch((e) => {
@@ -57,23 +30,14 @@ const [dtu, voucher, ppob] = await Promise.all([
     return [];
   }),
 ]);
-const allItems = [...dtu, ...voucher, ...ppob];
-console.log(`\nCatalog loaded: dtu=${dtu.length} voucher=${voucher.length} ppob=${ppob.length} total=${allItems.length}\n`);
+const catalogItems = [...dtu, ...voucher, ...ppob];
+console.log(`\nCatalog loaded: dtu=${dtu.length} voucher=${voucher.length} ppob=${ppob.length} total=${catalogItems.length}\n`);
 
-const bySlug = new Map();
-const byStripped = new Map();
-for (const item of allItems) {
-  const s = slugify(item.name);
-  bySlug.set(s, item);
-  const stripped = stripCountrySuffix(s);
-  if (stripped !== s && !byStripped.has(stripped)) {
-    byStripped.set(stripped, item);
-  }
-}
+const { bySlug } = buildCatalogIndex(catalogItems);
 
 const { data: products, error } = await supabase
   .from("products")
-  .select("id, supplier_sku, name, game_id, games:game_id(slug, name, uniplay_name_override)")
+  .select("id, supplier_sku, name, game_id, price_idr, games:game_id(slug, name, uniplay_name_override)")
   .eq("supplier", "uniplay")
   .eq("is_available", true);
 
@@ -84,69 +48,67 @@ if (error) {
 
 console.log(`Products supplier=uniplay, is_available=true: ${products.length}\n`);
 
-const strategyHits = { override: 0, exact: 0, stripOrder: 0, stripCatalog: 0, fail: 0, denomFail: 0 };
-const failByGameSlug = new Map();
-const failDetails = [];
+const strategyHits = { override: 0, exact: 0, stripOrder: 0, stripCatalog: 0 };
+const skuMissing = [];
+const gameMissing = new Map();          // gameSlug → count
+const ambiguous = new Map();             // gameSlug → error string
+const denomMismatches = [];              // {sku, matchedGame, via}
+const priceLoss = [];                    // {sku, matchedGame, denomPrice, sellPrice}
 
 for (const p of products) {
   const sku = p.supplier_sku || "";
   if (!sku.includes("--")) {
-    strategyHits.fail++;
+    skuMissing.push(p.id);
     continue;
   }
-  const [gameSlug, denomSlug] = sku.split("--");
-  let item = null;
-  let via = null;
+  const gamesRel = Array.isArray(p.games) ? p.games[0] : p.games;
+  const override = gamesRel?.uniplay_name_override || null;
 
-  const override = p.games?.uniplay_name_override;
-  if (override) {
-    item = bySlug.get(slugify(override));
-    if (item) via = "override";
-  }
-  if (!item) {
-    item = bySlug.get(gameSlug);
-    if (item) via = "exact";
-  }
-  if (!item) {
-    const stripped = stripCountrySuffix(gameSlug);
-    if (stripped !== gameSlug) {
-      item = bySlug.get(stripped) || byStripped.get(stripped);
-      if (item) via = "stripOrder";
+  const res = resolveUniplayItem({ supplierSku: sku, uniplayNameOverride: override, catalogItems });
+  if (!res.ok) {
+    if (res.ambiguous) {
+      ambiguous.set(sku.split("--")[0], res.error);
+    } else {
+      const [gameSlug] = sku.split("--");
+      gameMissing.set(gameSlug, (gameMissing.get(gameSlug) || 0) + 1);
+      if (res.error.startsWith("Denom not found")) {
+        denomMismatches.push({ sku, error: res.error });
+      }
     }
-  }
-  if (!item) {
-    item = byStripped.get(gameSlug);
-    if (item) via = "stripCatalog";
-  }
-
-  if (!item) {
-    strategyHits.fail++;
-    failByGameSlug.set(gameSlug, (failByGameSlug.get(gameSlug) || 0) + 1);
     continue;
   }
 
-  const denom = (item.denom || []).find((d) => slugify(d.package) === denomSlug);
-  if (!denom) {
-    strategyHits.denomFail++;
-    failDetails.push({ sku, matched: item.name, via, missingDenom: denomSlug });
-    continue;
-  }
+  strategyHits[res.matchedVia] = (strategyHits[res.matchedVia] || 0) + 1;
 
-  strategyHits[via === "override" ? "override" : via === "exact" ? "exact" : via === "stripOrder" ? "stripOrder" : "stripCatalog"]++;
+  const denomPrice = Number(res.denom.price || 0);
+  const sellPrice = Number(p.price_idr || 0);
+  if (sellPrice > 0 && denomPrice > sellPrice) {
+    priceLoss.push({ sku, matchedGame: res.item.name, denomPrice, sellPrice });
+  }
 }
 
 console.log("─── Resolution by strategy ───");
-console.log(`  override:    ${strategyHits.override}`);
-console.log(`  exact:       ${strategyHits.exact}`);
-console.log(`  stripOrder:  ${strategyHits.stripOrder}  (order's slug had a suffix the catalog doesn't carry)`);
-console.log(`  stripCatalog:${strategyHits.stripCatalog}  (catalog's slug had a suffix the order doesn't carry)`);
-console.log(`  fail:        ${strategyHits.fail}  (no game matched)`);
-console.log(`  denomFail:   ${strategyHits.denomFail}  (game matched, denom did not)`);
+console.log(`  override:    ${strategyHits.override || 0}`);
+console.log(`  exact:       ${strategyHits.exact || 0}`);
+console.log(`  stripOrder:  ${strategyHits.stripOrder || 0}  (order's slug had a suffix the catalog doesn't carry)`);
+console.log(`  stripCatalog:${strategyHits.stripCatalog || 0}  (catalog's slug had a suffix the order doesn't carry)`);
+console.log(`  missing:     ${[...gameMissing.values()].reduce((a, b) => a + b, 0)}  (no game matched)`);
+console.log(`  denomFail:   ${denomMismatches.length}  (game matched, denom did not)`);
+console.log(`  ambiguous:   ${ambiguous.size}  (>1 candidate for a stripped slug — HARD FAIL)`);
+console.log(`  skuMissing:  ${skuMissing.length}  (product row has no "--" in supplier_sku)`);
 console.log();
 
-if (failByGameSlug.size) {
-  console.log("─── Failing game slugs (set games.uniplay_name_override for each) ───");
-  const sorted = [...failByGameSlug.entries()].sort((a, b) => b[1] - a[1]);
+if (ambiguous.size) {
+  console.log("─── Ambiguous game slugs (admin MUST set games.uniplay_name_override) ───");
+  for (const [slug, err] of ambiguous) {
+    console.log(`  ${slug}:  ${err}`);
+  }
+  console.log();
+}
+
+if (gameMissing.size) {
+  console.log("─── Unmatched game slugs (set games.uniplay_name_override) ───");
+  const sorted = [...gameMissing.entries()].sort((a, b) => b[1] - a[1]);
   for (const [slug, count] of sorted) {
     const first3 = slug.split("-").slice(0, 3).join("-");
     const suggestion = [...bySlug.keys()].find((k) => k.startsWith(first3));
@@ -155,10 +117,19 @@ if (failByGameSlug.size) {
   console.log();
 }
 
-if (failDetails.length) {
+if (priceLoss.length) {
+  console.log("─── Price guard: UniPlay cost > sell price (would sell at a loss) ───");
+  for (const r of priceLoss.slice(0, 20)) {
+    console.log(`  ${r.sku}  (${r.matchedGame})  modal Rp ${r.denomPrice.toLocaleString("id-ID")} > jual Rp ${r.sellPrice.toLocaleString("id-ID")}`);
+  }
+  if (priceLoss.length > 20) console.log(`  ... (${priceLoss.length - 20} more)`);
+  console.log();
+}
+
+if (denomMismatches.length) {
   console.log("─── Denom mismatches (first 15) ───");
-  for (const d of failDetails.slice(0, 15)) {
-    console.log(`  ${d.sku}  (via ${d.via} → "${d.matched}", denom "${d.missingDenom}" not in that item's denoms)`);
+  for (const d of denomMismatches.slice(0, 15)) {
+    console.log(`  ${d.sku}  ${d.error}`);
   }
   console.log();
 }
