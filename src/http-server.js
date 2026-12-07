@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import { URL } from "node:url";
 import { supabase } from "./supabase.js";
 import { createPayment, fetchTransaction, mapIpaymuStatus } from "./ipaymu.js";
+import { inquiryPayment, getDTU, getVoucher, getPPOB } from "./uniplay.js";
 import { notifyAdmin } from "./telegram.js";
 
 const PORT = Number(process.env.HTTP_PORT || 3001);
@@ -239,6 +240,153 @@ async function handleIpaymuNotify(req, res) {
   return respond(res, 200, { ok: true, orderCode, newStatus });
 }
 
+// ─────────────────────────────────────────────
+// UniPlay inquiry — lets the product page check a user+server pair
+// against UniPlay BEFORE the buyer pays. Returns the nickname where
+// UniPlay returns one, plus an inquiryId the order create step
+// later carries so fulfilment skips a second resolve round-trip.
+//
+// The catalog is already cached inside fulfill.js on a 30s TTL, but
+// this handler needs its own index because it runs before an order
+// row exists. The helper below duplicates the lookup pipeline from
+// fulfill.js so one file owns the fix per repo.
+// ─────────────────────────────────────────────
+const INQUIRY_CACHE_TTL_MS = 30_000;
+const inquiryCatalogCache = { dtu: null, voucher: null, ppob: null, at: 0 };
+
+const COUNTRY_SUFFIXES = [
+  "all-bind", "non-bind", "bind",
+  "exc-id-my-ph-ru-sg-tr",
+  "indonesia", "malaysia", "thailand", "philippines", "russia", "turkey", "singapore",
+  "global", "garena", "sea",
+  "id", "my", "ph", "ru", "tr", "sg", "th",
+];
+
+function slugify(str) {
+  return String(str).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
+}
+
+function stripCountrySuffix(slug) {
+  for (const suf of COUNTRY_SUFFIXES) {
+    if (slug.endsWith(`-${suf}`)) return slug.slice(0, -(suf.length + 1));
+  }
+  return slug;
+}
+
+async function getCatalogForInquiry() {
+  if (inquiryCatalogCache.dtu && Date.now() - inquiryCatalogCache.at < INQUIRY_CACHE_TTL_MS) {
+    return inquiryCatalogCache;
+  }
+  const [dtu, voucher, ppob] = await Promise.all([
+    getDTU().catch(() => []),
+    getVoucher().catch(() => []),
+    getPPOB().catch(() => []),
+  ]);
+  inquiryCatalogCache.dtu = dtu;
+  inquiryCatalogCache.voucher = voucher;
+  inquiryCatalogCache.ppob = ppob;
+  inquiryCatalogCache.at = Date.now();
+  return inquiryCatalogCache;
+}
+
+async function handleUniplayInquiry(req, res) {
+  const bodyStr = await readBody(req);
+  const auth = verifyBridgeSignature(req, bodyStr);
+  if (!auth.ok) {
+    console.warn(`[uniplay/inquiry] rejected: ${auth.reason}`);
+    return respond(res, 401, { error: auth.reason });
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(bodyStr);
+  } catch {
+    return respond(res, 400, { error: "invalid JSON body" });
+  }
+
+  const supplierSku = String(payload.supplierSku || "");
+  const userId = String(payload.userId || "").trim();
+  const serverId = String(payload.serverId || "").trim();
+  const nameOverride = payload.uniplayNameOverride ? String(payload.uniplayNameOverride) : "";
+
+  if (!supplierSku.includes("--")) {
+    return respond(res, 400, { error: "supplierSku missing --" });
+  }
+  if (!userId) {
+    return respond(res, 400, { error: "userId required" });
+  }
+
+  const [gameSlug, denomSlug] = supplierSku.split("--");
+  const { dtu, voucher, ppob } = await getCatalogForInquiry();
+  const allItems = [...dtu, ...voucher, ...ppob];
+
+  const bySlug = new Map();
+  const byStripped = new Map();
+  for (const item of allItems) {
+    const s = slugify(item.name);
+    bySlug.set(s, item);
+    const stripped = stripCountrySuffix(s);
+    if (stripped !== s && !byStripped.has(stripped)) byStripped.set(stripped, item);
+  }
+
+  let item = null;
+  let matchedVia = null;
+  if (nameOverride) {
+    item = bySlug.get(slugify(nameOverride));
+    if (item) matchedVia = "override";
+  }
+  if (!item) {
+    item = bySlug.get(gameSlug);
+    if (item) matchedVia = "exact";
+  }
+  if (!item) {
+    const stripped = stripCountrySuffix(gameSlug);
+    if (stripped !== gameSlug) {
+      item = bySlug.get(stripped) || byStripped.get(stripped);
+      if (item) matchedVia = "stripOrder";
+    }
+  }
+  if (!item) {
+    item = byStripped.get(gameSlug);
+    if (item) matchedVia = "stripCatalog";
+  }
+  if (!item) {
+    return respond(res, 404, { error: "Game not found in UniPlay catalog", gameSlug });
+  }
+
+  const denom = (item.denom || []).find((d) => slugify(d.package) === denomSlug);
+  if (!denom) {
+    return respond(res, 404, { error: "Denom not found", gameSlug, denomSlug, matchedGame: item.name });
+  }
+
+  const entitasId = item.id ?? item.entitas_id ?? item.entitasId;
+  if (!entitasId || !denom.id) {
+    return respond(res, 502, { error: "UniPlay returned missing entitas_id or denom.id" });
+  }
+
+  try {
+    const result = await inquiryPayment({ entitasId, denomId: denom.id, userId, serverId });
+    // info may carry a nickname under various keys depending on the game.
+    const info = result.info || {};
+    const nickname =
+      info.nickname || info.username || info.user_name || info.account_name || info.customer_name || null;
+    return respond(res, 200, {
+      valid: true,
+      inquiryId: result.inquiryId,
+      nickname: nickname ? String(nickname) : null,
+      matchedVia,
+      matchedGame: item.name,
+      price: Number(info.price ?? denom.price ?? 0),
+    });
+  } catch (err) {
+    // UniPlay returns the reason in err.message: "INVALID_USER_ID_OR_ADDITIONAL_ID"
+    // or similar. We pass that through so the UI can surface a specific message
+    // rather than a generic failure.
+    const msg = String(err?.message || err);
+    return respond(res, 200, { valid: false, reason: msg, matchedVia, matchedGame: item.name });
+  }
+}
+
 async function handleRequest(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
@@ -253,6 +401,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === "GET" && url.pathname === "/ipaymu/notify") {
       return respond(res, 200, { ok: true, info: "iPaymu webhook endpoint (POST expected)" });
+    }
+    if (req.method === "POST" && url.pathname === "/uniplay/inquiry") {
+      return handleUniplayInquiry(req, res);
     }
     return respond(res, 404, { error: "not found" });
   } catch (err) {
