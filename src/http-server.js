@@ -21,6 +21,8 @@ import crypto from "node:crypto";
 import { URL } from "node:url";
 import { supabase } from "./supabase.js";
 import { createPayment, fetchTransaction, mapIpaymuStatus } from "./ipaymu.js";
+import { inquiryPayment, getDTU, getVoucher, getPPOB } from "./uniplay.js";
+import { resolveUniplayItem } from "./uniplay-resolver.js";
 import { notifyAdmin } from "./telegram.js";
 
 const PORT = Number(process.env.HTTP_PORT || 3001);
@@ -239,6 +241,122 @@ async function handleIpaymuNotify(req, res) {
   return respond(res, 200, { ok: true, orderCode, newStatus });
 }
 
+// ─────────────────────────────────────────────
+// UniPlay inquiry — lets the product page check a user+server pair
+// against UniPlay BEFORE the buyer pays. Returns the nickname where
+// UniPlay returns one, plus an inquiryId the order create step
+// later carries so fulfilment skips a second resolve round-trip.
+//
+// Catalog lookup (and its ambiguity rules) lives in uniplay-resolver.js
+// so this endpoint stays in sync with fulfilment.
+// ─────────────────────────────────────────────
+const INQUIRY_CACHE_TTL_MS = 30_000;
+const inquiryCatalogCache = { dtu: null, voucher: null, ppob: null, at: 0 };
+
+async function getCatalogForInquiry() {
+  if (inquiryCatalogCache.dtu && Date.now() - inquiryCatalogCache.at < INQUIRY_CACHE_TTL_MS) {
+    return inquiryCatalogCache;
+  }
+  const [dtu, voucher, ppob] = await Promise.all([
+    getDTU().catch(() => []),
+    getVoucher().catch(() => []),
+    getPPOB().catch(() => []),
+  ]);
+  inquiryCatalogCache.dtu = dtu;
+  inquiryCatalogCache.voucher = voucher;
+  inquiryCatalogCache.ppob = ppob;
+  inquiryCatalogCache.at = Date.now();
+  return inquiryCatalogCache;
+}
+
+async function handleUniplayInquiry(req, res) {
+  const bodyStr = await readBody(req);
+  const auth = verifyBridgeSignature(req, bodyStr);
+  if (!auth.ok) {
+    console.warn(`[uniplay/inquiry] rejected: ${auth.reason}`);
+    return respond(res, 401, { error: auth.reason });
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(bodyStr);
+  } catch {
+    return respond(res, 400, { error: "invalid JSON body" });
+  }
+
+  const supplierSku = String(payload.supplierSku || "");
+  const userId = String(payload.userId || "").trim();
+  const serverId = String(payload.serverId || "").trim();
+  const nameOverride = payload.uniplayNameOverride ? String(payload.uniplayNameOverride) : "";
+  // Marketplace sends the current sell price so the VPS can block a pre-pay
+  // check when UniPlay's cost has risen above it; UI shouldn't offer Pay
+  // on a product we can't fulfil without losing money.
+  const sellPrice = Number(payload.sellPriceIdr || 0);
+
+  if (!supplierSku.includes("--")) {
+    return respond(res, 400, { error: "supplierSku missing --" });
+  }
+  if (!userId) {
+    return respond(res, 400, { error: "userId required" });
+  }
+
+  const { dtu, voucher, ppob } = await getCatalogForInquiry();
+  const resolved = resolveUniplayItem({
+    supplierSku,
+    uniplayNameOverride: nameOverride,
+    catalogItems: [...dtu, ...voucher, ...ppob],
+  });
+
+  if (!resolved.ok) {
+    const status = resolved.ambiguous ? 409 : 404;
+    return respond(res, status, {
+      error: resolved.error,
+      ambiguous: resolved.ambiguous || false,
+      attempts: resolved.attempts,
+    });
+  }
+
+  const { item, denom, matchedVia } = resolved;
+  const entitasId = item.id ?? item.entitas_id ?? item.entitasId;
+  if (!entitasId || !denom.id) {
+    return respond(res, 502, { error: "UniPlay returned missing entitas_id or denom.id" });
+  }
+
+  // Price guard before we burn a UniPlay call. If the cost already exceeds
+  // the sell price, no point asking UniPlay to verify the user — Pay has
+  // to stay blocked either way.
+  const denomPrice = Number(denom.price || 0);
+  if (sellPrice > 0 && denomPrice > sellPrice) {
+    return respond(res, 200, {
+      valid: false,
+      reason: `Modal UniPlay Rp ${denomPrice.toLocaleString("id-ID")} > harga jual Rp ${sellPrice.toLocaleString("id-ID")}. Hubungi admin.`,
+      priceGuard: true,
+      matchedVia,
+      matchedGame: item.name,
+    });
+  }
+
+  try {
+    const result = await inquiryPayment({ entitasId, denomId: denom.id, userId, serverId });
+    const info = result.info || {};
+    const nickname =
+      info.nickname || info.username || info.user_name || info.account_name || info.customer_name || null;
+    return respond(res, 200, {
+      valid: true,
+      inquiryId: result.inquiryId,
+      nickname: nickname ? String(nickname) : null,
+      matchedVia,
+      matchedGame: item.name,
+      price: Number(info.price ?? denomPrice),
+    });
+  } catch (err) {
+    // UniPlay returns the reason in err.message: "INVALID_USER_ID_OR_ADDITIONAL_ID"
+    // or similar. Pass it through so the UI can surface a specific message.
+    const msg = String(err?.message || err);
+    return respond(res, 200, { valid: false, reason: msg, matchedVia, matchedGame: item.name });
+  }
+}
+
 async function handleRequest(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
@@ -253,6 +371,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === "GET" && url.pathname === "/ipaymu/notify") {
       return respond(res, 200, { ok: true, info: "iPaymu webhook endpoint (POST expected)" });
+    }
+    if (req.method === "POST" && url.pathname === "/uniplay/inquiry") {
+      return handleUniplayInquiry(req, res);
     }
     return respond(res, 404, { error: "not found" });
   } catch (err) {

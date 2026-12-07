@@ -7,6 +7,8 @@
 
 import { supabase } from "./supabase.js";
 import { inquiryPayment, confirmPayment, checkOrder, getDTU, getVoucher, getPPOB } from "./uniplay.js";
+import { resolveUniplayItem } from "./uniplay-resolver.js";
+import { notifyAdmin } from "./telegram.js";
 
 const PINCODE = process.env.UNIPLAY_PINCODE;
 
@@ -33,34 +35,47 @@ async function getUniplayCatalog() {
   return catalogCache;
 }
 
-// Simple slug helper — must MATCH sync.js slugify() output exactly
-function slugify(str) {
-  return String(str).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
-}
-
-// Resolve fresh (entitasId, denomId) from UniPlay API using stored stable SKU
-// stable sku format: slugify(game_name) + "--" + slugify(denom_name)
+// Resolve fresh (entitasId, denomId) from UniPlay API using the stored
+// stable SKU. Delegates the catalog-lookup pipeline to
+// uniplay-resolver.js so fulfilment, pre-pay inquiry and the audit
+// script share the same code and the same ambiguity rules.
 async function resolveUniplayIds(order) {
-  if (!order.supplier_sku?.includes("--")) {
-    return { error: `supplier_sku missing "--" separator: ${order.supplier_sku}` };
+  let override = null;
+  if (order.game_id) {
+    const { data: game } = await supabase
+      .from("games")
+      .select("uniplay_name_override")
+      .eq("id", order.game_id)
+      .single();
+    override = game?.uniplay_name_override || null;
   }
 
-  const [gameSlug, denomSlug] = order.supplier_sku.split("--");
   const { dtu, voucher, ppob } = await getUniplayCatalog();
-  const allItems = [...dtu, ...voucher, ...ppob];
+  const result = resolveUniplayItem({
+    supplierSku: order.supplier_sku,
+    uniplayNameOverride: override,
+    catalogItems: [...dtu, ...voucher, ...ppob],
+  });
 
-  const item = allItems.find((it) => slugify(it.name) === gameSlug);
-  if (!item) return { error: `Game not found in UniPlay catalog: ${gameSlug}` };
+  if (!result.ok) {
+    return { error: result.error, attempts: result.attempts, ambiguous: result.ambiguous };
+  }
 
-  const denom = (item.denom || []).find((d) => slugify(d.package) === denomSlug);
-  if (!denom) return { error: `Denom not found: ${denomSlug} dalam ${item.name}` };
-
+  const { item, denom, matchedVia, attempts } = result;
   const entitasId = item.id ?? item.entitas_id ?? item.entitasId;
   if (!entitasId || !denom.id) {
-    return { error: `Missing entitas_id or denom.id in UniPlay response` };
+    return { error: `Missing entitas_id or denom.id in UniPlay response for ${item.name}`, attempts };
   }
 
-  return { entitasId, denomId: denom.id, itemName: item.name, denomName: denom.package };
+  return {
+    entitasId,
+    denomId: denom.id,
+    itemName: item.name,
+    denomName: denom.package,
+    denomPrice: Number(denom.price || 0),
+    matchedVia,
+    attempts,
+  };
 }
 
 /**
@@ -158,11 +173,55 @@ async function fulfillUniPlay(order) {
   // (UniPlay rotates these tokens per call, can't cache)
   const resolved = await resolveUniplayIds(order);
   if (resolved.error) {
+    await appendLog(order.id, {
+      action: "resolve_failed",
+      reason: resolved.error,
+      attempts: resolved.attempts || [],
+      ambiguous: resolved.ambiguous || false,
+    });
     await markFailed(order.id, `resolve IDs: ${resolved.error}`);
     return { success: false, message: resolved.error };
   }
-  const { entitasId, denomId } = resolved;
-  await appendLog(order.id, { action: "resolved_ids", entitasId, denomId });
+  const { entitasId, denomId, denomPrice, itemName, denomName, matchedVia, attempts } = resolved;
+  await appendLog(order.id, {
+    action: "resolved_ids",
+    entitasId,
+    denomId,
+    matchedVia,
+    attempts,
+  });
+
+  // ─── Price safety guard ───
+  // Refuse to fulfil if UniPlay's current cost (denom.price) exceeds
+  // what we're charging the buyer (product_price_idr). This would mean
+  // we'd pay UniPlay more Rupiah than we collected, i.e. sell at a loss.
+  // Pricing drift happens whenever the sheet markup is stale against a
+  // UniPlay cost bump.
+  const sellPrice = Number(order.product_price_idr || 0);
+  if (denomPrice > sellPrice && sellPrice > 0) {
+    const msg = `UniPlay cost Rp ${denomPrice.toLocaleString("id-ID")} > sell price Rp ${sellPrice.toLocaleString("id-ID")}`;
+    await appendLog(order.id, {
+      action: "price_guard_block",
+      denomPrice,
+      sellPrice,
+      itemName,
+      denomName,
+    });
+    await markFailed(order.id, `price guard: ${msg}`);
+    try {
+      await notifyAdmin(
+        `💸 <b>Modal UniPlay > harga jual</b>\n\n` +
+          `Order: <code>${order.order_code}</code>\n` +
+          `Produk: ${order.product_name || denomName}\n` +
+          `Modal UniPlay: <b>Rp ${denomPrice.toLocaleString("id-ID")}</b>\n` +
+          `Harga jual: <b>Rp ${sellPrice.toLocaleString("id-ID")}</b>\n\n` +
+          `Order di-set failed. Naikin markup di sheet atau cek harga UniPlay.`,
+      );
+    } catch (e) {
+      console.error("notifyAdmin price-guard failed:", e?.message || e);
+    }
+    return { success: false, message: msg };
+  }
 
   // Extract user_id / server_id dari custom_data
   const userId = String(order.custom_data?.user_id || order.custom_data?.userId || "");
@@ -280,8 +339,30 @@ async function markFailed(orderId, reason) {
   await appendLog(orderId, { action: "failed", reason });
 }
 
+// Map a UniPlay order_info payload to a Skyra terminal status, or null
+// if the order is still in-flight (UniPlay says pending / processing).
+// UniPlay varies the shape across games — we look at the three fields
+// the docs use most consistently: order_status / trx_status / status.
+// Values are UPPER_CASE strings like "SUCCESS", "PENDING", "FAILED",
+// "REFUNDED", "INVALID_USER_ID_OR_ADDITIONAL_ID".
+export function mapUniPlayCheckStatus(info = {}) {
+  const raw = String(
+    info.order_status || info.trx_status || info.status || info.transaction_status || ""
+  ).toUpperCase();
+  if (!raw) return null;
+  if (raw === "SUCCESS" || raw === "COMPLETED" || raw === "DONE" || raw === "DELIVERED") return "done";
+  if (raw === "FAILED" || raw === "ERROR" || raw === "REJECTED" || raw.startsWith("INVALID_")) return "failed";
+  if (raw === "REFUNDED" || raw === "REFUND") return "refunded";
+  if (raw === "PENDING" || raw === "PROCESSING" || raw === "QUEUED" || raw === "INPROGRESS") return null;
+  return null; // unknown → treat as in-flight, next poll tries again
+}
+
 /**
- * Re-check UniPlay order status (for pending orders)
+ * Re-check UniPlay order status (for pending orders). Returns:
+ *   { success: true,  terminal: "done"|"failed"|"refunded"|null, info, reason? }
+ *   { success: false, message }
+ * The caller uses `terminal` to decide whether to flip order status
+ * and page Telegram; null means UniPlay still has the order in-flight.
  */
 export async function recheckUniPlayOrder(orderId) {
   const { data: order } = await supabase.from("orders").select("*").eq("id", orderId).single();
@@ -289,8 +370,12 @@ export async function recheckUniPlayOrder(orderId) {
 
   try {
     const result = await checkOrder(order.uniplay_order_id);
-    await appendLog(orderId, { action: "recheck", info: result.info });
-    return { success: true, info: result.info };
+    const terminal = mapUniPlayCheckStatus(result.info);
+    const reason = terminal === "failed"
+      ? String(result.info?.order_status || result.info?.status || "FAILED")
+      : undefined;
+    await appendLog(orderId, { action: "recheck", terminal, reason, info: result.info });
+    return { success: true, terminal, info: result.info, reason };
   } catch (err) {
     return { success: false, message: err.message };
   }

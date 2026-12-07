@@ -12,6 +12,7 @@ import { startPoller } from "./src/poller.js";
 import { startBot } from "./src/telegram.js";
 import { startSheetPoller } from "./src/sheet-sync.js";
 import { startHttpServer } from "./src/http-server.js";
+import { startReconcile } from "./src/reconcile.js";
 
 const CRON_SCHEDULE = process.env.CRON_SCHEDULE || "*/15 * * * *";
 
@@ -59,6 +60,9 @@ startSheetPoller();
 
 // 5. HTTP server — iPaymu create payment + webhook (gateway bridge)
 startHttpServer();
+
+// 6. Daily UniPlay reconcile — 23:00 WIB summary to the owner
+startReconcile(23);
 
 console.log("\n✅ Worker running. Press Ctrl+C to stop.");
 

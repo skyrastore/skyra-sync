@@ -6,11 +6,21 @@
 // ═══════════════════════════════════════════════════════════
 
 import { supabase } from "./supabase.js";
-import { fulfillOrder } from "./fulfill.js";
-import { notifyNewOrder, notifyPaid, notifyFulfilled, notifyFailed } from "./telegram.js";
+import { fulfillOrder, recheckUniPlayOrder } from "./fulfill.js";
+import { notifyNewOrder, notifyPaid, notifyFulfilled, notifyFailed, notifyAdmin } from "./telegram.js";
 import { pushOrderToSheet, pokeStockRecompute } from "./sheet-sync.js";
 
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 5000);
+
+// UniPlay fulfilment status polling — runs on its own cadence because
+// checkOrder is a signed, rate-limited call and we only need it once
+// every couple of minutes. A separate `fulfilling_at` cursor on the
+// order row is what we poll against.
+const FULFILLING_POLL_INTERVAL_MS = Number(process.env.FULFILLING_POLL_INTERVAL_MS || 120_000);
+const FULFILLING_STUCK_THRESHOLD_MS = Number(process.env.FULFILLING_STUCK_THRESHOLD_MS || 60 * 60 * 1000);
+// At-most-once alert per order so a stuck row doesn't page the owner on
+// every two-minute tick. Reset only on terminal transition.
+const stuckAlertedOrders = new Set();
 
 // Prevent double-processing within the same tick
 const inflight = new Set();
@@ -122,8 +132,84 @@ async function pollPaidOrders() {
   }
 }
 
+// Poll orders in status='fulfilling' and ask UniPlay what the real state
+// is. Terminal transitions flip the row and fire the Telegram card +
+// sheet write; still-in-flight orders older than FULFILLING_STUCK_
+// THRESHOLD_MS get a one-shot owner alert.
+async function pollFulfillingOrders() {
+  const { data, error } = await supabase
+    .from("orders")
+    .select("id, order_code, supplier, uniplay_order_id, fulfilling_at, product_name")
+    .eq("status", "fulfilling")
+    .eq("supplier", "uniplay")
+    .not("uniplay_order_id", "is", null)
+    .order("fulfilling_at", { ascending: true })
+    .limit(10);
+
+  if (error) {
+    console.error("Poll fulfilling error:", error);
+    return;
+  }
+  if (!data?.length) return;
+
+  for (const row of data) {
+    try {
+      const result = await recheckUniPlayOrder(row.id);
+      if (!result.success) continue;
+
+      if (result.terminal === "done") {
+        await supabase
+          .from("orders")
+          .update({ status: "done", fulfilled_at: new Date().toISOString() })
+          .eq("id", row.id)
+          .eq("status", "fulfilling");
+        const { data: fresh } = await supabase.from("orders").select("*").eq("id", row.id).single();
+        if (fresh) {
+          await notifyFulfilled(fresh);
+          await pushOrderToSheet(fresh);
+          pokeStockRecompute(`poller:recheck-done:${fresh.order_code}`).catch(() => {});
+        }
+        stuckAlertedOrders.delete(row.id);
+      } else if (result.terminal === "failed" || result.terminal === "refunded") {
+        const label = result.terminal === "refunded" ? "refunded" : "failed";
+        await supabase
+          .from("orders")
+          .update({ status: "failed" })
+          .eq("id", row.id)
+          .eq("status", "fulfilling");
+        const { data: fresh } = await supabase.from("orders").select("*").eq("id", row.id).single();
+        if (fresh) {
+          await notifyFailed(fresh, `UniPlay ${label}: ${result.reason || "no reason"}`);
+          await pushOrderToSheet(fresh);
+        }
+        stuckAlertedOrders.delete(row.id);
+      } else if (!stuckAlertedOrders.has(row.id) && row.fulfilling_at) {
+        const stuckForMs = Date.now() - new Date(row.fulfilling_at).getTime();
+        if (stuckForMs > FULFILLING_STUCK_THRESHOLD_MS) {
+          const minutes = Math.round(stuckForMs / 60_000);
+          await notifyAdmin(
+            `⏳ <b>UniPlay stuck</b>\n\n` +
+              `Order: <code>${row.order_code}</code>\n` +
+              `Product: ${row.product_name || "(none)"}\n` +
+              `UniPlay id: <code>${row.uniplay_order_id}</code>\n` +
+              `Stuck for: <b>${minutes} min</b>\n\n` +
+              `Recheck returned no terminal status. Check the UniPlay dashboard.`,
+          );
+          stuckAlertedOrders.add(row.id);
+        }
+      }
+    } catch (e) {
+      console.error(`Recheck ${row.order_code} error:`, e);
+    }
+  }
+}
+
 async function tick() {
   await Promise.allSettled([pollNewPendingOrders(), pollPaidOrders()]);
+}
+
+async function fulfillingTick() {
+  await pollFulfillingOrders().catch((e) => console.error("Fulfilling poll error:", e));
 }
 
 export function startPoller() {
@@ -131,4 +217,8 @@ export function startPoller() {
   setInterval(() => {
     tick().catch((e) => console.error("Poll tick error:", e));
   }, POLL_INTERVAL_MS);
+  console.log(`🔎 UniPlay fulfilling recheck started — interval ${FULFILLING_POLL_INTERVAL_MS}ms`);
+  setInterval(() => {
+    fulfillingTick().catch((e) => console.error("Fulfilling tick error:", e));
+  }, FULFILLING_POLL_INTERVAL_MS);
 }
