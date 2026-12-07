@@ -399,8 +399,30 @@ async function markFailed(orderId, reason) {
   await appendLog(orderId, { action: "failed", reason });
 }
 
+// Map a UniPlay order_info payload to a Skyra terminal status, or null
+// if the order is still in-flight (UniPlay says pending / processing).
+// UniPlay varies the shape across games — we look at the three fields
+// the docs use most consistently: order_status / trx_status / status.
+// Values are UPPER_CASE strings like "SUCCESS", "PENDING", "FAILED",
+// "REFUNDED", "INVALID_USER_ID_OR_ADDITIONAL_ID".
+export function mapUniPlayCheckStatus(info = {}) {
+  const raw = String(
+    info.order_status || info.trx_status || info.status || info.transaction_status || ""
+  ).toUpperCase();
+  if (!raw) return null;
+  if (raw === "SUCCESS" || raw === "COMPLETED" || raw === "DONE" || raw === "DELIVERED") return "done";
+  if (raw === "FAILED" || raw === "ERROR" || raw === "REJECTED" || raw.startsWith("INVALID_")) return "failed";
+  if (raw === "REFUNDED" || raw === "REFUND") return "refunded";
+  if (raw === "PENDING" || raw === "PROCESSING" || raw === "QUEUED" || raw === "INPROGRESS") return null;
+  return null; // unknown → treat as in-flight, next poll tries again
+}
+
 /**
- * Re-check UniPlay order status (for pending orders)
+ * Re-check UniPlay order status (for pending orders). Returns:
+ *   { success: true,  terminal: "done"|"failed"|"refunded"|null, info, reason? }
+ *   { success: false, message }
+ * The caller uses `terminal` to decide whether to flip order status
+ * and page Telegram; null means UniPlay still has the order in-flight.
  */
 export async function recheckUniPlayOrder(orderId) {
   const { data: order } = await supabase.from("orders").select("*").eq("id", orderId).single();
@@ -408,8 +430,12 @@ export async function recheckUniPlayOrder(orderId) {
 
   try {
     const result = await checkOrder(order.uniplay_order_id);
-    await appendLog(orderId, { action: "recheck", info: result.info });
-    return { success: true, info: result.info };
+    const terminal = mapUniPlayCheckStatus(result.info);
+    const reason = terminal === "failed"
+      ? String(result.info?.order_status || result.info?.status || "FAILED")
+      : undefined;
+    await appendLog(orderId, { action: "recheck", terminal, reason, info: result.info });
+    return { success: true, terminal, info: result.info, reason };
   } catch (err) {
     return { success: false, message: err.message };
   }
