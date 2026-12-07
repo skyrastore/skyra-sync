@@ -16,43 +16,57 @@ import { getDTU, getVoucher, getPPOB } from "../src/uniplay.js";
 import { supabase } from "../src/supabase.js";
 import { resolveUniplayItem, buildCatalogIndex, slugify } from "../src/uniplay-resolver.js";
 
-const [dtu, voucher, ppob] = await Promise.all([
-  getDTU().catch((e) => {
-    console.error("getDTU failed:", e.message);
-    return [];
-  }),
-  getVoucher().catch((e) => {
-    console.error("getVoucher failed:", e.message);
-    return [];
-  }),
-  getPPOB().catch((e) => {
-    console.error("getPPOB failed:", e.message);
-    return [];
-  }),
-]);
+// Sequential — UniPlay only honors one live access token at a time.
+// The mutex inside uniplay.js serializes these anyway, but keeping
+// the awaits explicit documents intent and makes a one-off run of
+// this script against an older uniplay.js revision safe too.
+const dtu = await getDTU().catch((e) => {
+  console.error("getDTU failed:", e.message);
+  return [];
+});
+const voucher = await getVoucher().catch((e) => {
+  console.error("getVoucher failed:", e.message);
+  return [];
+});
+const ppob = await getPPOB().catch((e) => {
+  console.error("getPPOB failed:", e.message);
+  return [];
+});
 const catalogItems = [...dtu, ...voucher, ...ppob];
 console.log(`\nCatalog loaded: dtu=${dtu.length} voucher=${voucher.length} ppob=${ppob.length} total=${catalogItems.length}\n`);
 
 const { bySlug } = buildCatalogIndex(catalogItems);
 
-const { data: products, error } = await supabase
-  .from("products")
-  .select("id, supplier_sku, name, game_id, price_idr, games:game_id(slug, name, uniplay_name_override)")
-  .eq("supplier", "uniplay")
-  .eq("is_available", true);
-
-if (error) {
-  console.error("supabase query failed:", error);
-  process.exit(1);
+// Supabase caps a single response at 1000 rows by default, and the catalog
+// currently has ~1700 uniplay products with is_available=true. Paginate
+// through until the server returns fewer than PAGE_SIZE rows so no product
+// gets silently excluded from the audit.
+const PAGE_SIZE = 1000;
+const products = [];
+for (let from = 0; ; from += PAGE_SIZE) {
+  const { data: page, error } = await supabase
+    .from("products")
+    .select("id, supplier_sku, name, game_id, price_idr, games:game_id(slug, name, uniplay_name_override)")
+    .eq("supplier", "uniplay")
+    .eq("is_available", true)
+    .order("id", { ascending: true })
+    .range(from, from + PAGE_SIZE - 1);
+  if (error) {
+    console.error("supabase query failed:", error);
+    process.exit(1);
+  }
+  if (!page || page.length === 0) break;
+  products.push(...page);
+  if (page.length < PAGE_SIZE) break;
 }
 
 console.log(`Products supplier=uniplay, is_available=true: ${products.length}\n`);
 
 const strategyHits = { override: 0, exact: 0, stripOrder: 0, stripCatalog: 0 };
 const skuMissing = [];
-const gameMissing = new Map();          // gameSlug → count
+const gameMissing = new Map();          // gameSlug → count — game NOT matched at all
 const ambiguous = new Map();             // gameSlug → error string
-const denomMismatches = [];              // {sku, matchedGame, via}
+const denomMismatches = [];              // {sku, error} — game OK, denom missing
 const priceLoss = [];                    // {sku, matchedGame, denomPrice, sellPrice}
 
 for (const p of products) {
@@ -68,12 +82,13 @@ for (const p of products) {
   if (!res.ok) {
     if (res.ambiguous) {
       ambiguous.set(sku.split("--")[0], res.error);
+    } else if (res.error.startsWith("Denom not found")) {
+      // Game matched, only the denom slug didn't — record SEPARATELY so a
+      // single mistyped denom doesn't make its game look unmatched.
+      denomMismatches.push({ sku, error: res.error });
     } else {
       const [gameSlug] = sku.split("--");
       gameMissing.set(gameSlug, (gameMissing.get(gameSlug) || 0) + 1);
-      if (res.error.startsWith("Denom not found")) {
-        denomMismatches.push({ sku, error: res.error });
-      }
     }
     continue;
   }

@@ -23,11 +23,14 @@ async function getUniplayCatalog() {
   if (catalogCache.dtu && Date.now() - catalogCache.at < CACHE_TTL_MS) {
     return catalogCache;
   }
-  const [dtu, voucher, ppob] = await Promise.all([
-    getDTU().catch(() => []),
-    getVoucher().catch(() => []),
-    getPPOB().catch(() => []),
-  ]);
+  // UniPlay only honors one live access token at a time; two parallel
+  // category calls would each refresh it and race, so fetch them
+  // sequentially. The mutex inside uniplay.js also serializes these
+  // on its own, but the explicit sequential await keeps the intent
+  // clear to anyone reading this file.
+  const dtu = await getDTU().catch(() => []);
+  const voucher = await getVoucher().catch(() => []);
+  const ppob = await getPPOB().catch(() => []);
   catalogCache.dtu = dtu;
   catalogCache.voucher = voucher;
   catalogCache.ppob = ppob;
