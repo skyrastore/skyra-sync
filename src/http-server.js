@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import { URL } from "node:url";
 import { supabase } from "./supabase.js";
 import { createPayment, fetchTransaction, mapIpaymuStatus } from "./ipaymu.js";
+import { notifyAdmin } from "./telegram.js";
 
 const PORT = Number(process.env.HTTP_PORT || 3001);
 const BRIDGE_SECRET = process.env.GATEWAY_BRIDGE_SECRET || "";
@@ -171,9 +172,25 @@ async function handleIpaymuNotify(req, res) {
     return respond(res, 400, { error: "no referenceId in trx detail" });
   }
 
-  const newStatus = mapIpaymuStatus(trxDetail.status);
+  const newStatus = mapIpaymuStatus(trxDetail);
   if (!newStatus) {
-    console.log(`[ipaymu/notify] unmapped status "${trxDetail.status}" for ${orderCode}`);
+    const rawPair = `desc="${trxDetail.statusDesc || ""}" code=${trxDetail.statusCode === null ? "null" : trxDetail.statusCode}`;
+    console.log(`[ipaymu/notify] unmapped status ${rawPair} for ${orderCode}`);
+    // Page the owner instead of silently dropping: an unknown status
+    // means iPaymu changed something and the next legit payment would
+    // sit as pending_payment until someone noticed.
+    try {
+      await notifyAdmin(
+        `⚠️ <b>iPaymu status unmapped</b>\n\n` +
+          `Order: <code>${orderCode}</code>\n` +
+          `Trx id: <code>${trxId}</code>\n` +
+          `StatusDesc: <code>${trxDetail.statusDesc || "(empty)"}</code>\n` +
+          `StatusCode: <code>${trxDetail.statusCode === null ? "null" : trxDetail.statusCode}</code>\n\n` +
+          `Order was not updated. Add this code/desc to <code>mapIpaymuStatus</code>.`,
+      );
+    } catch (e) {
+      console.warn("[ipaymu/notify] notifyAdmin failed:", e?.message || e);
+    }
     return respond(res, 200, { ok: true, info: "unmapped status" });
   }
 
