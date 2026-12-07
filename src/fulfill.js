@@ -38,8 +38,56 @@ function slugify(str) {
   return String(str).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
 }
 
+// Country/region/edition suffixes that UniPlay occasionally drops or swaps
+// between catalog syncs ("Mobile Legends: Bang Bang - ID" ↔ "Indonesia",
+// "PUBG Mobile - Global" ↔ "Global edition", etc). Resolver strips these
+// from both sides when the exact slug lookup misses so a catalog rename
+// no longer breaks every order for that game. Order is longest-first so
+// the longer suffix matches before its substring (e.g. "all-bind" wins
+// over "bind").
+const COUNTRY_SUFFIXES = [
+  "all-bind", "non-bind", "bind",
+  "exc-id-my-ph-ru-sg-tr",
+  "indonesia", "malaysia", "thailand", "philippines", "russia", "turkey", "singapore",
+  "global", "garena", "sea",
+  "id", "my", "ph", "ru", "tr", "sg", "th",
+];
+
+function stripCountrySuffix(slug) {
+  for (const suf of COUNTRY_SUFFIXES) {
+    if (slug.endsWith(`-${suf}`)) {
+      return slug.slice(0, -(suf.length + 1));
+    }
+  }
+  return slug;
+}
+
+// Build a catalog with slug keys + a stripped-suffix fallback index so
+// rename-tolerant lookup is one hash check, not a scan per order.
+function buildCatalogIndex(allItems) {
+  const bySlug = new Map();
+  const byStripped = new Map();
+  for (const item of allItems) {
+    const s = slugify(item.name);
+    bySlug.set(s, item);
+    const stripped = stripCountrySuffix(s);
+    if (stripped !== s && !byStripped.has(stripped)) {
+      byStripped.set(stripped, item);
+    }
+  }
+  return { bySlug, byStripped };
+}
+
 // Resolve fresh (entitasId, denomId) from UniPlay API using stored stable SKU
-// stable sku format: slugify(game_name) + "--" + slugify(denom_name)
+// stable sku format: slugify(game_name) + "--" + slugify(denom_name).
+//
+// Lookup strategy (first hit wins):
+//   1. games.uniplay_name_override — admin escape hatch when neither
+//      of the automatic matches land.
+//   2. Exact slug match of stored supplier_sku's game part.
+//   3. Stripped-country-suffix match on either side.
+// Every attempt is reported on the order so fulfil_log says exactly
+// which branch rescued (or failed) the lookup.
 async function resolveUniplayIds(order) {
   if (!order.supplier_sku?.includes("--")) {
     return { error: `supplier_sku missing "--" separator: ${order.supplier_sku}` };
@@ -48,19 +96,79 @@ async function resolveUniplayIds(order) {
   const [gameSlug, denomSlug] = order.supplier_sku.split("--");
   const { dtu, voucher, ppob } = await getUniplayCatalog();
   const allItems = [...dtu, ...voucher, ...ppob];
+  const { bySlug, byStripped } = buildCatalogIndex(allItems);
 
-  const item = allItems.find((it) => slugify(it.name) === gameSlug);
-  if (!item) return { error: `Game not found in UniPlay catalog: ${gameSlug}` };
+  const attempts = [];
+  let item = null;
+  let matchedVia = null;
+
+  // 1. Admin override — read it now rather than carry on the order so a fix
+  // ships without new order rows.
+  if (order.game_id) {
+    const { data: game } = await supabase
+      .from("games")
+      .select("uniplay_name_override")
+      .eq("id", order.game_id)
+      .single();
+    const override = game?.uniplay_name_override;
+    if (override) {
+      const overrideSlug = slugify(override);
+      attempts.push({ strategy: "override", slug: overrideSlug });
+      item = bySlug.get(overrideSlug) || null;
+      if (item) matchedVia = "override";
+    }
+  }
+
+  // 2. Exact slug match
+  if (!item) {
+    attempts.push({ strategy: "exact", slug: gameSlug });
+    item = bySlug.get(gameSlug) || null;
+    if (item) matchedVia = "exact";
+  }
+
+  // 3. Stripped-country-suffix match: try stripping each side
+  if (!item) {
+    const stripped = stripCountrySuffix(gameSlug);
+    if (stripped !== gameSlug) {
+      attempts.push({ strategy: "strip-order", slug: stripped });
+      item = bySlug.get(stripped) || byStripped.get(stripped) || null;
+      if (item) matchedVia = "strip-order";
+    }
+  }
+  if (!item) {
+    attempts.push({ strategy: "strip-catalog", slug: gameSlug });
+    item = byStripped.get(gameSlug) || null;
+    if (item) matchedVia = "strip-catalog";
+  }
+
+  if (!item) {
+    return {
+      error: `Game not found in UniPlay catalog: ${gameSlug} (tried ${attempts.length} strategies)`,
+      attempts,
+    };
+  }
 
   const denom = (item.denom || []).find((d) => slugify(d.package) === denomSlug);
-  if (!denom) return { error: `Denom not found: ${denomSlug} dalam ${item.name}` };
+  if (!denom) {
+    return {
+      error: `Denom not found: ${denomSlug} in ${item.name}`,
+      attempts: [...attempts, { strategy: "denom", slug: denomSlug, matchedGame: item.name, matchedVia }],
+    };
+  }
 
   const entitasId = item.id ?? item.entitas_id ?? item.entitasId;
   if (!entitasId || !denom.id) {
-    return { error: `Missing entitas_id or denom.id in UniPlay response` };
+    return { error: `Missing entitas_id or denom.id in UniPlay response for ${item.name}` };
   }
 
-  return { entitasId, denomId: denom.id, itemName: item.name, denomName: denom.package };
+  return {
+    entitasId,
+    denomId: denom.id,
+    itemName: item.name,
+    denomName: denom.package,
+    matchedVia,
+    attempts,
+  };
 }
 
 /**
@@ -158,11 +266,22 @@ async function fulfillUniPlay(order) {
   // (UniPlay rotates these tokens per call, can't cache)
   const resolved = await resolveUniplayIds(order);
   if (resolved.error) {
+    await appendLog(order.id, {
+      action: "resolve_failed",
+      reason: resolved.error,
+      attempts: resolved.attempts || [],
+    });
     await markFailed(order.id, `resolve IDs: ${resolved.error}`);
     return { success: false, message: resolved.error };
   }
-  const { entitasId, denomId } = resolved;
-  await appendLog(order.id, { action: "resolved_ids", entitasId, denomId });
+  const { entitasId, denomId, matchedVia, attempts } = resolved;
+  await appendLog(order.id, {
+    action: "resolved_ids",
+    entitasId,
+    denomId,
+    matchedVia,
+    attempts,
+  });
 
   // Extract user_id / server_id dari custom_data
   const userId = String(order.custom_data?.user_id || order.custom_data?.userId || "");
