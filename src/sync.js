@@ -33,6 +33,18 @@ async function syncCategory(categoryLabel, fetcher, category) {
   const syncedGameIds = new Set();
   const syncedProductIds = new Set();
   let newGames = 0, updatedGames = 0, unchangedGames = 0, newProducts = 0, updatedProducts = 0, unchangedProducts = 0;
+  let skippedHidden = 0;
+
+  // ops_hidden_items is the admin's hide list. Anything with
+  // restored_at IS NULL is still hidden and sync must not resurrect it.
+  // Previously the product upsert unconditionally sent is_available:true,
+  // which flipped hidden rows back on at the next cron tick.
+  const { data: hiddenRows } = await supabase
+    .from("ops_hidden_items")
+    .select("item_type, item_id")
+    .is("restored_at", null);
+  const hiddenGameIds = new Set((hiddenRows || []).filter((r) => r.item_type === "game").map((r) => r.item_id));
+  const hiddenProductIds = new Set((hiddenRows || []).filter((r) => r.item_type === "product").map((r) => r.item_id));
 
   // Pre-fetch current state of every game and product we may touch this cycle,
   // so we can skip no-op writes. Each skipped upsert is one less Supabase log
@@ -156,6 +168,17 @@ async function syncCategory(categoryLabel, fetcher, category) {
       const cost = Number(denom.price);
       const sell = sellPrice(cost);
 
+      const curProd = existingProductBySku.get(compositeSku);
+
+      // Admin hid this product via ops_hidden_items — keep it hidden.
+      // Without this, the unconditional is_available:true below would
+      // flip it back on at every 15-minute cron tick.
+      if (curProd && hiddenProductIds.has(curProd.id)) {
+        syncedProductIds.add(curProd.id);
+        skippedHidden++;
+        continue;
+      }
+
       const productData = {
         game_id: upsertedGame.id,
         name: denom.package,
@@ -174,7 +197,6 @@ async function syncCategory(categoryLabel, fetcher, category) {
       // Skip write if the UniPlay catalog says the same price + name as what's
       // already in the DB. Most sync cycles leave the vast majority of products
       // untouched; this is the single biggest log-volume reduction.
-      const curProd = existingProductBySku.get(compositeSku);
       if (
         curProd &&
         curProd.game_id === productData.game_id &&
@@ -228,9 +250,9 @@ async function syncCategory(categoryLabel, fetcher, category) {
   }
 
   console.log(`  📦 Games: +${newGames} new, ~${updatedGames} updated, ⚡ ${unchangedGames} unchanged`);
-  console.log(`  🎫 Products: +${newProducts} new, ~${updatedProducts} updated, ⚡ ${unchangedProducts} unchanged, ❌ ${marked} marked unavailable`);
+  console.log(`  🎫 Products: +${newProducts} new, ~${updatedProducts} updated, ⚡ ${unchangedProducts} unchanged, ❌ ${marked} marked unavailable, 🙈 ${skippedHidden} hidden (ops_hidden_items)`);
 
-  return { newGames, updatedGames, newProducts, updatedProducts, marked };
+  return { newGames, updatedGames, newProducts, updatedProducts, marked, skippedHidden };
 }
 
 // ─────────────────────────────────────────────
