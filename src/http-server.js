@@ -257,11 +257,12 @@ async function getCatalogForInquiry() {
   if (inquiryCatalogCache.dtu && Date.now() - inquiryCatalogCache.at < INQUIRY_CACHE_TTL_MS) {
     return inquiryCatalogCache;
   }
-  const [dtu, voucher, ppob] = await Promise.all([
-    getDTU().catch(() => []),
-    getVoucher().catch(() => []),
-    getPPOB().catch(() => []),
-  ]);
+  // Sequential — see fulfill.js:getUniplayCatalog for the token-race
+  // reason. The uniplay.js mutex also covers us, but the explicit
+  // order documents intent.
+  const dtu = await getDTU().catch(() => []);
+  const voucher = await getVoucher().catch(() => []);
+  const ppob = await getPPOB().catch(() => []);
   inquiryCatalogCache.dtu = dtu;
   inquiryCatalogCache.voucher = voucher;
   inquiryCatalogCache.ppob = ppob;

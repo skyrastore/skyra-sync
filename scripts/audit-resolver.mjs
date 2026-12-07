@@ -16,20 +16,22 @@ import { getDTU, getVoucher, getPPOB } from "../src/uniplay.js";
 import { supabase } from "../src/supabase.js";
 import { resolveUniplayItem, buildCatalogIndex, slugify } from "../src/uniplay-resolver.js";
 
-const [dtu, voucher, ppob] = await Promise.all([
-  getDTU().catch((e) => {
-    console.error("getDTU failed:", e.message);
-    return [];
-  }),
-  getVoucher().catch((e) => {
-    console.error("getVoucher failed:", e.message);
-    return [];
-  }),
-  getPPOB().catch((e) => {
-    console.error("getPPOB failed:", e.message);
-    return [];
-  }),
-]);
+// Sequential — UniPlay only honors one live access token at a time.
+// The mutex inside uniplay.js serializes these anyway, but keeping
+// the awaits explicit documents intent and makes a one-off run of
+// this script against an older uniplay.js revision safe too.
+const dtu = await getDTU().catch((e) => {
+  console.error("getDTU failed:", e.message);
+  return [];
+});
+const voucher = await getVoucher().catch((e) => {
+  console.error("getVoucher failed:", e.message);
+  return [];
+});
+const ppob = await getPPOB().catch((e) => {
+  console.error("getPPOB failed:", e.message);
+  return [];
+});
 const catalogItems = [...dtu, ...voucher, ...ppob];
 console.log(`\nCatalog loaded: dtu=${dtu.length} voucher=${voucher.length} ppob=${ppob.length} total=${catalogItems.length}\n`);
 
