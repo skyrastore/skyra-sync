@@ -57,6 +57,13 @@ async function send(text, extra = {}) {
   });
 }
 
+// Owner-facing alert used by handlers that hit a condition the model
+// can't resolve (unmapped gateway status, surprising webhook payload).
+// Thin export over `send` so the HTML + chat-id convention stays here.
+export async function notifyAdmin(text, extra = {}) {
+  return await send(text, extra);
+}
+
 async function editMessage(messageId, text, extra = {}) {
   return await tg("editMessageText", {
     chat_id: CHAT_ID,
