@@ -116,6 +116,7 @@ function fmtOrder(o) {
   // opening the order page.
   const pmMap = {
     doku: "💳 QRIS / E-Wallet / Bank",
+    ipaymu: "💳 QRIS / VA / E-Wallet / Retail",
     wallet: "👛 Wallet",
     paypal: "🌐 PayPal",
     wise: "🏦 Wise / bank transfer",
