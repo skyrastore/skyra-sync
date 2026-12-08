@@ -101,6 +101,8 @@ export async function pullPricelist() {
     }
 
     const isSaldoDriven = isExternallyManaged(item.game_slug);
+    const cur = existingBySku.get(item.supplier_sku);
+    const isInsert = !cur;
     const next = {
       game_id,
       name: item.name,
@@ -115,20 +117,22 @@ export async function pullPricelist() {
         ? {}
         : { is_available: item.available !== false }),
       sort_order: Number(item.row_index) || 0, // urut sesuai baris sheet (Apps Script kirim row_index)
-      // category intentionally omitted — owner now manages category via the
-      // RPC update_product_category called from PRODUK UNIPLAY / PRODUK
-      // MANUAL tabs in LPH. Writing it from here would silently clear her
-      // edits every /pullsheet. Match the sync.js (UniPlay) behaviour that
-      // also doesn't send category in its upsert payload.
+      // category rule (#25):
+      //   INSERT (new row): seed from Apps Script if it sent one, else NULL.
+      //     Owner can still edit later via update_product_category RPC.
+      //   UPDATE (existing row): never touched here — owner manages it from
+      //     PRODUK UNIPLAY / PRODUK MANUAL tabs in LPH, and writing it would
+      //     silently clear her edits on every /pullsheet.
+      ...(isInsert && item.kategori_sheet ? { category: item.kategori_sheet } : {}),
     };
 
     // Skip write if nothing user-visible changed. Normalise types since
     // PostgREST may hand back numeric strings for bigint columns. Category
-    // is not in `next`, so it's not in the comparison either — leaving it
-    // untouched in the DB is the whole point. is_available is only compared
-    // when sheet-sync owns it (non-saldo-driven); saldo-driven games have
-    // next.is_available === undefined, so skip the field-level check.
-    const cur = existingBySku.get(item.supplier_sku);
+    // is not in the comparison — on UPDATE it's omitted from `next` so the
+    // DB value is left alone; on INSERT there is no `cur` to compare and
+    // we fall through. is_available is only compared when sheet-sync owns
+    // it (non-saldo-driven); saldo-driven games have next.is_available ===
+    // undefined, so skip the field-level check.
     const availMatches = next.is_available === undefined
       ? true
       : !!cur?.is_available === !!next.is_available;
