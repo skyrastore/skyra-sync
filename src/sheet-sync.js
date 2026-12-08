@@ -261,6 +261,43 @@ export async function pushOrderToSheet(order) {
     return { success: true, skipped: "sandbox" };
   }
 
+  // Modal (cost per unit × qty) — pulled from DB rather than sheet-side
+  // ARRAYFORMULA match. For UniPlay orders the sheet-side lookup was
+  // reading 0 because denoms rotate and the KATALOG WEB tab lags
+  // behind, inflating laba. DB cost_idr is the source of truth; sheet
+  // trusts this field over its own derivation for any row that carries
+  // a non-null value. For joki-mlbb boost orders (product_id=null,
+  // supplier=manual), cost comes from order_cost_ledger — keep the
+  // field null here so sheet's existing fallback keeps working.
+  let costIdrTotal = null;
+  if (order.product_id) {
+    try {
+      const { data: prod } = await supabase
+        .from("products")
+        .select("cost_idr")
+        .eq("id", order.product_id)
+        .maybeSingle();
+      if (prod && typeof prod.cost_idr === "number") {
+        costIdrTotal = prod.cost_idr * (Number(order.qty) || 1);
+      }
+    } catch (e) {
+      console.warn(`cost_idr lookup failed [${order.order_code}]:`, e.message);
+    }
+  }
+
+  // Store-absorbed fee. Only iPaymu QRIS (channel IPAYMU_QRIS) deducts
+  // from settlement without charging the buyer — see
+  // lib/ipaymu-channels.ts: 0.5% MDR + 1.8% H+0 speed = 2.3%
+  // effective. admin_fee_idr on the order is 0 for QRIS (nothing
+  // charged to buyer), so laba would be overstated without this
+  // column. Rounded up to match iPaymu's billing floor behaviour.
+  const isIpaymuQris =
+    (order.payment_method || "").toLowerCase() === "ipaymu" &&
+    (order.doku_channel || "").toUpperCase() === "IPAYMU_QRIS";
+  const storeFeeIdr = isIpaymuQris
+    ? Math.ceil((Number(order.total_idr) || 0) * 0.023)
+    : 0;
+
   const body = {
     action: "upsert_order",
     key: APPS_SCRIPT_SECRET,
@@ -272,13 +309,19 @@ export async function pushOrderToSheet(order) {
       subtotal_idr: Number(order.subtotal_idr) || 0,
       voucher_discount_idr: Number(order.voucher_discount_idr) || 0,
       total_idr: Number(order.total_idr) || 0,
-      // DOKU acquiring cost for this specific transaction — the figure
-      // DOKU deducts on settlement. admin_fee_idr on the order row already
-      // tracks this because the notification webhook recomputes it from the
-      // channel DOKU actually settled on (not the one originally picked in
-      // the UI). Sending this as fee_idr so sheet laba = subtotal − cost −
-      // DOKU fee is accurate even when buyer swapped methods mid-checkout.
+      // DOKU/iPaymu acquiring fee passed to buyer. For QRIS this is 0
+      // (buyer pays no extra) — the merchant-absorbed cut is in
+      // store_fee_idr below so laba = total_idr − cost − fee_idr −
+      // store_fee_idr stays accurate across channels.
       fee_idr: Number(order.admin_fee_idr) || 0,
+      // Merchant-absorbed fee (currently only iPaymu QRIS at 2.3%).
+      // Zero for channels where admin_fee_idr already covers the
+      // buyer-charged slice.
+      store_fee_idr: storeFeeIdr,
+      // Modal × qty from DB; null for rows where no product_id exists
+      // (joki-mlbb boost etc.) — sheet falls back to its ARRAYFORMULA
+      // lookup in that case.
+      cost_idr: costIdrTotal,
       payment_method: order.payment_method || "doku",
       payment_channel: order.payment_channel || null,
       status: order.status || "done",
