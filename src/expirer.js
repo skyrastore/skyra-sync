@@ -1,0 +1,125 @@
+// ═══════════════════════════════════════════════════════════
+// Order Expirer
+//
+// Flips orders stuck in pending_payment for longer than
+// ORDER_EXPIRY_HOURS (default 24) to status=expired.
+// Releases their voucher reservations so the slot the buyer
+// never paid for doesn't count against the voucher's max_uses
+// and the buyer can re-use it on a later order.
+//
+// Fires every ORDER_EXPIRE_POLL_SECONDS (default 300 = 5 min).
+// Idempotent — each run filters on status=pending_payment, so
+// once a row is flipped it never re-enters the batch.
+//
+// Fixes skyrastore/skyra-marketplace#12
+// ═══════════════════════════════════════════════════════════
+
+import cron from "node-cron";
+import { supabase } from "./supabase.js";
+import { pushOrderToSheet } from "./sheet-sync.js";
+
+const EXPIRY_HOURS = Number(process.env.ORDER_EXPIRY_HOURS) || 24;
+const POLL_SECONDS = Number(process.env.ORDER_EXPIRE_POLL_SECONDS) || 300;
+const BATCH_LIMIT = 50; // cap single-run blast to protect the sheet quota
+
+export async function expireStaleOrders() {
+  const cutoff = new Date(Date.now() - EXPIRY_HOURS * 60 * 60 * 1000).toISOString();
+
+  // Fetch first so we can release vouchers + push sheet updates per row.
+  // A bulk UPDATE would be faster but loses the per-row side effects.
+  const { data: stale, error: selErr } = await supabase
+    .from("orders")
+    .select("id, order_code, user_id, voucher_code, voucher_discount_idr, created_at")
+    .eq("status", "pending_payment")
+    .lt("created_at", cutoff)
+    .limit(BATCH_LIMIT);
+
+  if (selErr) {
+    console.error("[expirer] select failed:", selErr.message);
+    return { flipped: 0 };
+  }
+  if (!stale || stale.length === 0) return { flipped: 0 };
+
+  console.log(`[expirer] flipping ${stale.length} stale order(s) → expired`);
+  let flipped = 0;
+
+  for (const order of stale) {
+    // Guarded UPDATE: only flip if the row is still pending_payment.
+    // Protects against a race where the webhook / Telegram set_paid
+    // ran between the SELECT and here.
+    const { data: updated, error: updErr } = await supabase
+      .from("orders")
+      .update({ status: "expired" })
+      .eq("id", order.id)
+      .eq("status", "pending_payment")
+      .select("id, order_code, status, user_id, voucher_code, voucher_discount_idr, game_slug, product_name, qty, subtotal_idr, total_idr, admin_fee_idr, payment_method, doku_channel, ipaymu_channel, custom_data, created_at, paid_at, fulfilled_at")
+      .maybeSingle();
+
+    if (updErr) {
+      console.error(`[expirer] update failed for ${order.order_code}:`, updErr.message);
+      continue;
+    }
+    if (!updated) {
+      // Row slipped out of pending_payment between SELECT and UPDATE —
+      // skip voucher release, nothing to do here.
+      continue;
+    }
+
+    flipped++;
+
+    // Release the per-user voucher reservation so the buyer can try
+    // again later with the same code, and the slot doesn't count
+    // toward max_uses. Skip for VIP (voucher_discount_idr=0 with
+    // voucher_code set is the marker) because VIP never reserves
+    // per-user anyway.
+    if (order.voucher_code && order.user_id && Number(order.voucher_discount_idr || 0) > 0) {
+      const { error: relErr } = await supabase
+        .from("vouchers_claimed")
+        .update({ used_at: null, used_order_id: null })
+        .eq("user_id", order.user_id)
+        .eq("voucher_code", order.voucher_code)
+        .eq("used_order_id", order.id);
+      if (relErr) {
+        console.error(
+          `[expirer] voucher release failed for ${order.order_code}:`,
+          relErr.message,
+        );
+      }
+    }
+
+    // Push the expired status to the sheet so ORDER WEB stops showing
+    // the row as pending in reports. pushOrderToSheet is idempotent on
+    // order_code and flips existing rows in place.
+    try {
+      await pushOrderToSheet(updated);
+    } catch (e) {
+      console.error(
+        `[expirer] sheet push failed for ${order.order_code}:`,
+        e?.message || e,
+      );
+    }
+  }
+
+  return { flipped };
+}
+
+export function startExpirer() {
+  // node-cron syntax: "*/5 * * * *" for 5-min default. We translate the
+  // ORDER_EXPIRE_POLL_SECONDS env into minutes rounded UP, with a floor
+  // of 1 min so a misconfigured env never busy-loops the DB.
+  const minutes = Math.max(1, Math.ceil(POLL_SECONDS / 60));
+  const schedule = `*/${minutes} * * * *`;
+  console.log(`⏳ Expirer schedule: ${schedule} · cutoff: ${EXPIRY_HOURS}h`);
+
+  cron.schedule(schedule, () => {
+    expireStaleOrders().catch((e) =>
+      console.error("[expirer] run failed:", e?.message || e),
+    );
+  });
+
+  // Fire once on boot so a long VPS downtime doesn't hold orders in
+  // pending_payment past their expiry for an extra 5 min.
+  expireStaleOrders().catch((e) =>
+    console.error("[expirer] initial run failed:", e?.message || e),
+  );
+}

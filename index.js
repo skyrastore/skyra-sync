@@ -13,6 +13,7 @@ import { startBot } from "./src/telegram.js";
 import { startSheetPoller } from "./src/sheet-sync.js";
 import { startHttpServer } from "./src/http-server.js";
 import { startReconcile } from "./src/reconcile.js";
+import { startExpirer } from "./src/expirer.js";
 
 const CRON_SCHEDULE = process.env.CRON_SCHEDULE || "*/15 * * * *";
 
@@ -63,6 +64,10 @@ startHttpServer();
 
 // 6. Daily UniPlay reconcile — 23:00 WIB summary to the owner
 startReconcile(23);
+
+// 7. Order expirer — flip pending_payment orders older than 24h to expired,
+//    release their voucher reservations, push the row update to ORDER WEB.
+startExpirer();
 
 console.log("\n✅ Worker running. Press Ctrl+C to stop.");
 
