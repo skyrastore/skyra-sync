@@ -43,7 +43,16 @@ async function tg(method, body) {
     body: JSON.stringify(body),
   });
   const data = await res.json();
-  if (!data.ok) console.error(`TG ${method} failed:`, data.description);
+  if (!data.ok) {
+    // "message is not modified" fires any time an editMessage happens to
+    // be a no-op (same text + markup). It's benign — the content was
+    // already current — so don't log it as an error. Every other reject
+    // still logs.
+    const desc = String(data.description || "").toLowerCase();
+    if (!desc.includes("message is not modified")) {
+      console.error(`TG ${method} failed:`, data.description);
+    }
+  }
   return data;
 }
 
@@ -64,6 +73,16 @@ export async function notifyAdmin(text, extra = {}) {
   return await send(text, extra);
 }
 
+function isNotModifiedError(res) {
+  const desc = String(res?.description || "").toLowerCase();
+  return desc.includes("message is not modified");
+}
+
+// Try to edit; on a real failure (NOT "message is not modified"), post a
+// fresh card via send() so the admin still sees current state + buttons.
+// Returns the Telegram response of whichever call succeeded (or the last
+// one tried). On "not modified", nothing's logged — the content was
+// already up to date, which is a no-op, not an error.
 async function editMessage(messageId, text, extra = {}) {
   const res = await tg("editMessageText", {
     chat_id: CHAT_ID,
@@ -73,18 +92,23 @@ async function editMessage(messageId, text, extra = {}) {
     disable_web_page_preview: true,
     ...extra,
   });
-  // tg() already logs transport errors, but a Telegram-level reject
-  // (bad message_id, "message is not modified", "message to edit not
-  // found") comes back as { ok: false, description, error_code }. Those
-  // are the ones that silently kept admin's set-processing bug alive:
-  // pm2 restart lost orderMessageMap, edit fired on a stale id,
-  // Telegram said "message not found", and we never noticed. Log loud.
-  if (res && res.ok === false) {
-    console.warn(
-      `[telegram] editMessage ${messageId} failed: ${res.description || "unknown"} (code ${res.error_code || "?"})`,
-    );
-  }
-  return res;
+  if (res && res.ok !== false) return res;
+  if (isNotModifiedError(res)) return res;
+  // Real reject (BUTTON_URL_INVALID, message not found after pm2 restart,
+  // stale message id, parse-mode error). tg() already logged the raw
+  // description; we add our own line pointing at the message id so grep is
+  // easier. Then fall through to a fresh send() so the card isn't lost.
+  console.warn(
+    `[telegram] editMessage ${messageId} failed: ${res?.description || "unknown"} (code ${res?.error_code || "?"}); posting fresh card instead`,
+  );
+  const fallback = await tg("sendMessage", {
+    chat_id: CHAT_ID,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    ...extra,
+  });
+  return fallback;
 }
 
 // Prefer the message the admin actually tapped (cb.message.message_id)
@@ -115,6 +139,24 @@ function fmtIDR(n) {
   return "Rp " + Number(n).toLocaleString("id-ID");
 }
 
+// Build the wa.me digits part from a buyer-entered phone string:
+//   "081234"      → "6281234"   (leading 0 → 62)
+//   "+62812..."   → "62812..."  (strip the +)
+//   "62812..."    → "62812..."  (leave as-is)
+//   "60812..."    → "60812..."  (Malaysian prefix, leave)
+//   ""            → ""          (no phone → no link)
+// Anything shorter than ~8 digits after normalization is considered invalid
+// and the caller renders plain text instead.
+function waDigits(raw) {
+  const digitsOnly = String(raw || "").replace(/\D/g, "");
+  if (!digitsOnly) return "";
+  // Leading 0 is Indonesia local → international 62. Other country codes
+  // (62, 60, 65, …) come in already-international from the form and are
+  // left alone.
+  const normalized = digitsOnly.startsWith("0") ? "62" + digitsOnly.slice(1) : digitsOnly;
+  return normalized.length >= 8 ? normalized : "";
+}
+
 function fmtOrder(o) {
   const custom = Object.entries(o.custom_data || {})
     .map(([k, v]) => `   • ${esc(k)}: <code>${esc(v)}</code>`)
@@ -132,8 +174,17 @@ function fmtOrder(o) {
   }[o.status] || "❓";
 
   const qtyLine = o.qty && o.qty > 1 ? ` <i>(×${o.qty})</i>` : "";
+  // Phone becomes a wa.me link when we can parse it. Display text stays the
+  // original (escaped) so admin still sees exactly what the buyer entered;
+  // the <a> wrapper only affects the tap target.
+  const phoneDigitsForLink = o.phone ? waDigits(o.phone) : "";
+  const phoneLine = o.phone
+    ? phoneDigitsForLink
+      ? `📱 <a href="https://wa.me/${phoneDigitsForLink}">${esc(o.phone)}</a>`
+      : `📱 ${esc(o.phone)}`
+    : null;
   const contactLines = [
-    o.phone ? `📱 ${esc(o.phone)}` : null,
+    phoneLine,
     o.email ? `📧 ${esc(o.email)}` : null,
   ].filter(Boolean).join("\n");
 
@@ -208,37 +259,32 @@ function fmtJakarta(iso) {
 // Hera clicks the button → WA opens on her device with pre-filled
 // text to the customer's phone. No WA gateway needed.
 // ─────────────────────────────────────────────
+// Telegram inline-button URLs are capped at 256 bytes (hard reject with
+// BUTTON_URL_INVALID, and it takes the whole editMessage down with it —
+// see the FULFILLED-card regression). The invoice template used to blow
+// past that limit once urlencoded. Keep the prefilled WA text minimal;
+// the full details are on /order/{code} anyway, and admin can edit the
+// message before sending.
 function buildInvoiceWaUrl(order) {
-  const phoneDigits = String(order.phone || "").replace(/\D/g, "");
-  if (!phoneDigits) return null; // customer pakai email → tombol WA ga ditampilkan
-  const qtyLine = order.qty && order.qty > 1 ? `🔢 Qty: ${order.qty}×\n` : "";
+  const digits = waDigits(order.phone);
+  if (!digits) return null; // customer pakai email → tombol WA ga ditampilkan
   const msg =
-    `Halo kak! Pesanan kamu di Skyra Store selesai ✨\n\n` +
-    `📝 Kode Order: ${order.order_code}\n` +
-    `🎮 ${order.game_name}\n` +
-    `💎 ${order.product_name}\n` +
-    qtyLine +
-    `💰 Total: ${fmtIDR(order.total_idr)}\n\n` +
-    `Cek detail lengkap: ${SITE_URL}/order/${order.order_code}\n\n` +
-    `Makasih udah top up di Skyra! 🙏`;
-  return `https://wa.me/${phoneDigits}?text=${encodeURIComponent(msg)}`;
+    `Halo kak! Order ${order.order_code} di Skyra Store selesai ✨\n` +
+    `Detail: ${SITE_URL}/order/${order.order_code}`;
+  const url = `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`;
+  // Belt-and-suspenders: if a future edit makes this template longer again,
+  // drop the ?text= query and ship a bare wa.me link rather than crash the
+  // entire card. 256-byte limit per Bot API.
+  if (url.length > 240) return `https://wa.me/${digits}`;
+  return url;
 }
 
-function buildInvoiceMailtoUrl(order) {
-  if (!order.email) return null;
-  const qtyLine = order.qty && order.qty > 1 ? `Qty: ${order.qty}×\n` : "";
-  const subject = `[Skyra Store] Pesanan ${order.order_code} Selesai`;
-  const body =
-    `Halo kak!\n\nPesanan kamu di Skyra Store selesai ✨\n\n` +
-    `Kode Order: ${order.order_code}\n` +
-    `Game: ${order.game_name}\n` +
-    `Paket: ${order.product_name}\n` +
-    qtyLine +
-    `Total: ${fmtIDR(order.total_idr)}\n\n` +
-    `Cek detail: ${SITE_URL}/order/${order.order_code}\n\n` +
-    `Makasih udah top up di Skyra! 🙏`;
-  return `mailto:${order.email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-}
+// buildInvoiceMailtoUrl was removed — Telegram inline buttons only accept
+// http(s):// and tg:// schemes. A mailto: URL triggers BUTTON_URL_INVALID,
+// which rejects the editMessage entirely and left admin's card stuck on
+// PROCESSING (SKY-20261208-295CD8). If the email prefill is wanted back,
+// add a /invoice-mail/[code] redirect route on skyra-marketplace that
+// returns a 302 to a built mailto: URL, and wire the button to that.
 
 // ─────────────────────────────────────────────
 // Notification helpers (called from poller / webhook)
@@ -350,18 +396,26 @@ function refundRow(order) {
 // edit target the message the admin just tapped from, which survives a
 // pm2 restart that wiped orderMessageMap.
 export async function notifyFulfilled(order, cb = null) {
-  const msg = `✅ <b>ORDER FULFILLED</b>\n\n${fmtOrder(order)}`;
-
-  // Click-to-WA / Email invoice button — Hera clicks, WA/Mail opens with pre-filled text to customer
+  // Invoice links go inside the HTML body, not in an inline URL button.
+  // Telegram's Bot API rejects the entire editMessage with BUTTON_URL_INVALID
+  // if any inline button has a non-http(s)/tg URL or exceeds 256 bytes;
+  // mailto: triggered that on SKY-20261208-295CD8, and an over-long wa.me
+  // URL could do the same. HTML anchors have no such constraint, and
+  // Telegram auto-renders them inline.
   const waUrl = buildInvoiceWaUrl(order);
-  const mailUrl = buildInvoiceMailtoUrl(order);
-  const inviteRow = [];
-  if (waUrl) inviteRow.push({ text: "📤 Kirim Invoice (WA)", url: waUrl });
-  if (mailUrl) inviteRow.push({ text: "📧 Kirim Invoice (Email)", url: mailUrl });
-  const rows = [];
-  if (inviteRow.length) rows.push(inviteRow);
-  rows.push(refundRow(order));
-  const keyboard = { inline_keyboard: rows };
+  const invoiceLines = [];
+  if (waUrl) invoiceLines.push(`📤 <a href="${waUrl}">Kirim invoice via WA</a>`);
+  if (order.email) {
+    // Display the email as text — Telegram auto-links it to the device's
+    // mail client on tap. Subject hint lives next to it so admin knows
+    // what to type (the mailto: prefill is gone with the URL-button).
+    invoiceLines.push(`📧 ${esc(order.email)} · subject: <code>Order ${esc(order.order_code)} selesai</code>`);
+  }
+  const invoiceBlock = invoiceLines.length ? `\n\n${invoiceLines.join("\n")}` : "";
+  const msg = `✅ <b>ORDER FULFILLED</b>\n\n${fmtOrder(order)}${invoiceBlock}`;
+
+  // Keyboard is callback-only now — no URL buttons at all for this card.
+  const keyboard = { inline_keyboard: [refundRow(order)] };
 
   const mid = pickMessageId(cb, order.id);
   if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
