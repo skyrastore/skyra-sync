@@ -65,7 +65,7 @@ export async function notifyAdmin(text, extra = {}) {
 }
 
 async function editMessage(messageId, text, extra = {}) {
-  return await tg("editMessageText", {
+  const res = await tg("editMessageText", {
     chat_id: CHAT_ID,
     message_id: messageId,
     text,
@@ -73,6 +73,27 @@ async function editMessage(messageId, text, extra = {}) {
     disable_web_page_preview: true,
     ...extra,
   });
+  // tg() already logs transport errors, but a Telegram-level reject
+  // (bad message_id, "message is not modified", "message to edit not
+  // found") comes back as { ok: false, description, error_code }. Those
+  // are the ones that silently kept admin's set-processing bug alive:
+  // pm2 restart lost orderMessageMap, edit fired on a stale id,
+  // Telegram said "message not found", and we never noticed. Log loud.
+  if (res && res.ok === false) {
+    console.warn(
+      `[telegram] editMessage ${messageId} failed: ${res.description || "unknown"} (code ${res.error_code || "?"})`,
+    );
+  }
+  return res;
+}
+
+// Prefer the message the admin actually tapped (cb.message.message_id)
+// as the edit target; fall back to the in-memory orderMessageMap when
+// we're outside a callback (poller, webhook, cron). The callback id is
+// authoritative — it's the exact message Telegram just surfaced the
+// button from — and it survives pm2 restarts, which wipe the map.
+function pickMessageId(cb, orderId) {
+  return cb?.message?.message_id || orderMessageMap.get(orderId);
 }
 
 // HTML-escape user-supplied values so they can't break the message parse
@@ -324,7 +345,11 @@ function refundRow(order) {
   return [{ text: "💸 REFUND", callback_data: `refund_start:${order.id}` }];
 }
 
-export async function notifyFulfilled(order) {
+// cb is the Telegram callback (optional) — only present when this is
+// triggered by an admin tapping a button. Threading it through lets the
+// edit target the message the admin just tapped from, which survives a
+// pm2 restart that wiped orderMessageMap.
+export async function notifyFulfilled(order, cb = null) {
   const msg = `✅ <b>ORDER FULFILLED</b>\n\n${fmtOrder(order)}`;
 
   // Click-to-WA / Email invoice button — Hera clicks, WA/Mail opens with pre-filled text to customer
@@ -338,12 +363,12 @@ export async function notifyFulfilled(order) {
   rows.push(refundRow(order));
   const keyboard = { inline_keyboard: rows };
 
-  const mid = orderMessageMap.get(order.id);
+  const mid = pickMessageId(cb, order.id);
   if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
   else await send(msg, { reply_markup: keyboard });
 }
 
-export async function notifyFailed(order, reason) {
+export async function notifyFailed(order, reason, cb = null) {
   const keyboard = {
     inline_keyboard: [
       [
@@ -354,7 +379,7 @@ export async function notifyFailed(order, reason) {
     ],
   };
   const msg = `❌ <b>ORDER FAILED</b>\n\n${fmtOrder(order)}\n\n⚠️ <i>${esc(reason)}</i>`;
-  const mid = orderMessageMap.get(order.id);
+  const mid = pickMessageId(cb, order.id);
   if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
   else await send(msg, { reply_markup: keyboard });
 }
@@ -389,7 +414,7 @@ async function showPickGifter(cb, order) {
     { text: `${g.name} — sisa $${g.sisa_usd.toFixed(2)}`, callback_data: `pick_gifter:${order.id}:${g.name}` },
   ]));
   const keyboard = { inline_keyboard: buttons };
-  const mid = orderMessageMap.get(order.id) || cb.message?.message_id;
+  const mid = pickMessageId(cb, order.id);
   const text = `🎁 <b>PILIH GIFTER</b>\n\n${fmtOrder(order)}\n\n<i>Siapa yang kirim gift ini? (pilih yang saldonya cukup)</i>`;
   if (mid) await editMessage(mid, text, { reply_markup: keyboard });
   else await send(text, { reply_markup: keyboard });
@@ -409,7 +434,7 @@ async function showAssignGifter(cb, order) {
     { text: `${g.name} — sisa $${g.sisa_usd.toFixed(2)}`, callback_data: `assign_gifter:${order.id}:${g.name}` },
   ]));
   const keyboard = { inline_keyboard: buttons };
-  const mid = orderMessageMap.get(order.id) || cb.message?.message_id;
+  const mid = pickMessageId(cb, order.id);
   const text = `🎁 <b>ASSIGN GIFTER</b>\n\n${fmtOrder(order)}\n\n<i>Buyer akan diminta add friend gifter ini. Pilih yang saldonya cukup.</i>`;
   if (mid) await editMessage(mid, text, { reply_markup: keyboard });
   else await send(text, { reply_markup: keyboard });
@@ -479,7 +504,7 @@ async function handleCallback(cb) {
 
     if (order) {
       await answerCallback(cb.id, "Cancelled");
-      const mid = orderMessageMap.get(orderId);
+      const mid = pickMessageId(cb, orderId);
       if (mid) await editMessage(mid, `🚫 <b>CANCELLED</b>\n\n${fmtOrder(order)}`, {});
       await pushOrderToSheet(order); // cancelled → sheet (biar laba = 0)
     }
@@ -502,26 +527,63 @@ async function handleCallback(cb) {
   }
 
   if (action === "set_processing") {
+    // Idempotent: if the poller already flipped paid → fulfilling (auto-
+    // fulfillment path), admin's button press lands on a row that is no
+    // longer "paid". Instead of refusing, read the current row and re-
+    // render the DONE/FAILED card so the admin UI matches DB truth.
+    const { data: existing } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("id", orderId)
+      .single();
+    if (!existing) {
+      await answerCallback(cb.id, "Order not found");
+      return;
+    }
+
+    const keyboard = {
+      inline_keyboard: [[
+        { text: "✅ Mark DONE", callback_data: `mark_done:${orderId}` },
+        { text: "❌ Mark FAILED", callback_data: `mark_failed:${orderId}` },
+      ]],
+    };
+    const renderProcessing = async (order, toast) => {
+      await answerCallback(cb.id, toast);
+      const mid = pickMessageId(cb, orderId);
+      if (mid) await editMessage(mid, `⚙️ <b>PROCESSING</b>\n\n${fmtOrder(order)}`, { reply_markup: keyboard });
+    };
+
+    if (existing.status === "fulfilling") {
+      // Already processing — just make the card reflect it. Don't push
+      // to sheet again; the status row is already in sync.
+      await renderProcessing(existing, "Sudah processing");
+      return;
+    }
+
+    if (existing.status !== "paid") {
+      await answerCallback(cb.id, `Can't set processing (current: ${existing.status})`);
+      return;
+    }
+
     const { data: order } = await supabase
       .from("orders")
       .update({ status: "fulfilling", fulfilling_at: new Date().toISOString() })
       .eq("id", orderId)
-      .in("status", ["paid"])
+      .eq("status", "paid")
       .select()
       .single();
     if (order) {
-      await answerCallback(cb.id, "Marked as processing");
-      const mid = orderMessageMap.get(orderId);
-      const keyboard = {
-        inline_keyboard: [[
-          { text: "✅ Mark DONE", callback_data: `mark_done:${orderId}` },
-          { text: "❌ Mark FAILED", callback_data: `mark_failed:${orderId}` },
-        ]],
-      };
-      if (mid) await editMessage(mid, `⚙️ <b>PROCESSING</b>\n\n${fmtOrder(order)}`, { reply_markup: keyboard });
+      await renderProcessing(order, "Marked as processing");
       await pushOrderToSheet(order); // update sheet status → fulfilling
     } else {
-      await answerCallback(cb.id, "Can't set processing (bukan paid)");
+      // Race: another worker flipped status between the select and the
+      // conditional update. Re-read and show whatever's authoritative now.
+      const { data: fresh } = await supabase.from("orders").select("*").eq("id", orderId).single();
+      if (fresh && fresh.status === "fulfilling") {
+        await renderProcessing(fresh, "Sudah processing");
+      } else {
+        await answerCallback(cb.id, `Can't set processing (current: ${fresh?.status || "unknown"})`);
+      }
     }
     return;
   }
@@ -548,11 +610,20 @@ async function handleCallback(cb) {
       .single();
     if (order) {
       await answerCallback(cb.id, "Marked DONE ✅");
-      await notifyFulfilled(order);
+      await notifyFulfilled(order, cb);
       await pushOrderToSheet(order); // manual done → ORDER WEB
       pokeStockRecompute(`telegram:done:${order.order_code}`).catch(() => {});
     } else {
-      await answerCallback(cb.id, "Can't mark done (status ga match)");
+      // Status wasn't in the allowed set; show what it actually is.
+      const { data: fresh } = await supabase.from("orders").select("status").eq("id", orderId).single();
+      if (fresh && fresh.status === "done") {
+        // Already done, make the card reflect it rather than erroring.
+        const { data: full } = await supabase.from("orders").select("*").eq("id", orderId).single();
+        if (full) await notifyFulfilled(full, cb);
+        await answerCallback(cb.id, "Sudah done");
+      } else {
+        await answerCallback(cb.id, `Can't mark done (current: ${fresh?.status || "unknown"})`);
+      }
     }
     return;
   }
@@ -575,7 +646,7 @@ async function handleCallback(cb) {
       .single();
     if (order) {
       await answerCallback(cb.id, `Gifter ${gifterName} ✓`);
-      await notifyFulfilled(order);
+      await notifyFulfilled(order, cb);
       await pushOrderToSheet(order);
       pokeStockRecompute(`telegram:gift-done:${order.order_code}`).catch(() => {});
     } else {
@@ -656,8 +727,10 @@ async function handleCallback(cb) {
       .single();
     if (order) {
       await answerCallback(cb.id, "Marked FAILED ❌");
-      await notifyFailed(order, "Manual admin override");
+      await notifyFailed(order, "Manual admin override", cb);
       await pushOrderToSheet(order); // failed → sheet (laba 0)
+    } else {
+      await answerCallback(cb.id, "Can't mark failed (order not found)");
     }
     return;
   }
