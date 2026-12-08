@@ -260,8 +260,32 @@ export async function pokeStockRecompute(source) {
 // di sheet via ARRAYFORMULA matching game_slug + product_name ke PRODUK /
 // KATALOG WEB.
 // ─────────────────────────────────────────────
-export async function pushOrderToSheet(order) {
+export async function pushOrderToSheet(orderInput) {
   if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) return { success: false };
+
+  // Authoritative re-fetch of the row — fixes #33. Callers used to pass
+  // whatever object they had on hand (full row from .select("*"), or a
+  // slimmer shape from an .update().select(...) with an explicit column
+  // list), and in some paths payment_method / doku_channel / total_idr
+  // arrived undefined. The store_fee_idr computation silently resolved
+  // to 0 for those pushes, so QRIS orders landed in ORDER WEB with
+  // fee=0 and overstated laba. DB is the single source of truth here —
+  // the push is always best-effort "echo the current row" anyway.
+  let order = null;
+  if (orderInput?.id) {
+    const { data } = await supabase.from("orders").select("*").eq("id", orderInput.id).maybeSingle();
+    order = data;
+  } else if (orderInput?.order_code) {
+    const { data } = await supabase.from("orders").select("*").eq("order_code", orderInput.order_code).maybeSingle();
+    order = data;
+  }
+  if (!order) {
+    // Fallback: trust the caller's object (nothing to re-fetch by).
+    // Logs loudly so a regression that strips id+order_code is visible.
+    console.warn(`[sheet-sync] pushOrderToSheet: could not re-fetch order, falling back to passed-in object (code=${orderInput?.order_code || "?"})`);
+    order = orderInput || {};
+  }
+
   if (!ANY_GATEWAY_IS_PRODUCTION) {
     console.log(`📊 Sheet push SKIPPED for ${order.order_code} (both gateways sandbox — not a real order)`);
     return { success: true, skipped: "sandbox" };
@@ -298,6 +322,10 @@ export async function pushOrderToSheet(order) {
   // without this column. Rate pulled from IPAYMU_QRIS_FEE_PCT so
   // Realtime Settlement (+1.8%) is a one-line env flip, not a code
   // change. Rounded up to match iPaymu's billing floor behaviour.
+  //
+  // Fields read from the DB-authoritative `order` above — the whole
+  // reason #33 existed was callers passing payment_method=undefined
+  // here and silently failing the check.
   const isIpaymuQris =
     (order.payment_method || "").toLowerCase() === "ipaymu" &&
     (order.doku_channel || "").toUpperCase() === "IPAYMU_QRIS";
@@ -321,7 +349,7 @@ export async function pushOrderToSheet(order) {
       // store_fee_idr below so laba = total_idr − cost − fee_idr −
       // store_fee_idr stays accurate across channels.
       fee_idr: Number(order.admin_fee_idr) || 0,
-      // Merchant-absorbed fee (currently only iPaymu QRIS at 2.3%).
+      // Merchant-absorbed fee (currently only iPaymu QRIS at 0.5%).
       // Zero for channels where admin_fee_idr already covers the
       // buyer-charged slice.
       store_fee_idr: storeFeeIdr,
