@@ -52,7 +52,11 @@ export async function expireStaleOrders() {
       .update({ status: "expired" })
       .eq("id", order.id)
       .eq("status", "pending_payment")
-      .select("id, order_code, status, user_id, voucher_code, voucher_discount_idr, game_slug, product_name, qty, subtotal_idr, total_idr, admin_fee_idr, payment_method, doku_channel, ipaymu_channel, custom_data, created_at, paid_at, fulfilled_at")
+      // Match telegram.js pattern: return every column so pushOrderToSheet
+      // gets the full shape it expects. An explicit column list bit us
+      // once by naming a column that doesn't exist (orders.ipaymu_channel) —
+      // PostgREST rejects the whole request, and nothing flips.
+      .select()
       .maybeSingle();
 
     if (updErr) {
