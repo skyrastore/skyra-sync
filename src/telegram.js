@@ -514,11 +514,34 @@ export async function notifyPaid(order) {
   }
 }
 
-// Refund button row for final-status orders. refund_order RPC rejects
-// orders that are already refunded, so leaving the button on an edited
-// message after a refund is harmless — the second click errors cleanly.
-function refundRow(order) {
-  return [{ text: "💸 REFUND", callback_data: `refund_start:${order.id}` }];
+// International payments (PayPal, Wise) are non-refundable by policy
+// and the refund_order RPC also rejects them. Suppress the REFUND
+// button + /refund entry point for those orders so admin can't tap
+// something that will error.
+function isInternationalPayment(order) {
+  const m = (order.payment_method || "").toLowerCase();
+  return m === "paypal" || m === "wise";
+}
+
+// Refund fee: 0.7% of total, rounded up (matches the DB default on
+// refund_order.p_fee_pct). Mirrored in the bot UI so admin sees the
+// same number the RPC will compute — bot never *sends* p_fee_pct so
+// the DB default stays authoritative.
+const REFUND_FEE_PCT = 0.007;
+function refundBreakdown(totalIdr) {
+  const fee = Math.ceil(Number(totalIdr || 0) * REFUND_FEE_PCT);
+  const net = Math.max(0, Number(totalIdr || 0) - fee);
+  return { fee, net };
+}
+
+// Rows (0 or 1) of refund buttons for a final-status card. Returns an
+// empty array for intl orders so the keyboard caller can spread it
+// without a dead row. refund_order RPC also rejects already-refunded
+// orders, so leaving the button on an edited message after a refund
+// is harmless — the second click errors cleanly.
+function refundRows(order) {
+  if (isInternationalPayment(order)) return [];
+  return [[{ text: "💸 REFUND", callback_data: `refund_start:${order.id}` }]];
 }
 
 // cb is the Telegram callback (optional) — only present when this is
@@ -545,7 +568,7 @@ export async function notifyFulfilled(order, cb = null) {
   const msg = `✅ <b>ORDER FULFILLED</b>\n\n${fmtOrder(order)}${invoiceBlock}`;
 
   // Keyboard is callback-only now — no URL buttons at all for this card.
-  const keyboard = { inline_keyboard: [refundRow(order)] };
+  const keyboard = { inline_keyboard: [...refundRows(order)] };
 
   const mid = pickMessageId(cb, order.id);
   if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
@@ -559,7 +582,7 @@ export async function notifyFailed(order, reason, cb = null) {
         { text: "🔁 Retry", callback_data: `retry:${order.id}` },
         { text: "🔍 Recheck UniPlay", callback_data: `recheck:${order.id}` },
       ],
-      refundRow(order),
+      ...refundRows(order),
     ],
   };
   const msg = `❌ <b>ORDER FAILED</b>\n\n${fmtOrder(order)}\n\n⚠️ <i>${esc(reason)}</i>`;
@@ -570,10 +593,19 @@ export async function notifyFailed(order, reason, cb = null) {
 
 async function notifyRefunded(order, refundResult, adminLabel) {
   const header = `💸 <b>ORDER REFUNDED</b>`;
+  // Prefer the fee/net the RPC actually computed; fall back to a local
+  // calc only if an older RPC build returns no fields (defensive, not
+  // expected post-#61 DB fix).
+  const total = Number(refundResult.total_idr ?? order.total_idr ?? 0);
+  const fallback = refundBreakdown(total);
+  const fee = Number(refundResult.fee_idr ?? fallback.fee);
+  const net = Number(refundResult.net_idr ?? fallback.net);
+
+  const feeLine = `<i>Potongan 0,7%: ${fmtIDR(fee)}</i>`;
   const modeText =
     refundResult.mode === "wallet"
-      ? `👛 <b>Wallet credit</b> ${fmtIDR(refundResult.total_idr)} → saldo baru ${fmtIDR(refundResult.new_balance ?? 0)}`
-      : `📤 <b>Manual transfer</b> ${fmtIDR(refundResult.total_idr)} (admin kirim ke user via WA)`;
+      ? `👛 <b>Wallet credit</b> ${fmtIDR(net)} → saldo baru ${fmtIDR(refundResult.new_balance ?? 0)}\n${feeLine}`
+      : `📤 <b>Manual transfer</b> ${fmtIDR(net)} (admin kirim ke user via WA)\n${feeLine}`;
   const by = adminLabel ? `\n\n<i>By: ${esc(adminLabel)}</i>` : "";
   const msg = `${header}\n\n${fmtOrder(order)}\n\n${modeText}${by}`;
   const mid = orderMessageMap.get(order.id);
@@ -947,6 +979,10 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Order not found");
       return;
     }
+    if (isInternationalPayment(order)) {
+      await answerCallback(cb.id, "Order internasional (PayPal/Wise) tidak bisa di-refund");
+      return;
+    }
     if (!["done", "failed"].includes(order.status)) {
       await answerCallback(cb.id, `Status ${order.status} — refund hanya untuk done/failed`);
       return;
@@ -965,10 +1001,12 @@ async function handleCallback(cb) {
         [{ text: "◀ Batal", callback_data: `refund_cancel:${orderId}` }],
       ],
     };
+    const { fee: pickFee, net: pickNet } = refundBreakdown(order.total_idr);
     const text =
       `💸 <b>PILIH MODE REFUND</b>\n\n${fmtOrder(order)}\n\n` +
-      `• <b>Wallet</b>: saldo user ditambah ${fmtIDR(order.total_idr)} otomatis\n` +
-      `• <b>Manual</b>: kamu transfer sendiri ke user via WA, bot tandai refunded` +
+      `Total: ${fmtIDR(order.total_idr)} · Potongan 0,7%: ${fmtIDR(pickFee)} · Bersih: <b>${fmtIDR(pickNet)}</b>\n\n` +
+      `• <b>Wallet</b>: saldo user ditambah ${fmtIDR(pickNet)} otomatis\n` +
+      `• <b>Manual</b>: kamu transfer ${fmtIDR(pickNet)} (bersih) ke user via WA, bot tandai refunded` +
       (canWallet ? "" : `\n\n<i>⚠️ Order guest (tanpa akun) — wallet mode nggak bisa.</i>`);
     const mid = cb.message?.message_id;
     if (mid) await editMessage(mid, text, { reply_markup: keyboard });
@@ -993,19 +1031,24 @@ async function handleCallback(cb) {
       .eq("id", orderId)
       .single();
     if (!order) { await answerCallback(cb.id, "Order not found"); return; }
+    if (isInternationalPayment(order)) {
+      await answerCallback(cb.id, "Order internasional tidak bisa di-refund");
+      return;
+    }
     if (order.refunded_at) {
       await answerCallback(cb.id, "Sudah di-refund");
       return;
     }
+    const { fee: confirmFee, net: confirmNet } = refundBreakdown(order.total_idr);
     const modeLabel = mode === "wallet"
-      ? `👛 Wallet credit (${fmtIDR(order.total_idr)} → saldo user)`
-      : `📤 Manual (kamu transfer sendiri ${fmtIDR(order.total_idr)})`;
+      ? `👛 Wallet credit (${fmtIDR(confirmNet)} → saldo user)`
+      : `📤 Manual (kamu transfer ${fmtIDR(confirmNet)} ke user)`;
     const userLine = order.user_id
       ? `User: <code>${esc(order.email || order.user_id)}</code>`
       : `User: <i>guest</i> (${esc(order.email || order.phone || "no contact")})`;
     const keyboard = {
       inline_keyboard: [
-        [{ text: `✅ YA, REFUND ${fmtIDR(order.total_idr)}`, callback_data: `refund_do:${orderId}:${mode}` }],
+        [{ text: `✅ YA, REFUND ${fmtIDR(confirmNet)}`, callback_data: `refund_do:${orderId}:${mode}` }],
         [{ text: "◀ Batal", callback_data: `refund_cancel:${orderId}` }],
       ],
     };
@@ -1013,7 +1056,9 @@ async function handleCallback(cb) {
       `💸 <b>KONFIRMASI REFUND</b>\n\n` +
       `Order: <code>${esc(order.order_code)}</code>\n` +
       `${userLine}\n` +
-      `Jumlah: <b>${fmtIDR(order.total_idr)}</b>\n` +
+      `Total order: ${fmtIDR(order.total_idr)}\n` +
+      `Potongan 0,7%: ${fmtIDR(confirmFee)}\n` +
+      `Dikembalikan: <b>${fmtIDR(confirmNet)}</b>\n` +
       `Mode: ${modeLabel}\n\n` +
       `<i>Tekan YA untuk eksekusi. Tidak bisa dibatalkan setelahnya.</i>`;
     const mid = cb.message?.message_id;
@@ -1050,7 +1095,7 @@ async function handleCallback(cb) {
       // Stock implications: a refund on a 'done' order doesn't re-add
       // supplier stock (the item was actually delivered). Skip poke.
     }
-    await answerCallback(cb.id, `Refunded ${fmtIDR(result?.total_idr || 0)} ✓`);
+    await answerCallback(cb.id, `Refunded ${fmtIDR(result?.net_idr ?? result?.total_idr ?? 0)} ✓`);
     return;
   }
 
@@ -1615,6 +1660,9 @@ async function handleCommand(msg) {
       .eq("order_code", code)
       .maybeSingle();
     if (!order) return await send(`❌ Order <code>${esc(code)}</code> not found`);
+    if (isInternationalPayment(order)) {
+      return await send(`⚠ Order internasional (${order.payment_method}) tidak bisa di-refund.`);
+    }
     if (!["done", "failed"].includes(order.status)) {
       return await send(`⚠ Status <b>${order.status}</b> — refund hanya buat <b>done</b>/<b>failed</b>.`);
     }
@@ -1631,10 +1679,12 @@ async function handleCommand(msg) {
         [{ text: "◀ Batal", callback_data: `refund_cancel:${order.id}` }],
       ],
     };
+    const { fee: slashFee, net: slashNet } = refundBreakdown(order.total_idr);
     const result = await send(
       `💸 <b>PILIH MODE REFUND</b>\n\n${fmtOrder(order)}\n\n` +
-        `• <b>Wallet</b>: saldo user ditambah ${fmtIDR(order.total_idr)} otomatis\n` +
-        `• <b>Manual</b>: kamu transfer sendiri ke user via WA, bot tandai refunded` +
+        `Total: ${fmtIDR(order.total_idr)} · Potongan 0,7%: ${fmtIDR(slashFee)} · Bersih: <b>${fmtIDR(slashNet)}</b>\n\n` +
+        `• <b>Wallet</b>: saldo user ditambah ${fmtIDR(slashNet)} otomatis\n` +
+        `• <b>Manual</b>: kamu transfer ${fmtIDR(slashNet)} (bersih) ke user via WA, bot tandai refunded` +
         (canWallet ? "" : `\n\n<i>⚠️ Order guest (tanpa akun) — wallet mode nggak bisa.</i>`),
       { reply_markup: keyboard },
     );
