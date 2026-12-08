@@ -239,7 +239,11 @@ async function handleIpaymuNotify(req, res) {
   // status=paid/fulfilling/done exits before this point.
   // VIP vouchers (vip_mode=true) land on orders with voucher_code
   // but voucher_discount_idr=0 — gate on >0 so VIPs don't bump.
-  if (newStatus === "paid" && order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
+  // Only on a REAL transition into paid. iPaymu can resend the paid
+  // callback while the order is still "paid" (manual products wait for
+  // admin), and the short-circuit above only covers done/fulfilling.
+  const wasUnpaid = ["pending_payment", "expired"].includes(order.status);
+  if (newStatus === "paid" && wasUnpaid && order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
     const { error: rpcErr } = await supabase.rpc("increment_voucher_usage", {
       p_code: order.voucher_code,
     });
