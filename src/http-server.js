@@ -29,6 +29,11 @@ const PORT = Number(process.env.HTTP_PORT || 3001);
 const BRIDGE_SECRET = process.env.GATEWAY_BRIDGE_SECRET || "";
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000; // 5-minute window
 
+// Shared secret for /client-error forwarding from the marketplace edge.
+// Keeps the endpoint from being a public open relay to the admin's
+// Telegram inbox. Env: CLIENT_ERROR_SECRET on BOTH sides.
+const CLIENT_ERROR_SECRET = process.env.CLIENT_ERROR_SECRET || "";
+
 function sha256Base64(input) {
   return crypto.createHash("sha256").update(input, "utf8").digest("base64");
 }
@@ -358,6 +363,100 @@ async function handleUniplayInquiry(req, res) {
   }
 }
 
+// ─── /client-error ────────────────────────────────────────────────
+//
+// Marketplace edge posts JS runtime errors here; we dedupe by error
+// signature + cap total forwarded messages per hour, then relay the
+// survivors to the admin's Telegram chat so a bad deploy surfaces
+// without needing Cloudflare Pages Logs. Non-matching / unauth /
+// malformed requests are 204'd (not 400) so the buyer's beacon never
+// triggers a retry.
+
+// In-process state — service survives pm2 restart, this resets then,
+// which is actually desirable: a flap after a restart is new context.
+const CLIENT_ERROR_DEDUP_MS = 5 * 60 * 1000;      // same sig once per 5 min
+const CLIENT_ERROR_HOURLY_CAP = 20;               // max messages per rolling hour
+const clientErrorSigAt = new Map();               // signature → lastSentMs
+const clientErrorTimestamps = [];                 // rolling-hour timestamps
+
+function clientErrorSignature(body) {
+  // Group by name + first non-cosmetic chunk of the message, so a
+  // ChunkLoadError spike reads as one row no matter which hash was
+  // in the URL. Drops hash-looking suffixes to collapse variants.
+  const name = String(body.name || "").slice(0, 80);
+  const msg = String(body.message || "")
+    .replace(/[0-9a-f]{8,}/gi, "#")               // chunk hashes / uuids
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+  return `${name}|${msg}`;
+}
+
+async function handleClientError(req, res) {
+  let body = {};
+  try {
+    const raw = await readBody(req);
+    body = raw ? JSON.parse(raw) : {};
+  } catch {
+    return respond(res, 204, { ok: true });
+  }
+
+  // Shared-secret gate. Missing on this side means endpoint is OFF; we
+  // 204 silently rather than 500 so beacons on page unload don't retry.
+  const sent = String(req.headers["x-client-error-secret"] || "");
+  if (!CLIENT_ERROR_SECRET || sent !== CLIENT_ERROR_SECRET) {
+    return respond(res, 204, { ok: true });
+  }
+
+  const now = Date.now();
+  // Hourly cap: evict timestamps older than 1 h, then compare.
+  while (clientErrorTimestamps.length && now - clientErrorTimestamps[0] > 60 * 60 * 1000) {
+    clientErrorTimestamps.shift();
+  }
+  if (clientErrorTimestamps.length >= CLIENT_ERROR_HOURLY_CAP) {
+    return respond(res, 200, { ok: true, throttled: "hourly" });
+  }
+
+  // Dedup same signature within 5 min.
+  const sig = clientErrorSignature(body);
+  const lastAt = clientErrorSigAt.get(sig);
+  if (lastAt && now - lastAt < CLIENT_ERROR_DEDUP_MS) {
+    return respond(res, 200, { ok: true, throttled: "dedup" });
+  }
+  clientErrorSigAt.set(sig, now);
+  clientErrorTimestamps.push(now);
+
+  // Format for Telegram. HTML-escape every field — body contents are
+  // untrusted (stack traces, URLs, UAs can carry angle brackets).
+  const esc = (s) =>
+    String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  const kind = esc(body.kind || "unknown");
+  const name = esc(body.name || "Error");
+  const message = esc(body.message || "(no message)").slice(0, 600);
+  const url = esc(body.url || "").slice(0, 200);
+  const ua = esc(body.ua || "").slice(0, 160);
+  const stackLine = (body.stack || "")
+    .split("\n")
+    .slice(0, 3)
+    .map((l) => esc(l).trim())
+    .filter(Boolean)
+    .join("\n");
+
+  const text =
+    `🚨 <b>Client error</b> <code>${kind}</code>\n` +
+    `<b>${name}</b>: ${message}\n` +
+    (url ? `📍 <code>${url}</code>\n` : "") +
+    (ua ? `🧭 <code>${ua}</code>\n` : "") +
+    (stackLine ? `<pre>${stackLine}</pre>` : "");
+
+  notifyAdmin(text).catch((e) => console.error("[client-error] notifyAdmin failed:", e?.message || e));
+
+  return respond(res, 200, { ok: true });
+}
+
 async function handleRequest(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
@@ -375,6 +474,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/uniplay/inquiry") {
       return handleUniplayInquiry(req, res);
+    }
+    if (req.method === "POST" && url.pathname === "/client-error") {
+      return handleClientError(req, res);
     }
     return respond(res, 404, { error: "not found" });
   } catch (err) {
