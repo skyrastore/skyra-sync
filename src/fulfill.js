@@ -284,36 +284,56 @@ async function fulfillUniPlay(order) {
     return { success: false, message: `confirm failed: ${err.message}` };
   }
 
-  // ─── Step 2.5: Token PLN — tangkap kode token dari response ───
-  // UniPlay docs (26 Nov 2026 reply) said trxRespVoucherCode carries the
-  // 20-digit token for PLN prepaid. The /api/orders/[code] page will render
-  // it in a highlighted card so the customer can copy it after paying.
-  // Key name can arrive in snake / camel / all-lowercase — cover all three.
-  const plnToken =
+  // ─── Step 2.5: Capture the supplier result code + short reference.
+  // UniPlay returns the usable artifact (20-digit PLN token OR a voucher
+  // redeem code) in the same `trx_resp_voucher_code` field; the name is
+  // historical. Store it as a generic result_code with a result_type tag
+  // so the /order/[code] card can render the right title and copy. Keep
+  // the old pln_token keys populated for PLN so older callers keep working.
+  // trx_number is UniPlay's short reference (e.g. "UPFPADW"); we save it to
+  // orders.supplier_ref and show that as the Reference ID.
+  const resultCode =
     confirmInfo.trx_resp_voucher_code ||
     confirmInfo.trxRespVoucherCode ||
     confirmInfo.trx_resp_vouchercode ||
     null;
-  const plnCustomerName = confirmInfo.username || null;
+  const resultCustomerName = confirmInfo.username || null;
+  const supplierRef =
+    confirmInfo.trx_number ||
+    confirmInfo.trxNumber ||
+    null;
+
+  let resultType = null;
+  if (order.game_slug === "ppob-token-pln") resultType = "pln_token";
+  else if ((order.game_slug || "").startsWith("voucher-")) resultType = "voucher_code";
 
   const doneUpdate = {
     status: "done",
     uniplay_order_id: uniplayOrderId,
     fulfilled_at: new Date().toISOString(),
   };
+  if (supplierRef) doneUpdate.supplier_ref = supplierRef;
 
-  if (plnToken) {
+  if (resultCode) {
     // Preserve any customer-supplied custom_data by merging, not overwriting.
     const { data: curOrder } = await supabase
       .from("orders")
       .select("custom_data")
       .eq("id", order.id)
       .single();
-    doneUpdate.custom_data = {
+    const nextCustom = {
       ...(curOrder?.custom_data || {}),
-      pln_token: plnToken,
-      pln_customer_name: plnCustomerName,
+      result_code: resultCode,
     };
+    if (resultType) nextCustom.result_type = resultType;
+    if (resultCustomerName) nextCustom.result_customer_name = resultCustomerName;
+    // Backward compat: keep PLN-specific keys so any older reader paths
+    // that only look at pln_token keep rendering.
+    if (resultType === "pln_token") {
+      nextCustom.pln_token = resultCode;
+      nextCustom.pln_customer_name = resultCustomerName;
+    }
+    doneUpdate.custom_data = nextCustom;
   }
 
   // ─── Step 3: mark done ───
