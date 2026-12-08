@@ -37,23 +37,49 @@ async function tg(method, body) {
     console.warn("⚠️  TELEGRAM_BOT_TOKEN not set, skipping", method);
     return null;
   }
-  const res = await fetch(`${API}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json();
-  if (!data.ok) {
-    // "message is not modified" fires any time an editMessage happens to
-    // be a no-op (same text + markup). It's benign — the content was
-    // already current — so don't log it as an error. Every other reject
-    // still logs.
-    const desc = String(data.description || "").toLowerCase();
-    if (!desc.includes("message is not modified")) {
-      console.error(`TG ${method} failed:`, data.description);
+
+  // One retry with linear backoff for transient network errors
+  // (ConnectTimeoutError, DNS blips, 5xx from Telegram). Fire-and-forget
+  // sites that call this from startBot / editMessage callbacks need
+  // exceptions to NOT propagate — the loop must keep running — so we
+  // return a sentinel { ok: false, description } instead of throwing.
+  const attempts = 2;
+  const timeoutMs = method === "getUpdates" ? 35_000 : 15_000;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetch(`${API}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        const desc = String(data.description || "").toLowerCase();
+        if (!desc.includes("message is not modified")) {
+          console.error(`TG ${method} failed:`, data.description);
+        }
+      }
+      return data;
+    } catch (err) {
+      lastErr = err;
+      const msg = err?.message || String(err);
+      const willRetry = attempt < attempts;
+      console.error(
+        `TG ${method} fetch error (attempt ${attempt}/${attempts})${willRetry ? ", retrying" : ""}:`,
+        msg,
+      );
+      if (willRetry) {
+        // Linear 1500ms backoff — enough to clear a brief DNS or egress hiccup
+        // without pushing getUpdates past the next long-poll window.
+        await new Promise((r) => setTimeout(r, 1500));
+      }
     }
   }
-  return data;
+
+  return { ok: false, description: `fetch error: ${lastErr?.message || lastErr}` };
 }
 
 async function send(text, extra = {}) {
@@ -1558,17 +1584,36 @@ export async function startBot() {
     return;
   }
   console.log("🤖 Telegram bot started (long polling)");
-  await send("🚀 <b>Skyra Worker Online</b> — ready to process orders");
 
-  // Nightly 22:00 WIB balance-check prompt + reply parser. Lives inside the
-  // bot so the same long-poll loop handles the reply (owner just types back).
-  startNightlyBalance(sendBalancePrompt);
+  // The "Worker Online" ping is best-effort. A ConnectTimeoutError here
+  // used to throw past the long-poll loop setup below, leaving the bot
+  // deaf to every command until the next restart (#32). Keep the message
+  // if Telegram is reachable, but never let its failure block startup.
+  try {
+    await send("🚀 <b>Skyra Worker Online</b> — ready to process orders");
+  } catch (e) {
+    console.error("TG start ping failed, continuing:", e?.message || e);
+  }
 
-  // Infinite long-poll loop
+  // Nightly 22:00 WIB balance-check prompt + reply parser. Same guard
+  // reason as above — a transient import-time network issue shouldn't
+  // leave the bot running without its nightly job armed.
+  try {
+    startNightlyBalance(sendBalancePrompt);
+  } catch (e) {
+    console.error("startNightlyBalance failed, continuing:", e?.message || e);
+  }
+
+  // Infinite long-poll loop. pollUpdates has its own try/catch inside;
+  // the tg() retry layer absorbs transient failures. We still guard the
+  // outer await so an unforeseen reject can't kill the loop.
   (async function loop() {
     while (true) {
-      await pollUpdates();
-      // tiny delay to prevent tight-loop in error states
+      try {
+        await pollUpdates();
+      } catch (e) {
+        console.error("pollUpdates loop error:", e?.message || e);
+      }
       await new Promise((r) => setTimeout(r, 500));
     }
   })();
