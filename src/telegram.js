@@ -184,9 +184,16 @@ function waDigits(raw) {
 }
 
 function fmtOrder(o) {
-  const custom = Object.entries(o.custom_data || {})
-    .map(([k, v]) => `   • ${esc(k)}: <code>${esc(v)}</code>`)
-    .join("\n");
+  // Hierarchy (owner spec, #19):
+  //   1. status + order code       — bold, the two-line answer at a glance
+  //   2. product + qty              — what was bought
+  //   3. target data (custom_data)  — where it goes (ID / server / username)
+  //   4. buyer                      — name (if any) + WA link + email
+  //   5. payment                    — method + channel + total
+  //   6. extras                     — notes, gift schedule, fulfillment ref
+  //   7. invoice link               — tracking URL, footer
+  // Bold load-bearing fields only; everything else stays plain text so the
+  // important bits don't get drowned out.
 
   const statusEmoji = {
     pending_payment: "⏳",
@@ -199,26 +206,53 @@ function fmtOrder(o) {
     refunded: "↩️",
   }[o.status] || "❓";
 
+  // ── 1. Status + code ─────────────────────────────────────────────
+  const head = `${statusEmoji} <b>${esc(o.order_code)}</b> · <i>${esc(o.status)}</i>`;
+
+  // ── 2. Product ───────────────────────────────────────────────────
   const qtyLine = o.qty && o.qty > 1 ? ` <i>(×${o.qty})</i>` : "";
-  // Phone becomes a wa.me link when we can parse it. Display text stays the
-  // original (escaped) so admin still sees exactly what the buyer entered;
-  // the <a> wrapper only affects the tap target.
+  const productLine =
+    `🎮 ${esc(o.game_name)} · <b>${esc(o.product_name)}</b>${qtyLine}`;
+
+  // ── 3. Target data ───────────────────────────────────────────────
+  // Buyer contact fields leak into custom_data on some forms (phone,
+  // name, email). Filter them out so they don't show up twice — the
+  // buyer block has them with the proper labels.
+  const BUYER_KEYS = new Set([
+    "phone", "email", "name", "whatsapp", "contact", "contact_phone",
+    "contact_email", "wa", "nomor_wa", "buyer_name", "buyer_email",
+  ]);
+  const customEntries = Object.entries(o.custom_data || {}).filter(
+    ([k, v]) => !BUYER_KEYS.has(k.toLowerCase()) && v != null && v !== "",
+  );
+  const targetBlock = customEntries.length
+    ? "\n\n<b>Target</b>\n" + customEntries
+        .map(([k, v]) => `   • ${esc(k)}: <code>${esc(v)}</code>`)
+        .join("\n")
+    : "";
+
+  // ── 4. Buyer ─────────────────────────────────────────────────────
+  const buyerName =
+    (o.custom_data && typeof o.custom_data.name === "string" && o.custom_data.name.trim())
+      ? esc(o.custom_data.name.trim())
+      : null;
   const phoneDigitsForLink = o.phone ? waDigits(o.phone) : "";
   const phoneLine = o.phone
     ? phoneDigitsForLink
       ? `📱 <a href="https://wa.me/${phoneDigitsForLink}">${esc(o.phone)}</a>`
       : `📱 ${esc(o.phone)}`
     : null;
-  const contactLines = [
+  const emailLine = o.email ? `📧 ${esc(o.email)}` : null;
+  const buyerLines = [
+    buyerName ? `👤 ${buyerName}` : null,
     phoneLine,
-    o.email ? `📧 ${esc(o.email)}` : null,
-  ].filter(Boolean).join("\n");
+    emailLine,
+  ].filter(Boolean);
+  const buyerBlock = buyerLines.length
+    ? "\n\n<b>Buyer</b>\n" + buyerLines.join("\n")
+    : "\n\n<b>Buyer</b>\n<i>(no contact)</i>";
 
-  // Payment method line. Appears on every notification so admin can tell at
-  // a glance whether the order was paid via QRIS (DOKU), wallet, or needs
-  // manual confirmation (PayPal/Wise). For PayPal we append the USD figure
-  // from payment_meta so admin can cross-check the receipt amount without
-  // opening the order page.
+  // ── 5. Payment ──────────────────────────────────────────────────
   const pmMap = {
     doku: "💳 QRIS / E-Wallet / Bank",
     ipaymu: "💳 QRIS / VA / E-Wallet / Retail",
@@ -235,36 +269,56 @@ function fmtOrder(o) {
   const originalMethod = meta.method && meta.method !== o.payment_method
     ? ` <i>(originally ${esc(meta.method)})</i>`
     : "";
-  // DOKU customer-picked channel: shown on its own line below the method
-  // because the admin wants to know the actual bank/wallet at a glance
-  // ("VA BCA") not just "QRIS / E-Wallet / Bank". Admin fee mirrors the
-  // settlement expectation so Hera can reconcile against the dashboard.
-  const channelLine = o.doku_channel
-    ? `\n   └ ${esc(String(o.doku_channel).replace(/_/g, " "))}${o.admin_fee_idr ? ` · fee ${fmtIDR(o.admin_fee_idr)}` : ""}`
+  const channelSuffix = o.doku_channel
+    ? ` · ${esc(String(o.doku_channel).replace(/_/g, " "))}`
     : "";
+  const feeSuffix = o.admin_fee_idr
+    ? ` · fee ${fmtIDR(o.admin_fee_idr)}`
+    : "";
+  const voucherSuffix = o.voucher_code
+    ? ` <i>(voucher ${esc(o.voucher_code)} -${fmtIDR(o.voucher_discount_idr)})</i>`
+    : "";
+  const paymentBlock =
+    "\n\n<b>Payment</b>\n" +
+    `💰 <b>${fmtIDR(o.total_idr)}</b>${voucherSuffix}\n` +
+    `${pmLabel}${metaSuffix}${originalMethod}${channelSuffix}${feeSuffix}`;
+
+  // ── 6. Extras ────────────────────────────────────────────────────
+  // Gift schedule: only for sky-via-gift. Compact one-liner, not a block.
+  // Three states per the auto-pick spec.
+  let giftLine = "";
+  if (o.game_slug === "sky-via-gift") {
+    if (o.scheduled_send_at) {
+      giftLine = `\n⏰ send: <code>${esc(fmtJakarta(o.scheduled_send_at))}</code>`;
+    } else if (o.custom_data && o.custom_data.gifter_code) {
+      giftLine = `\n⏰ waiting friend add (admin tap "Friend Added")`;
+    }
+  }
+  const notesLine = o.notes ? `\n📝 <i>${esc(o.notes)}</i>` : "";
+  const supplierLine = `\n<i>supplier: ${esc(o.supplier)}</i>`;
+  const uniplayLine = o.uniplay_order_id
+    ? `\n<i>uniplay: <code>${esc(o.uniplay_order_id)}</code></i>`
+    : "";
+  const extrasBlock =
+    giftLine || notesLine
+      ? `\n${giftLine}${notesLine}`
+      : "";
+
+  // ── 7. Invoice link ──────────────────────────────────────────────
+  const invoiceLine =
+    `\n\n🧾 <a href="${SITE_URL}/order/${esc(o.order_code)}">Invoice</a>` +
+    supplierLine +
+    uniplayLine;
 
   return (
-    `${statusEmoji} <b>${esc(o.order_code)}</b> · <i>${esc(o.status)}</i>\n` +
-    `━━━━━━━━━━━━━━━\n` +
-    `🎮 ${esc(o.game_name)}\n` +
-    `💎 ${esc(o.product_name)}${qtyLine}\n` +
-    `💰 ${fmtIDR(o.total_idr)}` +
-    (o.voucher_code ? ` <i>(voucher ${esc(o.voucher_code)} -${fmtIDR(o.voucher_discount_idr)})</i>` : "") +
-    `\n💱 ${pmLabel}${metaSuffix}${originalMethod}${channelLine}\n` +
-    `${contactLines || "(no contact)"}\n` +
-    (custom ? `\n<b>Data Akun:</b>\n${custom}\n` : "") +
-    (o.notes ? `\n📝 <i>${esc(o.notes)}</i>\n` : "") +
-    // Gift schedule: shown only for sky-via-gift so other orders stay clean.
-    // Three states per the auto-pick spec — "waiting friend add", "sent in Xh",
-    // "ready to send now" (preselect fast path).
-    (o.game_slug === "sky-via-gift" && o.scheduled_send_at
-      ? `\n⏰ jadwal kirim: <code>${esc(fmtJakarta(o.scheduled_send_at))}</code>`
-      : "") +
-    (o.game_slug === "sky-via-gift" && !o.scheduled_send_at && o.custom_data?.gifter_code
-      ? `\n⏰ menunggu friend add (admin tap "Friend Added")`
-      : "") +
-    `\n📦 supplier: <code>${esc(o.supplier)}</code>` +
-    (o.uniplay_order_id ? `\n🔗 uniplay: <code>${esc(o.uniplay_order_id)}</code>` : "")
+    head +
+    `\n━━━━━━━━━━━━━━━\n` +
+    productLine +
+    targetBlock +
+    buyerBlock +
+    paymentBlock +
+    extrasBlock +
+    invoiceLine
   );
 }
 
