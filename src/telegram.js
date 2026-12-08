@@ -369,6 +369,44 @@ function buildInvoiceWaUrl(order) {
 // ─────────────────────────────────────────────
 // Notification helpers (called from poller / webhook)
 // ─────────────────────────────────────────────
+// Persist the message_id of a card so a future edit (Mark DONE/FAILED/REFUND,
+// restart-time refresh) can target the same message. Writes to BOTH the
+// in-process cache and the orders row — #30 was in-memory only, so pm2
+// restart lost the mapping. Best-effort: a DB write failure never blocks
+// the card itself.
+async function rememberCardMessage(orderId, messageId, { markPaid = false, markPending = false } = {}) {
+  orderMessageMap.set(orderId, messageId);
+  try {
+    const updates = { tg_message_id: messageId };
+    if (markPaid) updates.tg_paid_notified_at = new Date().toISOString();
+    if (markPending) updates.tg_pending_notified_at = new Date().toISOString();
+    await supabase.from("orders").update(updates).eq("id", orderId);
+  } catch (e) {
+    console.error(`[telegram] persist message_id failed for ${orderId}:`, e?.message || e);
+  }
+}
+
+// Read the message_id for an order, falling back to DB when the in-memory
+// cache is empty (post-restart). Null if no card has been sent yet.
+async function recallCardMessage(orderId) {
+  const cached = orderMessageMap.get(orderId);
+  if (cached) return cached;
+  try {
+    const { data } = await supabase
+      .from("orders")
+      .select("tg_message_id")
+      .eq("id", orderId)
+      .maybeSingle();
+    if (data?.tg_message_id) {
+      orderMessageMap.set(orderId, data.tg_message_id);
+      return data.tg_message_id;
+    }
+  } catch (e) {
+    console.error(`[telegram] recall message_id failed for ${orderId}:`, e?.message || e);
+  }
+  return null;
+}
+
 export async function notifyNewOrder(order) {
   const keyboard = {
     inline_keyboard: [
@@ -380,7 +418,9 @@ export async function notifyNewOrder(order) {
   };
   const msg = `🔔 <b>ORDER BARU</b> (nunggu pembayaran)\n\n${fmtOrder(order)}`;
   const result = await send(msg, { reply_markup: keyboard });
-  if (result?.ok) orderMessageMap.set(order.id, result.result.message_id);
+  if (result?.ok) {
+    await rememberCardMessage(order.id, result.result.message_id, { markPending: true });
+  }
 }
 
 export async function notifyPaid(order) {
@@ -454,13 +494,23 @@ export async function notifyPaid(order) {
     keyboard = undefined;
   }
 
-  const mid = orderMessageMap.get(order.id);
+  const mid = await recallCardMessage(order.id);
   const opts = keyboard ? { reply_markup: keyboard } : {};
   if (mid) {
+    // editMessage falls through to a fresh send() if the message was
+    // deleted on Telegram's side; its return path updates orderMessageMap.
+    // Stamp tg_paid_notified_at here regardless so the restart guard
+    // catches this card the next time poller sees status=paid.
     await editMessage(mid, msg, opts);
+    await supabase
+      .from("orders")
+      .update({ tg_paid_notified_at: new Date().toISOString() })
+      .eq("id", order.id);
   } else {
     const result = await send(msg, opts);
-    if (result?.ok) orderMessageMap.set(order.id, result.result.message_id);
+    if (result?.ok) {
+      await rememberCardMessage(order.id, result.result.message_id, { markPaid: true });
+    }
   }
 }
 
