@@ -90,6 +90,11 @@ async function pollPaidOrders() {
     .from("orders")
     .select("id, order_code, supplier, tg_paid_notified_at")
     .eq("status", "paid")
+    // Exclude manual orders that were already announced. Manual orders can
+    // sit in 'paid' for days (Sky gift preorders waiting for an event); if
+    // they stayed in this query, 10+ of them would fill the limit and new
+    // paid orders would never be notified or fulfilled.
+    .or("tg_paid_notified_at.is.null,supplier.not.in.(manual,lapakgaming)")
     .order("paid_at", { ascending: true })
     .limit(10);
 
