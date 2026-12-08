@@ -27,14 +27,15 @@ const inflight = new Set();
 
 // In-process guard against the overlapping-tick race inside a single
 // process (a slow Telegram call > POLL_INTERVAL_MS lets setInterval fire
-// again before orders.tg_paid_notified_at is stamped). DB is the
+// again before orders.tg_pending_notified_at is stamped). DB is the
 // cross-restart source of truth; this is just a fast-path cache.
 const pendingNotified = new Set();
-const paidNotified = new Set();
 
-// After #30 — no longer guards against restart. Kept nil so grep-based
-// audits can confirm it's unused; delete in a follow-up if desired.
-const manualNotified = new Set(); void manualNotified;
+// Note: no paidNotified Set. The paid poller must not short-circuit on
+// prior notification — a fulfillOrder failure that didn't flip status
+// would then park the order in 'paid' forever. tg_paid_notified_at is
+// read inside the loop to decide whether to re-notify, but the DB query
+// never filters on it. See #30 review for the full argument.
 
 // Track last notification cutoff so we don't re-announce old orders on restart
 let lastSeenCreatedAt = new Date().toISOString();
@@ -75,18 +76,22 @@ async function pollNewPendingOrders() {
 }
 
 async function pollPaidOrders() {
-  // tg_paid_notified_at IS NULL filters out orders we've already sent a
-  // card for — survives pm2 restart (#30). Manual orders stay in 'paid'
-  // until admin clicks Mark DONE/FAILED, and without this column they
-  // used to re-notify on every restart because the in-memory
-  // manualNotified Set was empty.
+  // No filter on tg_paid_notified_at: the notification stamp is used
+  // only to gate the notifyPaid+sheet-insert step inside the loop,
+  // not to decide whether this order is still work to do. If an earlier
+  // fulfillOrder call failed without flipping status, the order is
+  // still 'paid' and must be retried — exactly the regression #30's
+  // first cut caused (UniPlay order stuck in paid forever).
+  //
+  // Manual orders: if tg_paid_notified_at is set and status is still
+  // 'paid', admin owns the row (Telegram Mark DONE/FAILED). We skip
+  // without doing anything — no re-notify, no fulfillment attempt.
   const { data, error } = await supabase
     .from("orders")
-    .select("id, order_code, supplier")
+    .select("id, order_code, supplier, tg_paid_notified_at")
     .eq("status", "paid")
-    .is("tg_paid_notified_at", null)
     .order("paid_at", { ascending: true })
-    .limit(5);
+    .limit(10);
 
   if (error) {
     console.error("Poll paid error:", error);
@@ -96,17 +101,22 @@ async function pollPaidOrders() {
 
   for (const o of data) {
     if (inflight.has(o.id)) continue;
-    if (paidNotified.has(o.id)) continue;
 
     const isManual = o.supplier === "manual" || o.supplier === "lapakgaming";
+    const alreadyNotified = !!o.tg_paid_notified_at;
+
+    // Manual order already announced to admin: nothing for the poller
+    // to do. Leave it for Telegram.
+    if (isManual && alreadyNotified) continue;
 
     inflight.add(o.id);
-    paidNotified.add(o.id);
 
     (async () => {
       try {
         const { data: fullOrder } = await supabase.from("orders").select("*").eq("id", o.id).single();
-        if (fullOrder) {
+        if (!fullOrder) return;
+
+        if (!alreadyNotified) {
           // notifyPaid stamps tg_paid_notified_at on success.
           await notifyPaid(fullOrder);
           await pushOrderToSheet(fullOrder); // insert awal — nanti di-update ke done/failed
@@ -130,6 +140,9 @@ async function pollPaidOrders() {
           await notifyFailed(finalOrder, result.message);
           await pushOrderToSheet(finalOrder); // failed → sheet (biar laba = 0)
         }
+        // else: still 'paid' (fulfillment deferred/rate-limited/transient
+        // error). The row stays visible to the next tick, and this time
+        // notifyPaid is skipped because tg_paid_notified_at is set.
       } catch (e) {
         console.error(`Fulfill ${o.order_code} error:`, e);
       } finally {
