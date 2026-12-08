@@ -32,9 +32,17 @@ const SLEEP_MS = Number(process.env.BACKFILL_SLEEP_MS) || 300;
 // not in ORDER WEB to begin with and don't need touching.
 const STATUSES = ["paid", "fulfilling", "done", "failed", "cancelled", "refunded"];
 
+// Hard cutoff — orders older than this belong to the pre-03/12 books
+// (iTunes/Xbox saldo opening balance in STOK ALL already absorbed
+// those costs). Re-pushing them now double-books modal against the
+// new ledger. Override only for a one-off historical repair via env.
+// CLI: BACKFILL_SINCE=2026-01-01 node scripts/backfill-order-web.mjs
+const SINCE_ISO = (process.env.BACKFILL_SINCE || "2026-12-03") + "T00:00:00+07:00";
+
 async function main() {
   console.log(`📊 Backfill ORDER WEB · mode=${EXECUTE ? "EXECUTE" : "DRY-RUN"} · sleep=${SLEEP_MS}ms`);
   console.log(`   Statuses: ${STATUSES.join(", ")}`);
+  console.log(`   Since:    ${SINCE_ISO} (orders older are skipped — pre-03/12 books)`);
 
   // Page through orders oldest-first so the sheet is written in the same
   // order a live stream would have produced. Supabase paginates at 1000
@@ -51,6 +59,7 @@ async function main() {
       .from("orders")
       .select("*")
       .in("status", STATUSES)
+      .gte("created_at", SINCE_ISO)
       .order("created_at", { ascending: true })
       .range(from, from + PAGE - 1);
 
