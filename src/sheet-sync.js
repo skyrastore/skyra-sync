@@ -20,6 +20,12 @@ const DOKU_IS_PRODUCTION = (process.env.DOKU_ENV || "sandbox").toLowerCase() ===
 const IPAYMU_IS_PRODUCTION = (process.env.IPAYMU_ENV || "sandbox").toLowerCase() === "production";
 const ANY_GATEWAY_IS_PRODUCTION = DOKU_IS_PRODUCTION || IPAYMU_IS_PRODUCTION;
 
+// Merchant-absorbed QRIS fee. Default 0.5% = iPaymu MDR verified via
+// live dashboard settlement (82200→81789, 27400→27263, 13700→13631).
+// Realtime Settlement adds +1.8% but is OFF on this account; set
+// IPAYMU_QRIS_FEE_PCT=0.023 in env if that flips later, no code change.
+const IPAYMU_QRIS_FEE_PCT = Number(process.env.IPAYMU_QRIS_FEE_PCT) || 0.005;
+
 // ─────────────────────────────────────────────
 // Pull pricelist from Sheet → upsert products
 // ─────────────────────────────────────────────
@@ -286,16 +292,17 @@ export async function pushOrderToSheet(order) {
   }
 
   // Store-absorbed fee. Only iPaymu QRIS (channel IPAYMU_QRIS) deducts
-  // from settlement without charging the buyer — see
-  // lib/ipaymu-channels.ts: 0.5% MDR + 1.8% H+0 speed = 2.3%
-  // effective. admin_fee_idr on the order is 0 for QRIS (nothing
-  // charged to buyer), so laba would be overstated without this
-  // column. Rounded up to match iPaymu's billing floor behaviour.
+  // from settlement without charging the buyer — 0.5% MDR confirmed
+  // against actual settlement data. admin_fee_idr on the order is 0
+  // for QRIS (nothing charged to buyer), so laba would be overstated
+  // without this column. Rate pulled from IPAYMU_QRIS_FEE_PCT so
+  // Realtime Settlement (+1.8%) is a one-line env flip, not a code
+  // change. Rounded up to match iPaymu's billing floor behaviour.
   const isIpaymuQris =
     (order.payment_method || "").toLowerCase() === "ipaymu" &&
     (order.doku_channel || "").toUpperCase() === "IPAYMU_QRIS";
   const storeFeeIdr = isIpaymuQris
-    ? Math.ceil((Number(order.total_idr) || 0) * 0.023)
+    ? Math.ceil((Number(order.total_idr) || 0) * IPAYMU_QRIS_FEE_PCT)
     : 0;
 
   const body = {
