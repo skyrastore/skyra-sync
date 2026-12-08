@@ -540,6 +540,20 @@ async function handleCallback(cb) {
 
     if (order) {
       await answerCallback(cb.id, "Marked paid ✅");
+      // Bump vouchers.used_count on manual paid confirmation (fixes
+      // skyrastore/skyra-marketplace#13). VIP vouchers (vip_mode=true)
+      // land with voucher_discount_idr=0 — gate on >0 to skip them.
+      if (order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
+        const { error: rpcErr } = await supabase.rpc("increment_voucher_usage", {
+          p_code: order.voucher_code,
+        });
+        if (rpcErr) {
+          console.error(
+            `[telegram:set_paid] increment_voucher_usage failed for ${order.voucher_code} on ${order.order_code}:`,
+            rpcErr.message,
+          );
+        }
+      }
       await notifyPaid(order);
       await pushOrderToSheet(order); // insert ke ORDER WEB
     } else {

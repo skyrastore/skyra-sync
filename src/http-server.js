@@ -203,7 +203,7 @@ async function handleIpaymuNotify(req, res) {
 
   const { data: order, error: fetchErr } = await supabase
     .from("orders")
-    .select("id, status, order_code, game_slug, custom_data")
+    .select("id, status, order_code, game_slug, custom_data, voucher_code, voucher_discount_idr")
     .eq("order_code", orderCode)
     .single();
 
@@ -236,6 +236,28 @@ async function handleIpaymuNotify(req, res) {
   if (updErr) {
     console.error("[ipaymu/notify] update failed:", updErr);
     return respond(res, 500, { error: "update failed" });
+  }
+
+  // Bump vouchers.used_count on paid transition (fixes
+  // skyrastore/skyra-marketplace#13). Idempotent via the
+  // "already fulfilled" short-circuit above; a retry that finds
+  // status=paid/fulfilling/done exits before this point.
+  // VIP vouchers (vip_mode=true) land on orders with voucher_code
+  // but voucher_discount_idr=0 — gate on >0 so VIPs don't bump.
+  // Only on a REAL transition into paid. iPaymu can resend the paid
+  // callback while the order is still "paid" (manual products wait for
+  // admin), and the short-circuit above only covers done/fulfilling.
+  const wasUnpaid = ["pending_payment", "expired"].includes(order.status);
+  if (newStatus === "paid" && wasUnpaid && order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
+    const { error: rpcErr } = await supabase.rpc("increment_voucher_usage", {
+      p_code: order.voucher_code,
+    });
+    if (rpcErr) {
+      console.error(
+        `[ipaymu/notify] increment_voucher_usage failed for ${order.voucher_code} on ${orderCode}:`,
+        rpcErr.message,
+      );
+    }
   }
 
   // Poller watches the orders table and fires Telegram notifications +
