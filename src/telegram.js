@@ -1066,8 +1066,8 @@ async function handleCommand(msg) {
         `/voucher_new &lt;code&gt; &lt;min&gt; &lt;%&gt; &lt;days&gt;\n` +
         `/voucher_off &lt;code&gt;\n\n` +
         `<b>⭐ VIP Member</b>\n` +
-        `/vip_on &lt;email&gt; &lt;@ig_handle&gt;\n` +
-        `/vip_off &lt;email&gt;\n` +
+        `/vip_on &lt;email&gt; — grant VIP (account flag)\n` +
+        `/vip_off &lt;email&gt; — revoke VIP\n` +
         `/vip_list — daftar VIP aktif\n\n` +
         `<b>📦 Katalog</b>\n` +
         `/stock_off &lt;sku&gt;  /stock_on &lt;sku&gt;\n` +
@@ -1219,89 +1219,99 @@ async function handleCommand(msg) {
     return;
   }
 
-  // ─── /vip_on <email> <ig_handle> ───
-  // Grant VIP status: create (if not exists) a vip_mode voucher with the IG
-  // handle, scoped to Roblox / Sky / Heartopia, then claim it for the user.
-  // Unlimited use — admin revokes via /vip_off when unfollow detected.
-  const VIP_GAME_SLUGS = ["roblox-login", "roblox-username", "sky-via-id", "sky-via-login", "sky-via-gift", "heartopia"];
+  // ─── /vip_on <email> ───
+  // Grant VIP status: insert a row in vip_members. The scope of games
+  // that honor VIP pricing lives in settings.vip_game_slugs (shared
+  // with the marketplace), so there's no per-user state to configure
+  // here. Unlimited use by nature — the only cap is "is this user in
+  // the table?". added_by stamps who ran the command.
   if (text.startsWith("/vip_on ")) {
-    const parts = text.split(/\s+/);
-    const email = (parts[1] || "").toLowerCase();
-    const igRaw = (parts[2] || "").replace(/^@/, "").trim();
-    if (!email || !igRaw) return await send(`❌ Usage: <code>/vip_on email @ig_handle</code>`);
-    const code = `VIP-${igRaw.toUpperCase().replace(/[^A-Z0-9_]/g, "")}`;
+    const email = text.slice(8).trim().toLowerCase();
+    if (!email) return await send(`❌ Usage: <code>/vip_on email</code>`);
     const { data: userResp } = await supabase.auth.admin.listUsers();
     const u = userResp?.users?.find((x) => x.email?.toLowerCase() === email);
     if (!u) return await send(`❌ User <code>${esc(email)}</code> tidak ditemukan`);
 
-    // Upsert voucher
-    await supabase.from("vouchers").upsert({
-      code,
-      title: `VIP Member — @${igRaw}`,
-      description: `Harga VIP untuk @${igRaw}. Aktif selama follow Instagram @skyra_store2.`,
-      discount_type: "percentage",
-      discount_value: 0,
-      max_discount_idr: null,
-      min_purchase_idr: 0,
-      max_uses: null,
-      per_user_limit: null,
-      is_public: false,
-      is_active: true,
-      vip_mode: true,
-      game_slugs: VIP_GAME_SLUGS,
-    }, { onConflict: "code" });
+    const addedByHandle = msg.from?.username
+      ? `@${msg.from.username}`
+      : (msg.from?.first_name || `tg:${msg.from?.id || "?"}`);
+    const addedBy = `telegram:${addedByHandle}`;
+    // upsert so re-running the command on an existing VIP is a no-op
+    // rather than a PK violation. added_by gets refreshed, which is
+    // fine — last admin to touch the row wins.
+    const { error } = await supabase
+      .from("vip_members")
+      .upsert({ user_id: u.id, added_by: addedBy }, { onConflict: "user_id" });
+    if (error) {
+      return await send(`❌ Gagal menambah VIP: ${esc(error.message)}`);
+    }
 
-    // Attach claim for user (ignore if already exists)
-    await supabase.from("vouchers_claimed").upsert({
-      user_id: u.id,
-      voucher_code: code,
-    }, { onConflict: "user_id,voucher_code", ignoreDuplicates: true });
+    // Read the current slug list for the confirmation card. If the
+    // setting is empty / unparseable, show the raw value so the
+    // mistake is visible.
+    const { data: cfg } = await supabase
+      .from("settings")
+      .select("value")
+      .eq("key", "vip_game_slugs")
+      .maybeSingle();
+    let slugs = [];
+    try {
+      const parsed = JSON.parse(cfg?.value || "[]");
+      if (Array.isArray(parsed)) slugs = parsed;
+    } catch { /* leave empty */ }
 
     await send(
       `⭐ <b>VIP ACTIVATED</b>\n` +
       `━━━━━━━━━━━━━━━\n` +
       `User: <code>${esc(email)}</code>\n` +
-      `IG: <b>@${esc(igRaw)}</b>\n` +
-      `Voucher: <code>${code}</code>\n` +
-      `Scope: Roblox, Sky, Heartopia\n` +
-      `Status: 🟢 Aktif (unlimited use)`
+      `Scope: ${slugs.length ? slugs.map((s) => esc(s)).join(", ") : "(none configured)"}\n` +
+      `Status: 🟢 Aktif`
     );
     return;
   }
 
   // ─── /vip_off <email> ───
-  // Revoke: deactivate the user's VIP voucher. Checkout will fall back to NON VIP.
+  // Revoke: delete the vip_members row. Checkout immediately falls back
+  // to regular pricing on the next order (price_vip_idr ignored).
   if (text.startsWith("/vip_off ")) {
     const email = text.slice(9).trim().toLowerCase();
+    if (!email) return await send(`❌ Usage: <code>/vip_off email</code>`);
     const { data: userResp } = await supabase.auth.admin.listUsers();
     const u = userResp?.users?.find((x) => x.email?.toLowerCase() === email);
     if (!u) return await send(`❌ User <code>${esc(email)}</code> tidak ditemukan`);
 
-    // Find user's claimed vip voucher
-    const { data: claim } = await supabase
-      .from("vouchers_claimed")
-      .select("voucher_code, voucher:vouchers!inner(vip_mode)")
-      .eq("user_id", u.id);
-    const vipClaim = (claim || []).find((c) => c.voucher?.vip_mode);
-    if (!vipClaim) return await send(`ℹ️ ${esc(email)} bukan VIP.`);
+    const { data: deleted, error } = await supabase
+      .from("vip_members")
+      .delete()
+      .eq("user_id", u.id)
+      .select("user_id")
+      .maybeSingle();
+    if (error) return await send(`❌ Gagal menghapus VIP: ${esc(error.message)}`);
+    if (!deleted) return await send(`ℹ️ ${esc(email)} bukan VIP.`);
 
-    await supabase.from("vouchers").update({ is_active: false }).eq("code", vipClaim.voucher_code);
-    await send(`🔒 VIP revoked: <code>${esc(email)}</code> — voucher <code>${vipClaim.voucher_code}</code> nonaktif`);
+    await send(`🔒 VIP revoked: <code>${esc(email)}</code>`);
     return;
   }
 
   // ─── /vip_list ───
   if (text === "/vip_list") {
-    const { data: vips } = await supabase
-      .from("vouchers_claimed")
-      .select("user_id, claimed_at, voucher:vouchers!inner(code, title, is_active, vip_mode)")
-      .order("claimed_at", { ascending: false });
-    const active = (vips || []).filter((c) => c.voucher?.vip_mode && c.voucher?.is_active);
-    if (!active.length) return await send("<i>Belum ada VIP member aktif.</i>");
+    const { data: members, error } = await supabase
+      .from("vip_members")
+      .select("user_id, added_at, added_by")
+      .order("added_at", { ascending: false });
+    if (error) return await send(`❌ Gagal baca VIP: ${esc(error.message)}`);
+    if (!members?.length) return await send("<i>Belum ada VIP member aktif.</i>");
+
     const { data: userResp } = await supabase.auth.admin.listUsers();
     const emailOf = (uid) => userResp?.users?.find((u) => u.id === uid)?.email || uid.slice(0, 8);
-    const lines = active.map((c) => `⭐ <code>${emailOf(c.user_id)}</code> — ${esc(c.voucher.code)}`).join("\n");
-    await send(`<b>👑 VIP Members Aktif (${active.length})</b>\n━━━━━━━━━━━━━━━\n${lines}`);
+    const lines = members
+      .map((m) => {
+        const date = m.added_at ? new Date(m.added_at).toISOString().slice(0, 10) : "?";
+        const by = m.added_by ? ` · by ${esc(m.added_by)}` : "";
+        return `⭐ <code>${esc(emailOf(m.user_id))}</code> — ${date}${by}`;
+      })
+      .join("\n");
+    await send(`<b>👑 VIP Members Aktif (${members.length})</b>\n━━━━━━━━━━━━━━━\n${lines}`);
     return;
   }
 
