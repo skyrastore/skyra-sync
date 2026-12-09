@@ -678,10 +678,18 @@ async function showChangeGifter(cb, order) {
     return;
   }
   const currentGifter = order.custom_data?.gifter_code || "";
+  // Compare in USD (the gifter's actual balance unit) when checkout stored
+  // the USD needed. The IDR fallback (sisa × rate ≥ total) wrongly hides
+  // gifters who can afford the item but whose modal < sale price.
+  const usdNeeded = Number(order.custom_data?.gifter_usd_needed || 0);
   const totalIdr = Number(order.total_idr || 0);
   const affordable = giftersRes.gifters
     .filter((g) => g.name && g.name !== currentGifter)
-    .filter((g) => Number(g.rate_idr) > 0 && Number(g.sisa_usd) * Number(g.rate_idr) >= totalIdr);
+    .filter((g) =>
+      usdNeeded > 0
+        ? Number(g.sisa_usd) >= usdNeeded
+        : Number(g.rate_idr) > 0 && Number(g.sisa_usd) * Number(g.rate_idr) >= totalIdr,
+    );
 
   const buttons = affordable.map((g) => ([
     {
