@@ -735,7 +735,7 @@ async function handleCallback(cb) {
     // Check current state first so we can give a better error
     const { data: existing } = await supabase
       .from("orders")
-      .select("status")
+      .select("status, payment_method")
       .eq("id", orderId)
       .single();
     if (!existing) {
@@ -749,7 +749,14 @@ async function handleCallback(cb) {
     // Allow confirm from any non-terminal payment state (pending/expired)
     const { data: order } = await supabase
       .from("orders")
-      .update({ status: "paid", paid_at: new Date().toISOString(), payment_method: "manual" })
+      // Keep paypal/wise as-is: refund guards (isInternationalPayment,
+      // refund_order RPC) key off payment_method, so overwriting it with
+      // "manual" would re-enable REFUND on non-refundable intl orders.
+      .update({
+        status: "paid",
+        paid_at: new Date().toISOString(),
+        payment_method: isInternationalPayment(existing) ? existing.payment_method : "manual",
+      })
       .eq("id", orderId)
       .in("status", ["pending_payment", "expired"])
       .select()
