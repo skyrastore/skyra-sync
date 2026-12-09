@@ -303,8 +303,11 @@ export async function pushOrderToSheet(orderInput) {
   // a non-null value. For joki-mlbb boost orders (product_id=null,
   // supplier=manual), cost comes from order_cost_ledger — keep the
   // field null here so sheet's existing fallback keeps working.
+  // sky-via-gift: modal = USD gift × the picked gifter's rate, which the
+  // sheet derives itself (ORDER WEB U×V). The product's generic cost_idr
+  // ignores which gifter sent it, so don't override P for gift orders.
   let costIdrTotal = null;
-  if (order.product_id) {
+  if (order.product_id && order.game_slug !== "sky-via-gift") {
     try {
       const { data: prod } = await supabase
         .from("products")
