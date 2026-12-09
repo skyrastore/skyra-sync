@@ -232,10 +232,12 @@ function fmtOrder(o) {
     : "";
 
   // ── 4. Buyer ─────────────────────────────────────────────────────
-  const buyerName =
-    (o.custom_data && typeof o.custom_data.name === "string" && o.custom_data.name.trim())
-      ? esc(o.custom_data.name.trim())
-      : null;
+  // Forms store the name as `name` (FORM ORDER key) or `buyer_name`
+  // (checkout field). Both are hidden from Target above, so read both here.
+  const rawName = [o.custom_data?.name, o.custom_data?.buyer_name].find(
+    (v) => typeof v === "string" && v.trim(),
+  );
+  const buyerName = rawName ? esc(rawName.trim()) : null;
   const phoneDigitsForLink = o.phone ? waDigits(o.phone) : "";
   const phoneLine = o.phone
     ? phoneDigitsForLink
