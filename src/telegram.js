@@ -285,13 +285,18 @@ function fmtOrder(o) {
 
   // ── 6. Extras ────────────────────────────────────────────────────
   // Gift schedule: only for sky-via-gift. Compact one-liner, not a block.
-  // Three states per the auto-pick spec.
+  // Three states per the auto-pick spec. A separate changed-from line
+  // surfaces whenever the gifter has been swapped (#69) so admin sees
+  // the history in the same card.
   let giftLine = "";
   if (o.game_slug === "sky-via-gift") {
     if (o.scheduled_send_at) {
       giftLine = `\n⏰ send: <code>${esc(fmtJakarta(o.scheduled_send_at))}</code>`;
     } else if (o.custom_data && o.custom_data.gifter_code) {
       giftLine = `\n⏰ waiting friend add (admin tap "Friend Added")`;
+    }
+    if (o.custom_data?.gifter_changed_from && o.custom_data?.gifter_code) {
+      giftLine += `\n🔁 Gifter: <b>${esc(o.custom_data.gifter_changed_from)}</b> → <b>${esc(o.custom_data.gifter_code)}</b>`;
     }
   }
   const notesLine = o.notes ? `\n📝 <i>${esc(o.notes)}</i>` : "";
@@ -468,6 +473,7 @@ export async function notifyPaid(order) {
           { text: "✅ Mark DONE", callback_data: `mark_done:${order.id}` },
           { text: "❌ Mark FAILED", callback_data: `mark_failed:${order.id}` },
         ],
+        [{ text: "🔁 Ganti Gifter", callback_data: `change_gifter:${order.id}` }],
       ],
     };
   } else if (isSkyGift) {
@@ -478,6 +484,7 @@ export async function notifyPaid(order) {
           { text: "✅ Mark DONE", callback_data: `mark_done:${order.id}` },
           { text: "❌ Mark FAILED", callback_data: `mark_failed:${order.id}` },
         ],
+        [{ text: "🔁 Ganti Gifter", callback_data: `change_gifter:${order.id}` }],
       ],
     };
   } else if (isManual) {
@@ -655,6 +662,44 @@ async function showAssignGifter(cb, order) {
   if (mid) await editMessage(mid, text, { reply_markup: keyboard });
   else await send(text, { reply_markup: keyboard });
   await answerCallback(cb.id, "Pilih gifter untuk di-assign");
+}
+
+// Change-gifter picker. Issue #69 — buyer sometimes is already friended
+// with a different gifter than the one auto-picked at checkout. Filters
+// out the current gifter and anyone whose `sisa_usd * rate_idr` doesn't
+// cover the order's total_idr (conservative: total_idr ≥ cost_idr, so
+// a gifter who fails this filter definitely can't afford the order at
+// their rate). Always offers a cancel button to get back to the paid
+// card without changing anything.
+async function showChangeGifter(cb, order) {
+  const giftersRes = await fetchGifters();
+  if (!giftersRes?.gifters?.length) {
+    await answerCallback(cb.id, "Gagal fetch gifter list (cek Apps Script)");
+    return;
+  }
+  const currentGifter = order.custom_data?.gifter_code || "";
+  const totalIdr = Number(order.total_idr || 0);
+  const affordable = giftersRes.gifters
+    .filter((g) => g.name && g.name !== currentGifter)
+    .filter((g) => Number(g.rate_idr) > 0 && Number(g.sisa_usd) * Number(g.rate_idr) >= totalIdr);
+
+  const buttons = affordable.map((g) => ([
+    {
+      text: `${g.name} — sisa $${g.sisa_usd.toFixed(2)}`,
+      callback_data: `change_gifter_do:${order.id}:${g.name}`,
+    },
+  ]));
+  buttons.push([{ text: "↩️ Batal", callback_data: `change_gifter_cancel:${order.id}` }]);
+  const keyboard = { inline_keyboard: buttons };
+  const mid = pickMessageId(cb, order.id);
+  const header = `🔁 <b>GANTI GIFTER</b>`;
+  const noneLine = affordable.length === 0
+    ? `\n\n<i>Tidak ada gifter lain yang saldonya cukup buat order ini.</i>`
+    : `\n\n<i>Gifter sekarang: <b>${esc(currentGifter)}</b>. Pilih pengganti — 72h di-reset.</i>`;
+  const text = `${header}\n\n${fmtOrder(order)}${noneLine}`;
+  if (mid) await editMessage(mid, text, { reply_markup: keyboard });
+  else await send(text, { reply_markup: keyboard });
+  await answerCallback(cb.id, "Pilih gifter pengganti");
 }
 
 // ─────────────────────────────────────────────
@@ -915,6 +960,98 @@ async function handleCallback(cb) {
     } else {
       await answerCallback(cb.id, "Assign gagal");
     }
+    return;
+  }
+
+  // Change gifter (#69) — admin picked the auto-assigned gifter but the
+  // buyer is already friended with someone else. Three sub-actions:
+  //   change_gifter:<id>                   → show picker
+  //   change_gifter_do:<id>:<name>         → swap gifter, reset 72h
+  //   change_gifter_cancel:<id>            → back to paid card
+  if (action === "change_gifter") {
+    const { data: fresh } = await supabase.from("orders").select("*").eq("id", orderId).single();
+    if (!fresh) { await answerCallback(cb.id, "Order not found"); return; }
+    if (fresh.game_slug !== "sky-via-gift") {
+      await answerCallback(cb.id, "Bukan order sky-via-gift"); return;
+    }
+    if (!fresh.custom_data?.gifter_code) {
+      await answerCallback(cb.id, "Belum ada gifter — pakai Pilih Gifter"); return;
+    }
+    if (!["paid", "fulfilling"].includes(fresh.status)) {
+      await answerCallback(cb.id, `Status ${fresh.status} — ganti gifter hanya untuk paid/fulfilling`); return;
+    }
+    await showChangeGifter(cb, fresh);
+    return;
+  }
+
+  if (action === "change_gifter_cancel") {
+    const { data: fresh } = await supabase.from("orders").select("*").eq("id", orderId).single();
+    if (!fresh) { await answerCallback(cb.id, "Order not found"); return; }
+    await notifyPaid(fresh);
+    await answerCallback(cb.id, "Batal");
+    return;
+  }
+
+  if (action === "change_gifter_do") {
+    const gifterName = extra;
+    if (!gifterName) { await answerCallback(cb.id, "Gifter kosong"); return; }
+    const { data: cur } = await supabase.from("orders").select("*").eq("id", orderId).single();
+    if (!cur) { await answerCallback(cb.id, "Order not found"); return; }
+    const oldGifter = cur.custom_data?.gifter_code || null;
+    if (!oldGifter) {
+      await answerCallback(cb.id, "Belum ada gifter — pakai Pilih Gifter"); return;
+    }
+    if (gifterName === oldGifter) {
+      await answerCallback(cb.id, "Sudah gifter yang ini"); return;
+    }
+
+    // Pull fresh rate + sisa for the new gifter from Apps Script so the
+    // stored snapshot reflects the state at swap time, not checkout time.
+    const giftersRes = await fetchGifters();
+    const picked = giftersRes?.gifters?.find((g) => g.name === gifterName);
+    if (!picked) {
+      await answerCallback(cb.id, "Gifter ga ketemu di Apps Script");
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const newCustom = {
+      ...(cur.custom_data || {}),
+      gifter_code: gifterName,
+      gifter_rate_idr_at_pick: Number(picked.rate_idr) || null,
+      gifter_sisa_usd_at_pick: Number(picked.sisa_usd) || null,
+      gifter_changed_from: oldGifter,
+      gifter_changed_at: nowIso,
+    };
+
+    // Guard on status so a race with mark_done / mark_failed can't flip
+    // a terminal order back to an open 72h window. Reset the friend-added
+    // + scheduled timestamps because the new gifter needs a fresh request.
+    const { data: updated } = await supabase
+      .from("orders")
+      .update({
+        custom_data: newCustom,
+        friend_added_at: null,
+        scheduled_send_at: null,
+      })
+      .eq("id", orderId)
+      .in("status", ["paid", "fulfilling"])
+      .select()
+      .single();
+
+    if (!updated) {
+      await answerCallback(cb.id, "Gagal (status bukan paid/fulfilling?)");
+      return;
+    }
+
+    await answerCallback(cb.id, `Gifter: ${oldGifter} → ${gifterName}`);
+    await send(
+      `🔁 <b>GIFTER DIGANTI</b>\n\n<code>${esc(updated.order_code)}</code>\n` +
+        `<b>${esc(oldGifter)}</b> → <b>${esc(gifterName)}</b>\n` +
+        `<i>72h di-reset. Tekan Friend Added lagi kalau pembeli sudah temenan.</i>`,
+    );
+    await pushOrderToSheet(updated);
+    await notifyPaid(updated);
     return;
   }
 
