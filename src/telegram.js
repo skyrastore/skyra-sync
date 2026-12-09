@@ -222,9 +222,16 @@ function fmtOrder(o) {
     "phone", "email", "name", "whatsapp", "contact", "contact_phone",
     "contact_email", "wa", "nomor_wa", "buyer_name", "buyer_email",
   ]);
-  const customEntries = Object.entries(o.custom_data || {}).filter(
-    ([k, v]) => !BUYER_KEYS.has(k.toLowerCase()) && v != null && v !== "",
-  );
+  // `email` in custom_data is usually the LOGIN email the admin needs
+  // (Heartopia/Canva forms), not the buyer contact. Only hide it when it
+  // duplicates the order-level contact email shown in Buyer below.
+  const orderEmail = String(o.email || "").trim().toLowerCase();
+  const customEntries = Object.entries(o.custom_data || {}).filter(([k, v]) => {
+    if (v == null || v === "") return false;
+    const key = k.toLowerCase();
+    if (key === "email") return String(v).trim().toLowerCase() !== orderEmail;
+    return !BUYER_KEYS.has(key);
+  });
   const targetBlock = customEntries.length
     ? "\n\n<b>Target</b>\n" + customEntries
         .map(([k, v]) => `   • ${esc(k)}: <code>${esc(v)}</code>`)
