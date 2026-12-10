@@ -184,16 +184,16 @@ function waDigits(raw) {
 }
 
 function fmtOrder(o) {
-  // Hierarchy (owner spec, #19):
-  //   1. status + order code       — bold, the two-line answer at a glance
-  //   2. product + qty              — what was bought
-  //   3. target data (custom_data)  — where it goes (ID / server / username)
-  //   4. buyer                      — name (if any) + WA link + email
-  //   5. payment                    — method + channel + total
-  //   6. extras                     — notes, gift schedule, fulfillment ref
-  //   7. invoice link               — tracking URL, footer
-  // Bold load-bearing fields only; everything else stays plain text so the
-  // important bits don't get drowned out.
+  // Layout "B — kartu bersection" (owner pick, 10/12/2026). Order of the
+  // sections follows how she works an order:
+  //   head      status + order code
+  //   PRODUK    what was bought
+  //   KIRIM KE  where it goes (target fields, gifter, add-on, schedule)
+  //   BAYAR     amount + method
+  //   PEMBELI   name + WA link + email
+  //   INTERNAL  owner-only numbers (gifter $/rate/sisa, joki breakdown…)
+  //   footer    notes, invoice link, supplier refs
+  // Only the Telegram owner reads this group, so internal numbers stay in.
 
   const statusEmoji = {
     pending_payment: "⏳",
@@ -205,133 +205,149 @@ function fmtOrder(o) {
     cancelled: "🚫",
     refunded: "↩️",
   }[o.status] || "❓";
+  const section = (title, lines) => {
+    const body = lines.filter(Boolean);
+    return body.length ? `\n\n<b>${title}</b>\n` + body.join("\n") : "";
+  };
+  const cd = o.custom_data || {};
 
-  // ── 1. Status + code ─────────────────────────────────────────────
-  const head = `${statusEmoji} <b>${esc(o.order_code)}</b> · <i>${esc(o.status)}</i>`;
+  // ── head ─────────────────────────────────────────────────────────
+  const head = `${statusEmoji} <b>${esc(String(o.status).toUpperCase())}</b> · <code>${esc(o.order_code)}</code>`;
 
-  // ── 2. Product ───────────────────────────────────────────────────
+  // ── PRODUK ───────────────────────────────────────────────────────
   const qtyLine = o.qty && o.qty > 1 ? ` <i>(×${o.qty})</i>` : "";
-  const productLine =
-    `🎮 ${esc(o.game_name)} · <b>${esc(o.product_name)}</b>${qtyLine}`;
+  const produk = section("🎮 PRODUK", [
+    `${esc(o.game_name)} · <b>${esc(o.product_name)}</b>${qtyLine}`,
+  ]);
 
-  // ── 3. Target data ───────────────────────────────────────────────
-  // Buyer contact fields leak into custom_data on some forms (phone,
-  // name, email). Filter them out so they don't show up twice — the
-  // buyer block has them with the proper labels.
+  // ── KIRIM KE ─────────────────────────────────────────────────────
+  // Buyer contact fields leak into custom_data on some forms; they live in
+  // PEMBELI instead. `email` in custom_data is usually the LOGIN email
+  // (Heartopia/Canva), so only hide it when it equals the contact email.
   const BUYER_KEYS = new Set([
     "phone", "email", "name", "whatsapp", "contact", "contact_phone",
     "contact_email", "wa", "nomor_wa", "buyer_name", "buyer_email",
   ]);
-  // `email` in custom_data is usually the LOGIN email the admin needs
-  // (Heartopia/Canva forms), not the buyer contact. Only hide it when it
-  // duplicates the order-level contact email shown in Buyer below.
+  // Owner-only bookkeeping → INTERNAL section, not KIRIM KE.
+  const INTERNAL_KEYS = new Set([
+    "gifter_rate_idr_at_pick", "gifter_sisa_usd_at_pick", "gifter_usd_needed",
+    "friend_preselected", "addon_friendship_price_idr", "addon_friendship_opened",
+    "gifter_changed_from", "gifter_changed_at", "gifter_fetch_failed",
+    "needs_admin_pick", "boost_breakdown", "boost_current", "boost_target",
+    "boost_method", "boost_ui_method", "gifter_code", "preselected_gifter_name",
+  ]);
+  const LABELS = {
+    friend_code: "Friend code", user_id: "User ID", server_id: "Server ID",
+    zone_id: "Zone ID", server: "Server", username: "Username",
+    email: "Login email", password: "Password", login_method: "Login method",
+    preferred_role: "Role", heroes: "Hero", nickname: "Nickname",
+  };
+  const fmtVal = (v) => (typeof v === "object" ? JSON.stringify(v) : String(v));
   const orderEmail = String(o.email || "").trim().toLowerCase();
-  const customEntries = Object.entries(o.custom_data || {}).filter(([k, v]) => {
-    if (v == null || v === "") return false;
-    const key = k.toLowerCase();
-    if (key === "email") return String(v).trim().toLowerCase() !== orderEmail;
-    return !BUYER_KEYS.has(key);
-  });
-  const targetBlock = customEntries.length
-    ? "\n\n<b>Target</b>\n" + customEntries
-        .map(([k, v]) => `   • ${esc(k)}: <code>${esc(v)}</code>`)
-        .join("\n")
-    : "";
+  const targetLines = Object.entries(cd)
+    .filter(([k, v]) => {
+      if (v == null || v === "") return false;
+      const key = k.toLowerCase();
+      if (INTERNAL_KEYS.has(key)) return false;
+      if (key === "email") return String(v).trim().toLowerCase() !== orderEmail;
+      return !BUYER_KEYS.has(key);
+    })
+    .map(([k, v]) => `${esc(LABELS[k.toLowerCase()] || k)}: <code>${esc(fmtVal(v))}</code>`);
 
-  // ── 4. Buyer ─────────────────────────────────────────────────────
-  // Forms store the name as `name` (FORM ORDER key) or `buyer_name`
-  // (checkout field). Both are hidden from Target above, so read both here.
-  const rawName = [o.custom_data?.name, o.custom_data?.buyer_name].find(
-    (v) => typeof v === "string" && v.trim(),
-  );
-  const buyerName = rawName ? esc(rawName.trim()) : null;
-  const phoneDigitsForLink = o.phone ? waDigits(o.phone) : "";
-  const phoneLine = o.phone
-    ? phoneDigitsForLink
-      ? `📱 <a href="https://wa.me/${phoneDigitsForLink}">${esc(o.phone)}</a>`
-      : `📱 ${esc(o.phone)}`
-    : null;
-  const emailLine = o.email ? `📧 ${esc(o.email)}` : null;
-  const buyerLines = [
-    buyerName ? `👤 ${buyerName}` : null,
-    phoneLine,
-    emailLine,
-  ].filter(Boolean);
-  const buyerBlock = buyerLines.length
-    ? "\n\n<b>Buyer</b>\n" + buyerLines.join("\n")
-    : "\n\n<b>Buyer</b>\n<i>(no contact)</i>";
+  if (o.game_slug === "sky-via-gift") {
+    if (cd.gifter_changed_from && cd.gifter_code) {
+      targetLines.push(`Gifter: <b>${esc(cd.gifter_changed_from)}</b> → <b>${esc(cd.gifter_code)}</b>`);
+    } else if (cd.gifter_code) {
+      targetLines.push(`Gifter: <b>${esc(cd.gifter_code)}</b>`);
+    } else if (cd.needs_admin_pick) {
+      targetLines.push(`Gifter: <i>belum dipilih (admin pick)</i>`);
+    }
+    if (cd.addon_friendship_opened) {
+      const fee = cd.addon_friendship_price_idr ? ` (+${fmtIDR(cd.addon_friendship_price_idr)})` : "";
+      targetLines.push(`Add-on: buka friendship ✅${fee}`);
+    }
+    if (o.scheduled_send_at) {
+      targetLines.push(`⏰ Jadwal: <b>${esc(fmtJakarta(o.scheduled_send_at))}</b>`);
+    } else if (cd.gifter_code) {
+      targetLines.push(`⏰ Jadwal: <i>nunggu friend add (tap "Friend Added")</i>`);
+    }
+  }
+  const kirim = section("🎯 KIRIM KE", targetLines);
 
-  // ── 5. Payment ──────────────────────────────────────────────────
+  // ── BAYAR ────────────────────────────────────────────────────────
   const pmMap = {
-    doku: "💳 QRIS / E-Wallet / Bank",
-    ipaymu: "💳 QRIS / VA / E-Wallet / Retail",
-    wallet: "👛 Wallet",
-    paypal: "🌐 PayPal",
-    wise: "🏦 Wise / bank transfer",
-    manual: "✋ Manual (confirmed)",
+    doku: "QRIS / E-Wallet / Bank",
+    ipaymu: "QRIS / VA / E-Wallet / Retail",
+    wallet: "Wallet",
+    paypal: "PayPal",
+    wise: "Wise / bank transfer",
+    manual: "Manual (confirmed)",
   };
   const pmLabel = pmMap[o.payment_method] || o.payment_method || "(unknown)";
   const meta = o.payment_meta || {};
-  const metaSuffix = o.payment_method === "paypal" && meta.usd_total
-    ? ` · $${Number(meta.usd_total).toFixed(2)}`
+  const usdSuffix = o.payment_method === "paypal" && meta.usd_total
+    ? ` $${Number(meta.usd_total).toFixed(2)}`
     : "";
   const originalMethod = meta.method && meta.method !== o.payment_method
-    ? ` <i>(originally ${esc(meta.method)})</i>`
+    ? ` <i>(awalnya ${esc(meta.method)})</i>`
     : "";
-  const channelSuffix = o.doku_channel
-    ? ` · ${esc(String(o.doku_channel).replace(/_/g, " "))}`
-    : "";
-  const feeSuffix = o.admin_fee_idr
-    ? ` · fee ${fmtIDR(o.admin_fee_idr)}`
-    : "";
-  const voucherSuffix = o.voucher_code
-    ? ` <i>(voucher ${esc(o.voucher_code)} -${fmtIDR(o.voucher_discount_idr)})</i>`
-    : "";
-  const paymentBlock =
-    "\n\n<b>Payment</b>\n" +
-    `💰 <b>${fmtIDR(o.total_idr)}</b>${voucherSuffix}\n` +
-    `${pmLabel}${metaSuffix}${originalMethod}${channelSuffix}${feeSuffix}`;
+  const channelSuffix = o.doku_channel ? ` · ${esc(String(o.doku_channel).replace(/_/g, " "))}` : "";
+  const feeSuffix = o.admin_fee_idr ? ` · fee ${fmtIDR(o.admin_fee_idr)}` : "";
+  const voucherLine = o.voucher_code
+    ? `<i>voucher ${esc(o.voucher_code)} −${fmtIDR(o.voucher_discount_idr)}</i>`
+    : null;
+  const bayar = section("💳 BAYAR", [
+    `<b>${fmtIDR(o.total_idr)}</b> · ${pmLabel}${usdSuffix}${originalMethod}${channelSuffix}${feeSuffix}`,
+    voucherLine,
+  ]);
 
-  // ── 6. Extras ────────────────────────────────────────────────────
-  // Gift schedule: only for sky-via-gift. Compact one-liner, not a block.
-  // Three states per the auto-pick spec. A separate changed-from line
-  // surfaces whenever the gifter has been swapped (#69) so admin sees
-  // the history in the same card.
-  let giftLine = "";
+  // ── PEMBELI ──────────────────────────────────────────────────────
+  const rawName = [cd.name, cd.buyer_name].find((v) => typeof v === "string" && v.trim());
+  const phoneDigits = o.phone ? waDigits(o.phone) : "";
+  const phoneTxt = o.phone
+    ? phoneDigits
+      ? `<a href="https://wa.me/${phoneDigits}">${esc(o.phone)}</a>`
+      : esc(o.phone)
+    : null;
+  const pembeliParts = [rawName ? esc(rawName.trim()) : null, phoneTxt, o.email ? esc(o.email) : null].filter(Boolean);
+  const pembeli = section("👤 PEMBELI", [pembeliParts.length ? pembeliParts.join(" · ") : "<i>(no contact)</i>"]);
+
+  // ── INTERNAL ─────────────────────────────────────────────────────
+  const internal = [];
   if (o.game_slug === "sky-via-gift") {
-    if (o.scheduled_send_at) {
-      giftLine = `\n⏰ send: <code>${esc(fmtJakarta(o.scheduled_send_at))}</code>`;
-    } else if (o.custom_data && o.custom_data.gifter_code) {
-      giftLine = `\n⏰ waiting friend add (admin tap "Friend Added")`;
-    }
-    if (o.custom_data?.gifter_changed_from && o.custom_data?.gifter_code) {
-      giftLine += `\n🔁 Gifter: <b>${esc(o.custom_data.gifter_changed_from)}</b> → <b>${esc(o.custom_data.gifter_code)}</b>`;
-    }
+    const bits = [];
+    if (cd.gifter_usd_needed != null) bits.push(`USD $${Number(cd.gifter_usd_needed).toFixed(2)}`);
+    if (cd.gifter_rate_idr_at_pick != null) bits.push(`rate ${fmtIDR(cd.gifter_rate_idr_at_pick)}`);
+    if (cd.gifter_sisa_usd_at_pick != null) bits.push(`sisa $${Number(cd.gifter_sisa_usd_at_pick).toFixed(2)}`);
+    if (bits.length) internal.push(bits.join(" · "));
+    if (cd.friend_preselected) internal.push("buyer pilih gifter sendiri (sudah berteman)");
+    if (cd.gifter_fetch_failed) internal.push("⚠️ gagal baca saldo gifter saat checkout");
   }
-  const notesLine = o.notes ? `\n📝 <i>${esc(o.notes)}</i>` : "";
-  const supplierLine = `\n<i>supplier: ${esc(o.supplier)}</i>`;
-  const uniplayLine = o.uniplay_order_id
-    ? `\n<i>uniplay: <code>${esc(o.uniplay_order_id)}</code></i>`
-    : "";
-  const extrasBlock =
-    giftLine || notesLine
-      ? `\n${giftLine}${notesLine}`
-      : "";
+  if (Array.isArray(cd.boost_breakdown)) {
+    cd.boost_breakdown.forEach((r) =>
+      internal.push(`${esc(r.tier)} · ${r.starsHere}★ × ${fmtIDR(r.ratePerStar)} = ${fmtIDR(r.lineTotal)}`),
+    );
+  }
+  if (cd.boost_ui_method || cd.boost_method) {
+    internal.push(`metode joki: ${esc(cd.boost_ui_method || cd.boost_method)}`);
+  }
+  internal.push(`supplier: ${esc(o.supplier)}`);
+  if (o.uniplay_order_id) internal.push(`uniplay: <code>${esc(o.uniplay_order_id)}</code>`);
+  const internalBlock = section("🔧 INTERNAL", internal.map((l) => `<i>${l}</i>`));
 
-  // ── 7. Invoice link ──────────────────────────────────────────────
-  const invoiceLine =
-    `\n\n🧾 <a href="${SITE_URL}/order/${esc(o.order_code)}">Invoice</a>` +
-    supplierLine +
-    uniplayLine;
+  // ── footer ───────────────────────────────────────────────────────
+  const notesLine = o.notes ? `\n\n📝 <i>${esc(o.notes)}</i>` : "";
+  const invoiceLine = `\n\n🧾 <a href="${SITE_URL}/order/${esc(o.order_code)}">Invoice</a>`;
 
   return (
     head +
-    `\n━━━━━━━━━━━━━━━\n` +
-    productLine +
-    targetBlock +
-    buyerBlock +
-    paymentBlock +
-    extrasBlock +
+    `\n━━━━━━━━━━━━━━━` +
+    produk +
+    kirim +
+    bayar +
+    pembeli +
+    internalBlock +
+    notesLine +
     invoiceLine
   );
 }
