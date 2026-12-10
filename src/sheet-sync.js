@@ -124,11 +124,10 @@ export async function pullPricelist() {
       // sheet sends it so other games keep NULL.
       ...(item.usd != null ? { usd_price: Number(item.usd) } : {}),
       // Sky event window from INTERNAL > EVENT RILIS (Apps Script v24+).
-      // Sky rows always get both keys so clearing a date in the sheet
-      // clears it here too; other games are left untouched.
-      ...(/^sky-via-/.test(item.game_slug)
-        ? { event_start: item.event_start || null, event_end: item.event_end || null }
-        : {}),
+      // Only written when the sheet sends it: if Apps Script couldn't open
+      // INTERNAL it sends nothing, and we must not wipe the stored dates.
+      ...(item.event_start ? { event_start: item.event_start } : {}),
+      ...(item.event_end ? { event_end: item.event_end } : {}),
       // is_available only when the game isn't saldo-driven. For saldo-driven
       // games the Apps Script stock recompute owns the field exclusively.
       ...(isSaldoDriven
