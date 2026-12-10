@@ -596,11 +596,18 @@ function isInternationalPayment(order) {
 // refund_order.p_fee_pct). Mirrored in the bot UI so admin sees the
 // same number the RPC will compute — bot never *sends* p_fee_pct so
 // the DB default stays authoritative.
-const REFUND_FEE_PCT = 0.007;
-function refundBreakdown(totalIdr) {
-  const fee = Math.ceil(Number(totalIdr || 0) * REFUND_FEE_PCT);
-  const net = Math.max(0, Number(totalIdr || 0) - fee);
-  return { fee, net };
+// Mirrors public.refund_fee_idr() in the DB (owner 11/12/2026: refund
+// what the store actually received). Saldo → no cut; iPaymu QRIS → 0.5%
+// up to Rp100k, 0.7% above; other iPaymu channels → the admin fee the
+// buyer paid on top. The RPC's own numbers win on the final message.
+function refundBreakdown(order) {
+  const total = Number(order?.total_idr || 0);
+  let fee;
+  if (order?.payment_method === "wallet") fee = 0;
+  else if (order?.payment_method === "ipaymu" && /QRIS/i.test(order?.doku_channel || ""))
+    fee = Math.ceil(total * (total > 100000 ? 0.007 : 0.005));
+  else fee = Number(order?.admin_fee_idr || 0);
+  return { fee, net: Math.max(0, total - fee) };
 }
 
 // Rows (0 or 1) of refund buttons for a final-status card. Returns an
@@ -666,11 +673,11 @@ async function notifyRefunded(order, refundResult, adminLabel) {
   // calc only if an older RPC build returns no fields (defensive, not
   // expected post-#61 DB fix).
   const total = Number(refundResult.total_idr ?? order.total_idr ?? 0);
-  const fallback = refundBreakdown(total);
+  const fallback = refundBreakdown({ ...order, total_idr: total });
   const fee = Number(refundResult.fee_idr ?? fallback.fee);
   const net = Number(refundResult.net_idr ?? fallback.net);
 
-  const feeLine = `<i>Potongan 0,7%: ${fmtIDR(fee)}</i>`;
+  const feeLine = `<i>Potongan fee: ${fmtIDR(fee)}</i>`;
   const modeText =
     refundResult.mode === "wallet"
       ? `👛 <b>Wallet credit</b> ${fmtIDR(net)} → saldo baru ${fmtIDR(refundResult.new_balance ?? 0)}\n${feeLine}`
@@ -1292,10 +1299,10 @@ async function handleCallback(cb) {
         [{ text: "◀ Batal", callback_data: `refund_cancel:${orderId}` }],
       ],
     };
-    const { fee: pickFee, net: pickNet } = refundBreakdown(order.total_idr);
+    const { fee: pickFee, net: pickNet } = refundBreakdown(order);
     const text =
       `💸 <b>PILIH MODE REFUND</b>\n\n${fmtOrder(order)}\n\n` +
-      `Total: ${fmtIDR(order.total_idr)} · Potongan 0,7%: ${fmtIDR(pickFee)} · Bersih: <b>${fmtIDR(pickNet)}</b>\n\n` +
+      `Total: ${fmtIDR(order.total_idr)} · Potongan fee: ${fmtIDR(pickFee)} · Bersih: <b>${fmtIDR(pickNet)}</b>\n\n` +
       `• <b>Wallet</b>: saldo user ditambah ${fmtIDR(pickNet)} otomatis\n` +
       `• <b>Manual</b>: kamu transfer ${fmtIDR(pickNet)} (bersih) ke user via WA, bot tandai refunded` +
       (canWallet ? "" : `\n\n<i>⚠️ Order guest (tanpa akun) — wallet mode nggak bisa.</i>`);
@@ -1330,7 +1337,7 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Sudah di-refund");
       return;
     }
-    const { fee: confirmFee, net: confirmNet } = refundBreakdown(order.total_idr);
+    const { fee: confirmFee, net: confirmNet } = refundBreakdown(order);
     const modeLabel = mode === "wallet"
       ? `👛 Wallet credit (${fmtIDR(confirmNet)} → saldo user)`
       : `📤 Manual (kamu transfer ${fmtIDR(confirmNet)} ke user)`;
@@ -1348,7 +1355,7 @@ async function handleCallback(cb) {
       `Order: <code>${esc(order.order_code)}</code>\n` +
       `${userLine}\n` +
       `Total order: ${fmtIDR(order.total_idr)}\n` +
-      `Potongan 0,7%: ${fmtIDR(confirmFee)}\n` +
+      `Potongan fee: ${fmtIDR(confirmFee)}\n` +
       `Dikembalikan: <b>${fmtIDR(confirmNet)}</b>\n` +
       `Mode: ${modeLabel}\n\n` +
       `<i>Tekan YA untuk eksekusi. Tidak bisa dibatalkan setelahnya.</i>`;
@@ -1971,10 +1978,10 @@ async function handleCommand(msg) {
         [{ text: "◀ Batal", callback_data: `refund_cancel:${order.id}` }],
       ],
     };
-    const { fee: slashFee, net: slashNet } = refundBreakdown(order.total_idr);
+    const { fee: slashFee, net: slashNet } = refundBreakdown(order);
     const result = await send(
       `💸 <b>PILIH MODE REFUND</b>\n\n${fmtOrder(order)}\n\n` +
-        `Total: ${fmtIDR(order.total_idr)} · Potongan 0,7%: ${fmtIDR(slashFee)} · Bersih: <b>${fmtIDR(slashNet)}</b>\n\n` +
+        `Total: ${fmtIDR(order.total_idr)} · Potongan fee: ${fmtIDR(slashFee)} · Bersih: <b>${fmtIDR(slashNet)}</b>\n\n` +
         `• <b>Wallet</b>: saldo user ditambah ${fmtIDR(slashNet)} otomatis\n` +
         `• <b>Manual</b>: kamu transfer ${fmtIDR(slashNet)} (bersih) ke user via WA, bot tandai refunded` +
         (canWallet ? "" : `\n\n<i>⚠️ Order guest (tanpa akun) — wallet mode nggak bisa.</i>`),
