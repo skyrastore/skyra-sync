@@ -916,16 +916,29 @@ async function handleCallback(cb) {
   }
 
   if (action === "retry") {
-    // Reset to paid → poller will pick it up
+    // Reset to paid → poller will pick it up. Only a failed, not-refunded
+    // order may be retried: an old card's Retry button on a refunded order
+    // used to flip it back to paid and fulfil it again (buyer gets the
+    // item AND the refund).
     const { data: order } = await supabase
       .from("orders")
       .update({ status: "paid" })
       .eq("id", orderId)
+      .eq("status", "failed")
+      .is("refunded_at", null)
       .select()
       .single();
     if (order) {
       await answerCallback(cb.id, "Queued for retry");
       await notifyPaid(order);
+    } else {
+      const { data: fresh } = await supabase.from("orders").select("status, refunded_at").eq("id", orderId).single();
+      await answerCallback(
+        cb.id,
+        fresh?.refunded_at
+          ? "Sudah di-refund — nggak bisa retry"
+          : `Status ${fresh?.status || "?"} — retry cuma untuk order failed`,
+      );
     }
     return;
   }
@@ -1222,10 +1235,14 @@ async function handleCallback(cb) {
   }
 
   if (action === "mark_failed") {
+    // Only paid/fulfilling orders can be failed. A stale button must not
+    // turn a done (delivered) or refunded/cancelled order into "failed"
+    // — that zeroes its laba and re-opens Retry.
     const { data: order } = await supabase
       .from("orders")
       .update({ status: "failed" })
       .eq("id", orderId)
+      .in("status", ["paid", "fulfilling"])
       .select()
       .single();
     if (order) {
@@ -1233,7 +1250,8 @@ async function handleCallback(cb) {
       await notifyFailed(order, "Manual admin override", cb);
       await pushOrderToSheet(order); // failed → sheet (laba 0)
     } else {
-      await answerCallback(cb.id, "Can't mark failed (order not found)");
+      const { data: fresh } = await supabase.from("orders").select("status").eq("id", orderId).single();
+      await answerCallback(cb.id, `Status ${fresh?.status || "?"} — failed cuma untuk order paid/processing`);
     }
     return;
   }
