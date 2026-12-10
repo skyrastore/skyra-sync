@@ -846,14 +846,66 @@ async function handleCallback(cb) {
     return;
   }
 
+  // Cancel is two-step (owner request 11/12/2026): an accidental tap only
+  // opens a "yakin?" prompt. Only pending_payment orders can be cancelled,
+  // so a stale button on an already-paid card can't wipe a paid order.
   if (action === "cancel") {
+    const { data: order } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("id", orderId)
+      .single();
+    if (!order) {
+      await answerCallback(cb.id, "Order not found");
+      return;
+    }
+    if (order.status !== "pending_payment") {
+      await answerCallback(cb.id, `Status ${order.status} — cancel cuma untuk order yang belum dibayar`);
+      return;
+    }
+    await answerCallback(cb.id);
+    const mid = pickMessageId(cb, orderId);
+    const keyboard = {
+      inline_keyboard: [[
+        { text: "✅ Ya, cancel", callback_data: `cancel_yes:${orderId}` },
+        { text: "↩️ Batal", callback_data: `cancel_no:${orderId}` },
+      ]],
+    };
+    const text = `⚠️ <b>Yakin cancel ${esc(order.order_code)}?</b>\nKalau pembeli tetap bayar lewat link iPaymu, order otomatis aktif lagi.\n\n${fmtOrder(order)}`;
+    if (mid) await editMessage(mid, text, { reply_markup: keyboard });
+    else await send(text, { reply_markup: keyboard });
+    return;
+  }
+
+  if (action === "cancel_no") {
+    const { data: order } = await supabase.from("orders").select("*").eq("id", orderId).single();
+    await answerCallback(cb.id, "Nggak jadi cancel");
+    if (!order) return;
+    const mid = pickMessageId(cb, orderId);
+    const keyboard = order.status === "pending_payment"
+      ? { inline_keyboard: [[
+          { text: "✅ Udah Bayar (manual)", callback_data: `confirm_paid:${order.id}` },
+          { text: "🚫 Cancel", callback_data: `cancel:${order.id}` },
+        ]] }
+      : { inline_keyboard: [] };
+    const text = `🔔 <b>ORDER BARU</b> (nunggu pembayaran)\n\n${fmtOrder(order)}`;
+    if (mid) await editMessage(mid, text, { reply_markup: keyboard });
+    return;
+  }
+
+  if (action === "cancel_yes") {
     const { data: order } = await supabase
       .from("orders")
       .update({ status: "cancelled" })
       .eq("id", orderId)
+      .eq("status", "pending_payment")
       .select()
       .single();
 
+    if (!order) {
+      await answerCallback(cb.id, "Nggak bisa cancel — status sudah berubah");
+      return;
+    }
     if (order) {
       await answerCallback(cb.id, "Cancelled");
       const mid = pickMessageId(cb, orderId);

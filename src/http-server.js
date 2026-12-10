@@ -248,7 +248,9 @@ async function handleIpaymuNotify(req, res) {
   // Only on a REAL transition into paid. iPaymu can resend the paid
   // callback while the order is still "paid" (manual products wait for
   // admin), and the short-circuit above only covers done/fulfilling.
-  const wasUnpaid = ["pending_payment", "expired"].includes(order.status);
+  // "cancelled" too: an admin cancel doesn't stop the buyer paying the
+  // still-open iPaymu link, and that payment revives the order.
+  const wasUnpaid = ["pending_payment", "expired", "cancelled"].includes(order.status);
   if (newStatus === "paid" && wasUnpaid && order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
     const { error: rpcErr } = await supabase.rpc("increment_voucher_usage", {
       p_code: order.voucher_code,
