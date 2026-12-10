@@ -29,6 +29,14 @@ const IPAYMU_QRIS_FEE_PCT = Number(process.env.IPAYMU_QRIS_FEE_PCT) || 0.005;
 // ─────────────────────────────────────────────
 // Pull pricelist from Sheet → upsert products
 // ─────────────────────────────────────────────
+// Compare two timestamps that may come back in different ISO shapes
+// (PostgREST "+00:00" vs Apps Script "Z"). null == null.
+function sameTs(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return new Date(a).getTime() === new Date(b).getTime();
+}
+
 export async function pullPricelist() {
   if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) {
     console.warn("⚠️  APPS_SCRIPT_URL / APPS_SCRIPT_SECRET not set");
@@ -69,7 +77,7 @@ export async function pullPricelist() {
   const skus = items.map((i) => i.supplier_sku);
   const { data: existingRows } = await supabase
     .from("products")
-    .select("id, supplier_sku, game_id, name, price_idr, cost_idr, price_vip_idr, is_available, sort_order, usd_price")
+    .select("id, supplier_sku, game_id, name, price_idr, cost_idr, price_vip_idr, is_available, sort_order, usd_price, event_start, event_end")
     .eq("supplier", "manual")
     .in("supplier_sku", skus);
   const existingBySku = new Map((existingRows || []).map((r) => [r.supplier_sku, r]));
@@ -115,6 +123,12 @@ export async function pullPricelist() {
       // check gifter capacity instead of total ÷ rate. Only written when the
       // sheet sends it so other games keep NULL.
       ...(item.usd != null ? { usd_price: Number(item.usd) } : {}),
+      // Sky event window from INTERNAL > EVENT RILIS (Apps Script v24+).
+      // Sky rows always get both keys so clearing a date in the sheet
+      // clears it here too; other games are left untouched.
+      ...(/^sky-via-/.test(item.game_slug)
+        ? { event_start: item.event_start || null, event_end: item.event_end || null }
+        : {}),
       // is_available only when the game isn't saldo-driven. For saldo-driven
       // games the Apps Script stock recompute owns the field exclusively.
       ...(isSaldoDriven
@@ -149,6 +163,8 @@ export async function pullPricelist() {
       (cur.price_vip_idr == null ? null : Number(cur.price_vip_idr)) === (next.price_vip_idr == null ? null : Number(next.price_vip_idr)) &&
       availMatches &&
       (next.usd_price === undefined || Number(cur.usd_price || 0) === Number(next.usd_price)) &&
+      (next.event_start === undefined || sameTs(cur.event_start, next.event_start)) &&
+      (next.event_end === undefined || sameTs(cur.event_end, next.event_end)) &&
       Number(cur.sort_order || 0) === Number(next.sort_order || 0)
     ) {
       unchanged++;
