@@ -69,7 +69,7 @@ export async function pullPricelist() {
   const skus = items.map((i) => i.supplier_sku);
   const { data: existingRows } = await supabase
     .from("products")
-    .select("id, supplier_sku, game_id, name, price_idr, cost_idr, price_vip_idr, is_available, sort_order")
+    .select("id, supplier_sku, game_id, name, price_idr, cost_idr, price_vip_idr, is_available, sort_order, usd_price")
     .eq("supplier", "manual")
     .in("supplier_sku", skus);
   const existingBySku = new Map((existingRows || []).map((r) => [r.supplier_sku, r]));
@@ -111,6 +111,10 @@ export async function pullPricelist() {
       supplier: "manual",
       supplier_sku: item.supplier_sku,
       price_vip_idr: item.price_vip_idr ?? null, // VIP rate swap (NULL = sama dengan price_idr)
+      // Real in-game $ (sky-via-gift only, from SKY GIFT!B) — web uses it to
+      // check gifter capacity instead of total ÷ rate. Only written when the
+      // sheet sends it so other games keep NULL.
+      ...(item.usd != null ? { usd_price: Number(item.usd) } : {}),
       // is_available only when the game isn't saldo-driven. For saldo-driven
       // games the Apps Script stock recompute owns the field exclusively.
       ...(isSaldoDriven
@@ -144,6 +148,7 @@ export async function pullPricelist() {
       Number(cur.cost_idr || 0) === Number(next.cost_idr || 0) &&
       (cur.price_vip_idr == null ? null : Number(cur.price_vip_idr)) === (next.price_vip_idr == null ? null : Number(next.price_vip_idr)) &&
       availMatches &&
+      (next.usd_price === undefined || Number(cur.usd_price || 0) === Number(next.usd_price)) &&
       Number(cur.sort_order || 0) === Number(next.sort_order || 0)
     ) {
       unchanged++;
