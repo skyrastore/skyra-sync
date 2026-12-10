@@ -33,7 +33,7 @@ export function buildInvoiceText(orderCode) {
     `✅ *ORDER COMPLETED*\n` +
     `Order ${orderCode}\n` +
     `Detail: ${SITE_URL}/order/${orderCode}\n\n` +
-    `Thank you for shopping at Skyra Store 🩵\n\n` +
+    `Thank you for ordering at Skyra Store 🩵\n\n` +
     `Community: https://chat.whatsapp.com/DNmxbz4SPgU73GVwkUCRzR\n` +
     `Channel: https://whatsapp.com/channel/0029VbE1EM1KAwEt9HgcmX3I\n` +
     `Instagram: @skyra_store2\n\n` +
