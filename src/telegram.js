@@ -236,11 +236,44 @@ function fmtOrder(o) {
     "needs_admin_pick", "boost_breakdown", "boost_current", "boost_target",
     "boost_method", "boost_ui_method", "gifter_code", "preselected_gifter_name",
   ]);
+  // Per-product section title + labels: every form asks for different
+  // things (login vs ID vs app account vs phone number vs joki), so the
+  // card names the section after what the admin is about to do with it.
+  const slug = String(o.game_slug || "");
+  const hasPassword = Object.keys(cd).some((k) => /pass/i.test(k));
+  const kind =
+    slug === "joki-mlbb" ? "joki"
+    : slug.startsWith("ppob-") ? "ppob"
+    : slug.startsWith("app-") ? "app"
+    : slug === "sky-via-gift" ? "gift"
+    : hasPassword ? "login"
+    : "id";
+  const kirimTitle = {
+    joki: "🏆 DATA JOKI",
+    ppob: "📱 NOMOR TUJUAN",
+    app: "📧 AKUN APP",
+    gift: "🎯 KIRIM KE",
+    login: "🔐 LOGIN AKUN",
+    id: "🎯 KIRIM KE",
+  }[kind];
   const LABELS = {
-    friend_code: "Friend code", user_id: "User ID", server_id: "Server ID",
-    zone_id: "Zone ID", server: "Server", username: "Username",
-    email: "Login email", password: "Password", login_method: "Login method",
-    preferred_role: "Role", heroes: "Hero", nickname: "Nickname",
+    friend_code: "Friend code",
+    user_id: kind === "ppob" ? "Nomor tujuan" : "User ID",
+    server_id: "Server ID", zone_id: "Zone ID", server: "Server",
+    username: "Username", nickname: "Nickname", player_id: "Player ID",
+    email: kind === "app" ? "Email akun" : "Login email",
+    login_email: "Login email", login_identifier: "Login (username/email)",
+    account: "Akun", password: "Password", backup_code: "Backup code",
+    login_method: "Login via", preferred_role: "Role", hero_request: "Request hero",
+    heroes: "Hero", current_rank: "Rank sekarang", target_rank: "Rank target",
+    device: "Device", location: "Lokasi",
+  };
+  // Login cards: account → password → backup code → method first, the
+  // rest in form order. Other kinds keep the form's own order.
+  const LOGIN_ORDER = ["account", "login_identifier", "login_email", "email", "username", "password", "backup_code", "login_method", "server"];
+  const rank = (k) => {
+    const i = LOGIN_ORDER.indexOf(k);
+    return kind === "login" || kind === "joki" ? (i === -1 ? 99 : i) : 0;
   };
   const fmtVal = (v) => (typeof v === "object" ? JSON.stringify(v) : String(v));
   const orderEmail = String(o.email || "").trim().toLowerCase();
@@ -252,6 +285,7 @@ function fmtOrder(o) {
       if (key === "email") return String(v).trim().toLowerCase() !== orderEmail;
       return !BUYER_KEYS.has(key);
     })
+    .sort(([a], [b]) => rank(a.toLowerCase()) - rank(b.toLowerCase()))
     .map(([k, v]) => `${esc(LABELS[k.toLowerCase()] || k)}: <code>${esc(fmtVal(v))}</code>`);
 
   if (o.game_slug === "sky-via-gift") {
@@ -272,7 +306,7 @@ function fmtOrder(o) {
       targetLines.push(`⏰ Jadwal: <i>nunggu friend add (tap "Friend Added")</i>`);
     }
   }
-  const kirim = section("🎯 KIRIM KE", targetLines);
+  const kirim = section(kirimTitle, targetLines);
 
   // ── BAYAR ────────────────────────────────────────────────────────
   const pmMap = {
