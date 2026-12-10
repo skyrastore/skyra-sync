@@ -1151,11 +1151,18 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Sudah di-mark (atau order ga ditemukan)");
       return;
     }
-    const schedStr = scheduled.toLocaleString("id-ID", {
+    // Use the stored value: the DB trigger clamps scheduled_send_at to the
+    // product's event_start (Feast items), so now+72h can be wrong.
+    const schedAt = order.scheduled_send_at ? new Date(order.scheduled_send_at) : scheduled;
+    const schedStr = schedAt.toLocaleString("id-ID", {
+      timeZone: "Asia/Jakarta",
       weekday: "short", day: "numeric", month: "short",
       hour: "2-digit", minute: "2-digit",
     });
     await answerCallback(cb.id, `Jadwal kirim: ${schedStr}`);
+    // Sheet W/X (friend added / jadwal kirim) only get written on push;
+    // this path used to skip it (86EF3D, 177DD7 on 10/12/2026).
+    await pushOrderToSheet(order);
     // Re-render the paid card without the "Friend Added" button — the
     // next useful action is Mark DONE once the 72h window elapses.
     await notifyPaid(order);
