@@ -1392,7 +1392,8 @@ async function handleCommand(msg) {
         `<b>💰 Supplier & Sync</b>\n` +
         `/saldo — saldo UniPlay\n` +
         `/saldocek — mulai cek saldo real malam ini (manual trigger; auto-fire 22:00 WIB)\n` +
-        `/pullsheet — sync pricelist dari Sheet\n\n` +
+        `/pullsheet — sync pricelist dari Sheet\n` +
+        `/gifters_debug — cek data gifter yg dibaca web dari Sheet\n\n` +
         `<b>👤 User</b>\n` +
         `/user &lt;email&gt; — lookup user\n` +
         `/saldo_add &lt;email&gt; &lt;amount&gt; [note]\n` +
