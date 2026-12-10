@@ -175,7 +175,10 @@ async function handleIpaymuNotify(req, res) {
     return respond(res, 404, { error: "transaction not found on iPaymu" });
   }
 
-  const orderCode = trxDetail.referenceId || referenceId;
+  // Only trust the reference iPaymu itself reports for this trx. Falling
+  // back to the payload's reference_id let a caller pair a real (cheap)
+  // trx with someone else's order code.
+  const orderCode = trxDetail.referenceId;
   if (!orderCode) {
     return respond(res, 400, { error: "no referenceId in trx detail" });
   }
@@ -204,13 +207,36 @@ async function handleIpaymuNotify(req, res) {
 
   const { data: order, error: fetchErr } = await supabase
     .from("orders")
-    .select("id, status, order_code, game_slug, custom_data, voucher_code, voucher_discount_idr")
+    .select("id, status, order_code, game_slug, custom_data, voucher_code, voucher_discount_idr, total_idr")
     .eq("order_code", orderCode)
     .single();
 
   if (fetchErr || !order) {
     console.warn(`[ipaymu/notify] order ${orderCode} not found`);
     return respond(res, 404, { error: "order not found" });
+  }
+
+  // A paid callback must carry at least the order total. Anything less
+  // is refused and paged to the owner instead of fulfilling for free.
+  // 1% slack covers a net-of-MDR figure (iPaymu's own fee is ≤0.7%);
+  // amount 0 means the field was missing — don't block real payments on
+  // that, the reference check above already ties trx ↔ order.
+  const paidAmt = Number(trxDetail.amount || 0);
+  const orderTotal = Number(order.total_idr || 0);
+  if (newStatus === "paid" && paidAmt > 0 && paidAmt + Math.ceil(orderTotal * 0.01) < orderTotal) {
+    console.warn(`[ipaymu/notify] amount mismatch for ${orderCode}: paid ${trxDetail.amount} < total ${order.total_idr}`);
+    try {
+      await notifyAdmin(
+        `🚨 <b>iPaymu: nominal nggak cocok</b>\n\n` +
+          `Order: <code>${orderCode}</code>\n` +
+          `Trx id: <code>${trxId}</code>\n` +
+          `Dibayar: Rp${Number(trxDetail.amount || 0).toLocaleString("id-ID")} · Total order: Rp${Number(order.total_idr || 0).toLocaleString("id-ID")}\n\n` +
+          `Order TIDAK diubah jadi paid. Cek di dashboard iPaymu.`,
+      );
+    } catch (e) {
+      console.warn("[ipaymu/notify] notifyAdmin failed:", e?.message || e);
+    }
+    return respond(res, 409, { error: "amount mismatch" });
   }
 
   if (["done", "fulfilling"].includes(order.status) && newStatus === "paid") {
