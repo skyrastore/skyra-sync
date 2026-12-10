@@ -225,10 +225,21 @@ function fmtOrder(o) {
   // `email` in custom_data is usually the LOGIN email the admin needs
   // (Heartopia/Canva forms), not the buyer contact. Only hide it when it
   // duplicates the order-level contact email shown in Buyer below.
+  // Internal bookkeeping keys written by orders/create — never shown to
+  // admin/staff. gifter_rate_idr_at_pick is the gifter's modal rate (cost
+  // must stay owner-only); usd_needed is a rough capacity estimate
+  // (total ÷ rate), not the item's real $ price, so it only confused
+  // whoever deducts saldo.
+  const INTERNAL_KEYS = new Set([
+    "gifter_rate_idr_at_pick", "gifter_sisa_usd_at_pick", "gifter_usd_needed",
+    "friend_preselected", "addon_friendship_price_idr", "gifter_changed_from",
+    "gifter_changed_at", "gifter_fetch_failed",
+  ]);
   const orderEmail = String(o.email || "").trim().toLowerCase();
   const customEntries = Object.entries(o.custom_data || {}).filter(([k, v]) => {
     if (v == null || v === "") return false;
     const key = k.toLowerCase();
+    if (INTERNAL_KEYS.has(key)) return false;
     if (key === "email") return String(v).trim().toLowerCase() !== orderEmail;
     return !BUYER_KEYS.has(key);
   });
