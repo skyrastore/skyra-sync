@@ -25,6 +25,8 @@ const ANY_GATEWAY_IS_PRODUCTION = DOKU_IS_PRODUCTION || IPAYMU_IS_PRODUCTION;
 // Realtime Settlement adds +1.8% but is OFF on this account; set
 // IPAYMU_QRIS_FEE_PCT=0.023 in env if that flips later, no code change.
 const IPAYMU_QRIS_FEE_PCT = Number(process.env.IPAYMU_QRIS_FEE_PCT) || 0.005;
+const IPAYMU_QRIS_FEE_PCT_HIGH = Number(process.env.IPAYMU_QRIS_FEE_PCT_HIGH) || 0.007;
+const IPAYMU_QRIS_TIER_IDR = Number(process.env.IPAYMU_QRIS_TIER_IDR) || 100000;
 
 // ─────────────────────────────────────────────
 // Pull pricelist from Sheet → upsert products
@@ -356,8 +358,13 @@ export async function pushOrderToSheet(orderInput) {
   const isIpaymuQris =
     (order.payment_method || "").toLowerCase() === "ipaymu" &&
     (order.doku_channel || "").toUpperCase() === "IPAYMU_QRIS";
+  // iPaymu QRIS MDR is tiered (verified against the iPaymu dashboard
+  // 10/12/2026: Rp39.750 → 199 = 0.5%, Rp101.500 → 711 = 0.7%,
+  // Rp222.500 → 1.558 = 0.7%). Above Rp100k it is 0.7%.
+  const qrisTotal = Number(order.total_idr) || 0;
+  const qrisPct = qrisTotal > IPAYMU_QRIS_TIER_IDR ? IPAYMU_QRIS_FEE_PCT_HIGH : IPAYMU_QRIS_FEE_PCT;
   const storeFeeIdr = isIpaymuQris
-    ? Math.ceil((Number(order.total_idr) || 0) * IPAYMU_QRIS_FEE_PCT)
+    ? Math.ceil(qrisTotal * qrisPct)
     : 0;
 
   const body = {
