@@ -8,6 +8,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { supabase } from "./supabase.js";
+import { invoiceLinkFor } from "./wa-invoice.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { getSaldo } from "./uniplay.js";
 import { pushOrderToSheet, pullPricelist, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
@@ -410,15 +411,17 @@ function fmtJakarta(iso) {
 // the full details are on /order/{code} anyway, and admin can edit the
 // message before sending.
 function buildInvoiceWaUrl(order) {
+  // Full thank-you template lives behind api.skyra.id/wa/<code> (see
+  // wa-invoice.js) because Telegram button URLs max out at 256 bytes.
+  // Fall back to the old short prefill if the signed link can't be built.
+  const signed = invoiceLinkFor(order);
+  if (signed) return signed;
   const digits = waDigits(order.phone);
-  if (!digits) return null; // customer pakai email → tombol WA ga ditampilkan
+  if (!digits) return null;
   const msg =
     `Halo kak! Order ${order.order_code} di Skyra Store selesai ✨\n` +
     `Detail: ${SITE_URL}/order/${order.order_code}`;
   const url = `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`;
-  // Belt-and-suspenders: if a future edit makes this template longer again,
-  // drop the ?text= query and ship a bare wa.me link rather than crash the
-  // entire card. 256-byte limit per Bot API.
   if (url.length > 240) return `https://wa.me/${digits}`;
   return url;
 }
