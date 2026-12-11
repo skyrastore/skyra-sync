@@ -1523,6 +1523,8 @@ async function handleCommand(msg) {
         `/orders — 5 order terakhir\n` +
         `/pending — order yg butuh action\n` +
         `/status &lt;code&gt; — detail order\n` +
+        `/cek_addgift — gift yg belum di-add teman (+ tombol)\n` +
+        `/cek_addon — gift yg beli add-on open friendship\n` +
         `/confirm &lt;code&gt; — approve manual payment (PayPal/Wise) → auto-fulfill\n` +
         `/refund &lt;code&gt; — refund order (done/failed), pilih mode\n` +
         `/revenue [day|week|month] — omzet\n\n` +
@@ -1816,6 +1818,67 @@ async function handleCommand(msg) {
     } catch (e) {
       await send(`❌ Error cek saldo: <code>${esc(e.message)}</code>`);
     }
+    return;
+  }
+
+  // ─── /cek_addgift & /cek_addon (CCH 11/12/2026) ───
+  // Ringkasan Sky Gift yang belum DONE, dikelompokkan per gifter.
+  //   /cek_addgift → belum di-add teman (+ tombol Friend Added per order)
+  //   /cek_addon   → beli add-on open friendship (gifter perlu bakar candle)
+  if (text === "/cek_addgift" || text === "/cek_addon") {
+    const isAddon = text === "/cek_addon";
+    const { data, error } = await supabase
+      .from("orders")
+      .select("id, order_code, product_name, created_at, custom_data, friend_added_at, scheduled_send_at")
+      .eq("game_slug", "sky-via-gift")
+      .in("status", ["paid", "fulfilling"])
+      .order("created_at", { ascending: true });
+    if (error) return await send(`❌ Query gagal: ${esc(error.message)}`);
+    const rows = (data || []).filter((o) => {
+      const cd = o.custom_data || {};
+      if (isAddon) return !!cd.addon_friendship_opened;
+      return !o.friend_added_at && !cd.friend_preselected;
+    });
+    if (!rows.length) {
+      return await send(isAddon ? "✅ Tidak ada add-on yang menunggu." : "✅ Semua order gift sudah di-add.");
+    }
+    const fmt = (iso) => iso
+      ? new Date(iso).toLocaleString("id-ID", { timeZone: "Asia/Jakarta", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).replace(",", "")
+      : "—";
+    const shortCode = (c) => String(c || "").split("-").pop();
+    const byGifter = {};
+    for (const o of rows) {
+      const g = o.custom_data?.gifter_code || "BELUM PILIH GIFTER";
+      (byGifter[g] ||= []).push(o);
+    }
+    let msgText = isAddon
+      ? `🕯️ <b>ADD ON LIST</b> — ${rows.length} order\n`
+      : `👋 <b>NEED ADD LIST</b> — ${rows.length} order\n`;
+    for (const g of Object.keys(byGifter).sort()) {
+      msgText += `\n🎁 <b>${esc(g)}</b> (${byGifter[g].length})\n`;
+      byGifter[g].forEach((o, i) => {
+        const cd = o.custom_data || {};
+        const item = String(o.product_name || "").replace(/^SKY GIFT \| /i, "");
+        msgText += `${i + 1}. <b>${esc(cd.buyer_name || "-")}</b> · <code>${esc(cd.friend_code || "-")}</code>\n`;
+        msgText += isAddon
+          ? `    ${esc(item)} · ${esc(shortCode(o.order_code))}\n    Friend added: ${o.friend_added_at ? fmt(o.friend_added_at) : "❗ belum"} · Kirim: ${fmt(o.scheduled_send_at)}\n`
+          : `    ${esc(item)} · ${esc(shortCode(o.order_code))} · ${fmt(o.created_at)}\n`;
+      });
+    }
+    const extra = {};
+    if (!isAddon) {
+      // Tombol per order: sama dengan tombol "Friend Added" di kartu PAYMENT RECEIVED.
+      extra.reply_markup = {
+        inline_keyboard: rows
+          .filter((o) => o.custom_data?.gifter_code)
+          .slice(0, 50)
+          .map((o) => [{
+            text: `👋 Friend Added · ${shortCode(o.order_code)} ${o.custom_data?.buyer_name || ""}`.slice(0, 60),
+            callback_data: `friend_added:${o.id}`,
+          }]),
+      };
+    }
+    await send(msgText, extra);
     return;
   }
 
