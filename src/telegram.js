@@ -782,10 +782,44 @@ async function showChangeGifter(cb, order) {
 // ─────────────────────────────────────────────
 // Callback handlers
 // ─────────────────────────────────────────────
+// ─── /cek_addon card (CCH 11/12/2026) ───
+// Satu baris per pembeli + tombol toggle "sudah order joki" (flag
+// custom_data.addon_joki_at). Dipakai command /cek_addon & callback addon_joki.
+async function fetchAddonRows() {
+  const { data } = await supabase
+    .from("orders")
+    .select("id, order_code, created_at, custom_data")
+    .eq("game_slug", "sky-via-gift")
+    .in("status", ["paid", "fulfilling"])
+    .order("created_at", { ascending: true });
+  return (data || []).filter((o) => !!o.custom_data?.addon_friendship_opened);
+}
+
+function buildAddonCard(rows) {
+  if (!rows.length) return { text: "✅ Tidak ada add-on yang menunggu.", reply_markup: { inline_keyboard: [] } };
+  const nama = (o) => o.custom_data?.buyer_name || "-";
+  const lines = rows.map((o) => {
+    const done = !!o.custom_data?.addon_joki_at;
+    return `${done ? "✅" : "•"} ${esc(nama(o))} add on (${esc(o.custom_data?.gifter_code || "-")})${done ? " — sudah order joki" : ""}`;
+  });
+  const inline_keyboard = rows.slice(0, 50).map((o) => [{
+    text: o.custom_data?.addon_joki_at
+      ? `↩️ Batal joki · ${nama(o)}`.slice(0, 60)
+      : `🧑‍🔧 Sudah order joki · ${nama(o)}`.slice(0, 60),
+    callback_data: `addon_joki:${o.id}`,
+  }]);
+  return { text: `🕯️ <b>ADD ON</b> — ${rows.length}\n\n${lines.join("\n")}`, reply_markup: { inline_keyboard } };
+}
+
 async function handleCallback(cb) {
   const data = cb.data || "";
   // Format: action:orderId[:extra...] — extra bisa berisi ":" (contoh gifter "SELRA 1")
   const parts = data.split(":");
+  // Tombol dari pesan DAFTAR (/cek_addgift, /cek_addon) bukan kartu order:
+  // jangan cache message id-nya, supaya edit kartu berikutnya (DONE/FAILED)
+  // tidak menimpa pesan daftar. fa_list = friend_added versi daftar.
+  const fromList = parts[0] === "fa_list" || parts[0] === "addon_joki";
+  if (parts[0] === "fa_list") parts[0] = "friend_added";
   const action = parts[0];
   const orderId = parts[1];
   const extra = parts.slice(2).join(":");
@@ -796,7 +830,7 @@ async function handleCallback(cb) {
   }
 
   // Cache message id
-  if (cb.message?.message_id) orderMessageMap.set(orderId, cb.message.message_id);
+  if (cb.message?.message_id && !fromList) orderMessageMap.set(orderId, cb.message.message_id);
 
   if (action === "confirm_paid") {
     // Check current state first so we can give a better error
@@ -1206,6 +1240,28 @@ async function handleCallback(cb) {
 
   // Friend request accepted by admin → kick off the 72h countdown.
   // scheduled_send_at = now + 72h so the status page can show "Estimasi kirim: …".
+  // Toggle "sudah order joki" untuk add-on open friendship (/cek_addon).
+  if (action === "addon_joki") {
+    const { data: ord } = await supabase.from("orders").select("custom_data").eq("id", orderId).maybeSingle();
+    if (!ord) {
+      await answerCallback(cb.id, "Order tidak ditemukan");
+      return;
+    }
+    const cd = { ...(ord.custom_data || {}) };
+    const nowOn = !cd.addon_joki_at;
+    if (nowOn) cd.addon_joki_at = new Date().toISOString();
+    else delete cd.addon_joki_at;
+    const { error } = await supabase.from("orders").update({ custom_data: cd }).eq("id", orderId);
+    if (error) {
+      await answerCallback(cb.id, "Gagal simpan");
+      return;
+    }
+    await answerCallback(cb.id, nowOn ? "✅ Ditandai sudah order joki" : "↩️ Tanda joki dibatalkan");
+    const card = buildAddonCard(await fetchAddonRows());
+    if (cb.message?.message_id) await editMessage(cb.message.message_id, card.text, { reply_markup: card.reply_markup });
+    return;
+  }
+
   if (action === "friend_added") {
     const now = new Date();
     const scheduled = new Date(now.getTime() + 72 * 60 * 60 * 1000);
@@ -1843,9 +1899,8 @@ async function handleCommand(msg) {
       return await send(isAddon ? "✅ Tidak ada add-on yang menunggu." : "✅ Semua order gift sudah di-add.");
     }
     if (isAddon) {
-      // Versi simpel (permintaan owner): satu baris per pembeli.
-      const lines = rows.map((o) => `• ${esc(o.custom_data?.buyer_name || "-")} add on (${esc(o.custom_data?.gifter_code || "-")})`);
-      return await send(`🕯️ <b>ADD ON</b> — ${rows.length}\n\n${lines.join("\n")}`);
+      const card = buildAddonCard(rows);
+      return await send(card.text, { reply_markup: card.reply_markup });
     }
     const fmt = (iso) => iso
       ? new Date(iso).toLocaleString("id-ID", { timeZone: "Asia/Jakarta", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).replace(",", "")
@@ -1879,7 +1934,7 @@ async function handleCommand(msg) {
           .slice(0, 50)
           .map((o) => [{
             text: `👋 Friend Added · ${shortCode(o.order_code)} ${o.custom_data?.buyer_name || ""}`.slice(0, 60),
-            callback_data: `friend_added:${o.id}`,
+            callback_data: `fa_list:${o.id}`,
           }]),
       };
     }
