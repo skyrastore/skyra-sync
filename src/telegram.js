@@ -1842,6 +1842,11 @@ async function handleCommand(msg) {
     if (!rows.length) {
       return await send(isAddon ? "✅ Tidak ada add-on yang menunggu." : "✅ Semua order gift sudah di-add.");
     }
+    if (isAddon) {
+      // Versi simpel (permintaan owner): satu baris per pembeli.
+      const lines = rows.map((o) => `• ${esc(o.custom_data?.buyer_name || "-")} add on (${esc(o.custom_data?.gifter_code || "-")})`);
+      return await send(`🕯️ <b>ADD ON</b> — ${rows.length}\n\n${lines.join("\n")}`);
+    }
     const fmt = (iso) => iso
       ? new Date(iso).toLocaleString("id-ID", { timeZone: "Asia/Jakarta", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).replace(",", "")
       : "—";
