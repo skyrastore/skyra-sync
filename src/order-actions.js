@@ -1,0 +1,421 @@
+// ═══════════════════════════════════════════════════════════
+// Order actions for the admin panel (POST /admin/action, see admin-api.js).
+//
+// Each action mirrors the matching Telegram callback branch in telegram.js
+// (same status guards, same DB writes, same side effects: Telegram card
+// re-render, pushOrderToSheet, stock poke, voucher usage). The Telegram
+// handler itself is left untouched on purpose so its button behaviour
+// cannot drift; if you change a guard here, change it there too.
+//
+// Signature: async (id, extra, actor) => { status, ok, message, order?, data? }
+//   status 200 = done, 409 = guard refused (status changed / not allowed),
+//   404 = not found, 400 = bad input. actor = { user_id, label }.
+// Every successful mutation writes one admin_audit_log row (source 'panel').
+// ═══════════════════════════════════════════════════════════
+
+import { supabase } from "./supabase.js";
+import { recheckUniPlayOrder } from "./fulfill.js";
+import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
+import {
+  notifyPaid,
+  notifyFulfilled,
+  notifyFailed,
+  notifyRefunded,
+  notifyAdmin,
+  renderCancelledCard,
+  renderProcessingCard,
+  buildInvoiceWaUrl,
+  isInternationalPayment,
+  refundBreakdown,
+} from "./telegram.js";
+
+const ok = (message, order, data) => ({ status: 200, ok: true, message, order: slim(order), data });
+const refuse = (message, status = 409) => ({ status, ok: false, message });
+
+function slim(o) {
+  if (!o) return undefined;
+  return {
+    id: o.id,
+    order_code: o.order_code,
+    status: o.status,
+    gifter: o.custom_data?.gifter_code || null,
+    friend_added_at: o.friend_added_at || null,
+    scheduled_send_at: o.scheduled_send_at || null,
+    refunded_at: o.refunded_at || null,
+  };
+}
+
+function snap(o) {
+  if (!o) return null;
+  return {
+    status: o.status,
+    gifter: o.custom_data?.gifter_code || null,
+    friend_added_at: o.friend_added_at || null,
+    scheduled_send_at: o.scheduled_send_at || null,
+    refunded_at: o.refunded_at || null,
+    addon_joki_at: o.custom_data?.addon_joki_at || null,
+  };
+}
+
+async function audit(actor, action, orderId, before, after) {
+  try {
+    const { error } = await supabase.from("admin_audit_log").insert({
+      admin_user_id: actor?.user_id || null,
+      admin_label: actor?.label || null,
+      source: "panel",
+      action,
+      order_id: orderId || null,
+      before: before ?? null,
+      after: after ?? null,
+    });
+    if (error) console.warn(`[admin] audit log failed (${action}):`, error.message);
+  } catch (e) {
+    console.warn(`[admin] audit log failed (${action}):`, e?.message || e);
+  }
+}
+
+async function load(id) {
+  const { data } = await supabase.from("orders").select("*").eq("id", id).maybeSingle();
+  return data || null;
+}
+
+const sideEffect = (p, label) => Promise.resolve(p).catch((e) => console.warn(`[admin] ${label} failed:`, e?.message || e));
+
+// ── confirm_paid (Telegram: confirm_paid) ──
+async function confirmPaid(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (["paid", "fulfilling", "done"].includes(cur.status)) return refuse(`Sudah ${cur.status}`);
+  const { data: order } = await supabase
+    .from("orders")
+    .update({
+      status: "paid",
+      paid_at: new Date().toISOString(),
+      payment_method: isInternationalPayment(cur) ? cur.payment_method : "manual",
+    })
+    .eq("id", id)
+    .in("status", ["pending_payment", "expired"])
+    .select()
+    .single();
+  if (!order) return refuse(`Tidak bisa dikonfirmasi (status: ${cur.status})`);
+  if (order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
+    const { error } = await supabase.rpc("increment_voucher_usage", { p_code: order.voucher_code });
+    if (error) console.error(`[admin:confirm_paid] increment_voucher_usage failed for ${order.voucher_code}:`, error.message);
+  }
+  await audit(actor, "confirm_paid", id, snap(cur), snap(order));
+  await sideEffect(notifyPaid(order), "notifyPaid");
+  await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  return ok("Ditandai sudah bayar", order);
+}
+
+// ── cancel_pending (Telegram: cancel → cancel_yes) ──
+async function cancelPending(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  const { data: order } = await supabase
+    .from("orders")
+    .update({ status: "cancelled" })
+    .eq("id", id)
+    .eq("status", "pending_payment")
+    .select()
+    .single();
+  if (!order) return refuse(`Tidak bisa dibatalkan (status: ${cur.status}). Hanya order yang belum dibayar.`);
+  await audit(actor, "cancel_pending", id, snap(cur), snap(order));
+  await sideEffect(renderCancelledCard(order), "renderCancelledCard");
+  await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  return ok("Order dibatalkan", order);
+}
+
+// ── retry ──
+async function retry(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  const { data: order } = await supabase
+    .from("orders")
+    .update({ status: "paid" })
+    .eq("id", id)
+    .eq("status", "failed")
+    .is("refunded_at", null)
+    .select()
+    .single();
+  if (!order) {
+    return refuse(cur.refunded_at ? "Sudah di-refund, tidak bisa retry" : `Status ${cur.status}, retry hanya untuk order gagal`);
+  }
+  await audit(actor, "retry", id, snap(cur), snap(order));
+  await sideEffect(notifyPaid(order), "notifyPaid");
+  return ok("Dimasukkan antrean ulang", order);
+}
+
+// ── set_processing ──
+async function setProcessing(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (cur.status === "fulfilling") return ok("Sudah diproses", cur);
+  if (cur.status !== "paid") return refuse(`Status ${cur.status}, tidak bisa diproses`);
+  const { data: order } = await supabase
+    .from("orders")
+    .update({ status: "fulfilling", fulfilling_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("status", "paid")
+    .select()
+    .single();
+  if (!order) {
+    const fresh = await load(id);
+    if (fresh?.status === "fulfilling") return ok("Sudah diproses", fresh);
+    return refuse(`Status ${fresh?.status || "?"}, tidak bisa diproses`);
+  }
+  await audit(actor, "set_processing", id, snap(cur), snap(order));
+  await sideEffect(renderProcessingCard(order), "renderProcessingCard");
+  await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  return ok("Ditandai sedang diproses", order);
+}
+
+// ── mark_done ──
+async function markDone(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (cur.game_slug === "sky-via-gift" && !cur.custom_data?.gifter_code) {
+    return refuse("Pilih gifter dulu sebelum DONE");
+  }
+  const { data: order } = await supabase
+    .from("orders")
+    .update({ status: "done", fulfilled_at: new Date().toISOString() })
+    .eq("id", id)
+    .in("status", ["paid", "fulfilling"])
+    .select()
+    .single();
+  if (!order) {
+    if (cur.status === "done") return ok("Sudah DONE", cur, { wa_url: buildInvoiceWaUrl(cur) });
+    return refuse(`Tidak bisa DONE (status: ${cur.status})`);
+  }
+  await audit(actor, "mark_done", id, snap(cur), snap(order));
+  await sideEffect(notifyFulfilled(order), "notifyFulfilled");
+  await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  pokeStockRecompute(`panel:done:${order.order_code}`).catch(() => {});
+  return ok("Ditandai DONE", order, { wa_url: buildInvoiceWaUrl(order) });
+}
+
+// ── mark_failed ──
+async function markFailed(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  const { data: order } = await supabase
+    .from("orders")
+    .update({ status: "failed" })
+    .eq("id", id)
+    .in("status", ["paid", "fulfilling"])
+    .select()
+    .single();
+  if (!order) return refuse(`Status ${cur.status}, FAILED hanya untuk order dibayar/diproses`);
+  await audit(actor, "mark_failed", id, snap(cur), snap(order));
+  await sideEffect(notifyFailed(order, "Manual admin override"), "notifyFailed");
+  await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  return ok("Ditandai FAILED", order);
+}
+
+async function gifterByName(name) {
+  const res = await fetchGifters();
+  return res?.gifters?.find((g) => g.name === name) || null;
+}
+
+// ── assign_gifter (order without a gifter; does NOT mark done) ──
+async function assignGifter(id, extra, actor) {
+  const name = String(extra || "").trim();
+  if (!name) return refuse("Gifter kosong", 400);
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (cur.game_slug !== "sky-via-gift") return refuse("Bukan order Sky Gift");
+  if (cur.custom_data?.gifter_code) return refuse("Sudah punya gifter, pakai Ganti gifter");
+  if (!["paid", "fulfilling"].includes(cur.status)) return refuse(`Status ${cur.status}, gifter hanya untuk order dibayar`);
+  if (!(await gifterByName(name))) return refuse("Gifter tidak ditemukan di sheet");
+  const newCustom = { ...(cur.custom_data || {}), gifter_code: name, needs_admin_pick: false };
+  const { data: order } = await supabase
+    .from("orders")
+    .update({ custom_data: newCustom })
+    .eq("id", id)
+    .in("status", ["paid", "fulfilling"])
+    .select()
+    .single();
+  if (!order) return refuse("Gagal menyimpan gifter (status berubah?)");
+  await audit(actor, "assign_gifter", id, snap(cur), snap(order));
+  await sideEffect(notifyPaid(order), "notifyPaid");
+  await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  return ok(`Gifter ${name} dipilih`, order);
+}
+
+// ── change_gifter (Telegram: change_gifter_do) ──
+async function changeGifter(id, extra, actor) {
+  const name = String(extra || "").trim();
+  if (!name) return refuse("Gifter kosong", 400);
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (cur.game_slug !== "sky-via-gift") return refuse("Bukan order Sky Gift");
+  const oldGifter = cur.custom_data?.gifter_code || null;
+  if (!oldGifter) return refuse("Belum ada gifter, pakai Pilih gifter");
+  if (name === oldGifter) return refuse("Sudah gifter yang ini");
+  const picked = await gifterByName(name);
+  if (!picked) return refuse("Gifter tidak ditemukan di sheet");
+  const nowIso = new Date().toISOString();
+  const newCustom = {
+    ...(cur.custom_data || {}),
+    gifter_code: name,
+    gifter_rate_idr_at_pick: Number(picked.rate_idr) || null,
+    gifter_sisa_usd_at_pick: Number(picked.sisa_usd) || null,
+    gifter_changed_from: oldGifter,
+    gifter_changed_at: nowIso,
+  };
+  const { data: order } = await supabase
+    .from("orders")
+    .update({ custom_data: newCustom, friend_added_at: null, scheduled_send_at: null })
+    .eq("id", id)
+    .in("status", ["paid", "fulfilling"])
+    .select()
+    .single();
+  if (!order) return refuse(`Gagal (status: ${cur.status})`);
+  await audit(actor, "change_gifter", id, snap(cur), snap(order));
+  await sideEffect(
+    notifyAdmin(
+      `🔁 <b>GIFTER DIGANTI</b> (panel)\n\n<code>${order.order_code}</code>\n` +
+        `<b>${oldGifter}</b> → <b>${name}</b>\n` +
+        `<i>72h di-reset. Tekan Friend Added lagi kalau pembeli sudah temenan.</i>`,
+    ),
+    "notifyAdmin",
+  );
+  await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  await sideEffect(notifyPaid(order), "notifyPaid");
+  return ok(`Gifter ${oldGifter} → ${name}. 72 jam di-reset.`, order);
+}
+
+// ── friend_added ──
+async function friendAdded(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  const now = new Date();
+  const scheduled = new Date(now.getTime() + 72 * 60 * 60 * 1000);
+  const { data: order } = await supabase
+    .from("orders")
+    .update({ friend_added_at: now.toISOString(), scheduled_send_at: scheduled.toISOString() })
+    .eq("id", id)
+    .is("friend_added_at", null)
+    .select()
+    .single();
+  if (!order) return refuse("Sudah ditandai Friend Added");
+  await audit(actor, "friend_added", id, snap(cur), snap(order));
+  await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  await sideEffect(notifyPaid(order), "notifyPaid");
+  // scheduled_send_at as stored (DB trigger clamps it to the event start).
+  return ok("Friend Added", order, { scheduled_send_at: order.scheduled_send_at });
+}
+
+// ── addon_joki (explicit on/off, not a blind toggle) ──
+async function addonJoki(id, extra, actor) {
+  const want = String(extra || "");
+  if (!["on", "off"].includes(want)) return refuse("extra harus on/off", 400);
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (!cur.custom_data?.addon_friendship_opened) return refuse("Order ini tidak membeli add-on");
+  const cd = { ...(cur.custom_data || {}) };
+  if (want === "on") {
+    if (cd.addon_joki_at) return ok("Sudah ditandai order joki", cur);
+    cd.addon_joki_at = new Date().toISOString();
+  } else {
+    if (!cd.addon_joki_at) return ok("Belum ditandai", cur);
+    delete cd.addon_joki_at;
+  }
+  const { data: order, error } = await supabase.from("orders").update({ custom_data: cd }).eq("id", id).select().single();
+  if (error || !order) return refuse("Gagal menyimpan");
+  await audit(actor, "addon_joki", id, snap(cur), snap(order));
+  return ok(want === "on" ? "Ditandai sudah order joki" : "Tanda joki dibatalkan", order);
+}
+
+function refundGuard(order) {
+  if (isInternationalPayment(order)) return "Order PayPal/Wise tidak bisa di-refund";
+  if (!["done", "failed"].includes(order.status)) return `Status ${order.status}, refund hanya untuk DONE/gagal`;
+  if (order.refunded_at) return "Sudah di-refund";
+  return null;
+}
+
+// ── refund_preview (no mutation) ──
+async function refundPreview(id, extra) {
+  const mode = String(extra || "");
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  const why = refundGuard(cur);
+  if (why) return refuse(why);
+  if (mode === "wallet" && !cur.user_id) return refuse("Order tamu (tanpa akun), pakai mode manual");
+  const { fee, net } = refundBreakdown(cur);
+  return ok("Rincian refund", cur, {
+    total_idr: Number(cur.total_idr || 0),
+    fee_idr: fee,
+    net_idr: net,
+    can_wallet: !!cur.user_id,
+    buyer_name: cur.custom_data?.buyer_name || null,
+  });
+}
+
+// ── refund_do (refund_order RPC enforces the real guards) ──
+async function refundDo(id, extra, actor) {
+  const mode = String(extra || "");
+  if (!["wallet", "manual"].includes(mode)) return refuse("Mode refund tidak valid", 400);
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  const why = refundGuard(cur);
+  if (why) return refuse(why);
+  const adminLabel = actor?.label ? `panel:${actor.label}` : "panel";
+  const { data: result, error } = await supabase.rpc("refund_order", {
+    p_order_id: id,
+    p_mode: mode,
+    p_admin_label: adminLabel,
+  });
+  if (error) return refuse(`Refund gagal: ${String(error.message || "").slice(0, 200)}`);
+  const fresh = await load(id);
+  await audit(actor, "refund_do", id, snap(cur), { ...snap(fresh), mode, net_idr: result?.net_idr ?? null });
+  if (fresh) {
+    await sideEffect(notifyRefunded(fresh, result || {}, adminLabel), "notifyRefunded");
+    await sideEffect(pushOrderToSheet(fresh), "pushOrderToSheet");
+  }
+  return ok("Refund berhasil", fresh || cur, { net_idr: result?.net_idr ?? null, fee_idr: result?.fee_idr ?? null, mode });
+}
+
+// ── set_product_hidden (id = product id) ──
+async function setProductHidden(id, extra, actor) {
+  const want = String(extra || "");
+  if (!["on", "off"].includes(want)) return refuse("extra harus on/off", 400);
+  const { data: cur } = await supabase.from("products").select("id, name, is_available, admin_hidden").eq("id", id).maybeSingle();
+  if (!cur) return refuse("Produk tidak ditemukan", 404);
+  const patch = want === "on" ? { admin_hidden: true, is_available: false } : { admin_hidden: false };
+  const { data: prod, error } = await supabase.from("products").update(patch).eq("id", id).select("id, name, is_available, admin_hidden").single();
+  if (error || !prod) return refuse(`Gagal menyimpan: ${error?.message || "?"}`);
+  await audit(actor, "set_product_hidden", null, { product_id: id, name: cur.name, admin_hidden: cur.admin_hidden, is_available: cur.is_available }, { product_id: id, admin_hidden: prod.admin_hidden, is_available: prod.is_available });
+  // Unhide: let the owning sync restore is_available (sheet pull ≤5 min,
+  // Apps Script recompute for saldo-driven games).
+  if (want === "off") pokeStockRecompute(`panel:unhide:${id}`).catch(() => {});
+  return { status: 200, ok: true, message: want === "on" ? "Disembunyikan dari web" : "Ditampilkan lagi (stok mengikuti sync, maks 5 menit)", data: prod };
+}
+
+// ── recheck (UniPlay) ──
+async function recheck(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (cur.supplier !== "uniplay") return refuse("Cek ulang hanya untuk order UniPlay");
+  const result = await recheckUniPlayOrder(id);
+  await audit(actor, "recheck", id, snap(cur), { success: !!result?.success, message: result?.message || null });
+  return result?.success ? ok("Cek ulang selesai", await load(id)) : refuse(`Cek ulang gagal: ${result?.message || "?"}`);
+}
+
+export const ORDER_ACTIONS = {
+  confirm_paid: confirmPaid,
+  cancel_pending: cancelPending,
+  retry,
+  set_processing: setProcessing,
+  mark_done: markDone,
+  mark_failed: markFailed,
+  assign_gifter: assignGifter,
+  change_gifter: changeGifter,
+  friend_added: friendAdded,
+  addon_joki: addonJoki,
+  refund_preview: refundPreview,
+  refund_do: refundDo,
+  set_product_hidden: setProductHidden,
+  recheck,
+};

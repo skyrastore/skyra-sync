@@ -25,6 +25,7 @@ import { inquiryPayment, getDTU, getVoucher, getPPOB } from "./uniplay.js";
 import { resolveUniplayItem } from "./uniplay-resolver.js";
 import { notifyAdmin } from "./telegram.js";
 import { handleWaInvoice } from "./wa-invoice.js";
+import { handleAdminAction } from "./admin-api.js";
 
 const PORT = Number(process.env.HTTP_PORT || 3001);
 const BRIDGE_SECRET = process.env.GATEWAY_BRIDGE_SECRET || "";
@@ -528,6 +529,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === "GET" && url.pathname.startsWith("/wa/")) {
       return handleWaInvoice(res, url);
+    }
+    if (req.method === "POST" && url.pathname === "/admin/action") {
+      return handleAdminAction(req, res, { readBody, verifyBridgeSignature, respond });
     }
     if (req.method === "POST" && url.pathname === "/client-error") {
       return handleClientError(req, res);
