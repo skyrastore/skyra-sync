@@ -9,6 +9,7 @@
 // Body: { action, order_id, extra?, actor: { user_id, label } }
 // ═══════════════════════════════════════════════════════════
 
+import crypto from "node:crypto";
 import { ORDER_ACTIONS } from "./order-actions.js";
 import { fetchGifters } from "./sheet-sync.js";
 
@@ -26,9 +27,32 @@ function rememberRequestId(id) {
   return true;
 }
 
-export async function handleAdminAction(req, res, { readBody, verifyBridgeSignature, respond }) {
+// Same HMAC scheme as the payment bridge, plus the request path in the
+// signed string so a signature made for another endpoint can't be
+// replayed here (web: lib/gateway-bridge.ts signBridgeHeaders(path)).
+const ADMIN_PATH = "/admin/action";
+const MAX_SKEW_MS = 5 * 60 * 1000;
+
+function verifyAdminSignature(req, bodyStr) {
+  const secret = process.env.GATEWAY_BRIDGE_SECRET || "";
+  if (!secret) return { ok: false, reason: "bridge secret not set" };
+  const sig = String(req.headers["signature"] || "");
+  const reqId = String(req.headers["request-id"] || "");
+  const ts = String(req.headers["request-timestamp"] || "");
+  if (!sig || !reqId || !ts) return { ok: false, reason: "missing signature headers" };
+  const tsMs = Date.parse(ts);
+  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > MAX_SKEW_MS) return { ok: false, reason: "stale request timestamp" };
+  const digest = crypto.createHash("sha256").update(bodyStr, "utf8").digest("base64");
+  const raw = [`Request-Id:${reqId}`, `Request-Timestamp:${ts}`, `Digest:${digest}`, `Request-Path:${ADMIN_PATH}`].join("\n");
+  const expected = `HMACSHA256=${crypto.createHmac("sha256", secret).update(raw, "utf8").digest("base64")}`;
+  const a = Buffer.from(expected);
+  const b = Buffer.from(sig);
+  return a.length === b.length && crypto.timingSafeEqual(a, b) ? { ok: true } : { ok: false, reason: "signature mismatch" };
+}
+
+export async function handleAdminAction(req, res, { readBody, respond }) {
   const bodyStr = await readBody(req);
-  const auth = verifyBridgeSignature(req, bodyStr);
+  const auth = verifyAdminSignature(req, bodyStr);
   if (!auth.ok) {
     console.warn(`[admin/action] rejected: ${auth.reason}`);
     return respond(res, 401, { ok: false, message: "unauthorized" });

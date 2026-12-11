@@ -833,6 +833,8 @@ function buildAddonCard(rows) {
   return { text: `🕯️ <b>ADD ON</b> — ${rows.length}\n\n${lines.join("\n")}`, reply_markup: { inline_keyboard } };
 }
 
+// Logika guard harus sama dengan src/order-actions.js (aksi admin panel);
+// refactor bersama direncanakan.
 async function handleCallback(cb) {
   const data = cb.data || "";
   // Format: action:orderId[:extra...] — extra bisa berisi ":" (contoh gifter "SELRA 1")

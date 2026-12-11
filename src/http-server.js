@@ -531,7 +531,7 @@ async function handleRequest(req, res) {
       return handleWaInvoice(res, url);
     }
     if (req.method === "POST" && url.pathname === "/admin/action") {
-      return handleAdminAction(req, res, { readBody, verifyBridgeSignature, respond });
+      return handleAdminAction(req, res, { readBody, respond });
     }
     if (req.method === "POST" && url.pathname === "/client-error") {
       return handleClientError(req, res);

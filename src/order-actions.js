@@ -5,7 +5,9 @@
 // (same status guards, same DB writes, same side effects: Telegram card
 // re-render, pushOrderToSheet, stock poke, voucher usage). The Telegram
 // handler itself is left untouched on purpose so its button behaviour
-// cannot drift; if you change a guard here, change it there too.
+// cannot drift.
+// Logika guard harus sama dengan src/telegram.js (handleCallback);
+// refactor bersama direncanakan.
 //
 // Signature: async (id, extra, actor) => { status, ok, message, order?, data? }
 //   status 200 = done, 409 = guard refused (status changed / not allowed),
@@ -61,7 +63,8 @@ async function audit(actor, action, orderId, before, after) {
   try {
     const { error } = await supabase.from("admin_audit_log").insert({
       admin_user_id: actor?.user_id || null,
-      admin_label: actor?.label || null,
+      // admin_label is NOT NULL in the table.
+      admin_label: actor?.label || "panel",
       source: "panel",
       action,
       order_id: orderId || null,
@@ -296,10 +299,16 @@ async function friendAdded(id, _extra, actor) {
     .from("orders")
     .update({ friend_added_at: now.toISOString(), scheduled_send_at: scheduled.toISOString() })
     .eq("id", id)
+    .eq("game_slug", "sky-via-gift")
+    .in("status", ["paid", "fulfilling"])
     .is("friend_added_at", null)
     .select()
     .single();
-  if (!order) return refuse("Sudah ditandai Friend Added");
+  if (!order) {
+    if (cur.game_slug !== "sky-via-gift") return refuse("Bukan order Sky Gift");
+    if (!["paid", "fulfilling"].includes(cur.status)) return refuse(`Status ${cur.status}, Friend Added hanya untuk order dibayar`);
+    return refuse("Sudah ditandai Friend Added");
+  }
   await audit(actor, "friend_added", id, snap(cur), snap(order));
   await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
   await sideEffect(notifyPaid(order), "notifyPaid");
