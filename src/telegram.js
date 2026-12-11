@@ -796,6 +796,8 @@ async function fetchAddonRows() {
 }
 
 function buildAddonCard(rows) {
+  // Yang BELUM diorder joki selalu di atas (urutan waktu order tetap di dalam grup).
+  rows = [...rows].sort((a, b) => (a.custom_data?.addon_joki_at ? 1 : 0) - (b.custom_data?.addon_joki_at ? 1 : 0));
   if (!rows.length) return { text: "✅ Tidak ada add-on yang menunggu.", reply_markup: { inline_keyboard: [] } };
   const nama = (o) => o.custom_data?.buyer_name || "-";
   const lines = rows.map((o) => {
