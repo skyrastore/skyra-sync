@@ -404,6 +404,13 @@ export async function pushOrderToSheet(orderInput) {
       // upsert_order handler needs to write them. Null for non-gift orders.
       friend_added_at: order.friend_added_at || null,
       scheduled_send_at: order.scheduled_send_at || null,
+      // CCH 11/12: info gift untuk tab ADD LIST di INTERNAL (ORDER WEB Y/Z/AA).
+      // Hanya dikirim untuk order gift; Apps Script skip kalau key tidak ada.
+      ...(order.custom_data?.friend_code ? {
+        buyer_name: order.custom_data?.buyer_name || null,
+        friend_code: order.custom_data?.friend_code || null,
+        addon_friendship: !!order.custom_data?.addon_friendship_opened,
+      } : {}),
     },
   };
 
