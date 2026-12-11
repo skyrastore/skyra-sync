@@ -57,11 +57,19 @@ async function syncCategory(categoryLabel, fetcher, category) {
     .in("slug", allSlugs);
   const existingGameBySlug = new Map((existingGames || []).map((g) => [g.slug, g]));
 
-  const { data: existingProducts } = await supabase
-    .from("products")
-    .select("id, game_id, supplier_sku, name, price_idr, cost_idr, is_available")
-    .eq("supplier", "uniplay")
-    .in("game_id", (existingGames || []).map((g) => g.id));
+  const selectProducts = (cols) =>
+    supabase
+      .from("products")
+      .select(cols)
+      .eq("supplier", "uniplay")
+      .in("game_id", (existingGames || []).map((g) => g.id));
+  // admin_hidden: admin-panel migration; fall back if not applied yet.
+  let { data: existingProducts, error: existingProdErr } = await selectProducts(
+    "id, game_id, supplier_sku, name, price_idr, cost_idr, is_available, admin_hidden",
+  );
+  if (existingProdErr && /admin_hidden/.test(existingProdErr.message || "")) {
+    ({ data: existingProducts } = await selectProducts("id, game_id, supplier_sku, name, price_idr, cost_idr, is_available"));
+  }
   const existingProductBySku = new Map((existingProducts || []).map((p) => [p.supplier_sku, p]));
 
   for (const item of list) {
@@ -182,7 +190,8 @@ async function syncCategory(categoryLabel, fetcher, category) {
       // Admin hid this product via ops_hidden_items — keep it hidden.
       // Without this, the unconditional is_available:true below would
       // flip it back on at every 15-minute cron tick.
-      if (curProd && hiddenProductIds.has(curProd.id)) {
+      // Same for the admin panel toggle (products.admin_hidden).
+      if (curProd && (hiddenProductIds.has(curProd.id) || curProd.admin_hidden)) {
         syncedProductIds.add(curProd.id);
         skippedHidden++;
         continue;

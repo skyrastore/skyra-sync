@@ -410,7 +410,7 @@ function fmtJakarta(iso) {
 // past that limit once urlencoded. Keep the prefilled WA text minimal;
 // the full details are on /order/{code} anyway, and admin can edit the
 // message before sending.
-function buildInvoiceWaUrl(order) {
+export function buildInvoiceWaUrl(order) {
   // Full thank-you template lives behind api.skyra.id/wa/<code> (see
   // wa-invoice.js) because Telegram button URLs max out at 256 bytes.
   // Fall back to the old short prefill if the signed link can't be built.
@@ -587,7 +587,7 @@ export async function notifyPaid(order) {
 // and the refund_order RPC also rejects them. Suppress the REFUND
 // button + /refund entry point for those orders so admin can't tap
 // something that will error.
-function isInternationalPayment(order) {
+export function isInternationalPayment(order) {
   const m = (order.payment_method || "").toLowerCase();
   return m === "paypal" || m === "wise";
 }
@@ -600,7 +600,7 @@ function isInternationalPayment(order) {
 // what the store actually received). Saldo → no cut; iPaymu QRIS → 0.5%
 // up to Rp100k, 0.7% above; other iPaymu channels → the admin fee the
 // buyer paid on top. The RPC's own numbers win on the final message.
-function refundBreakdown(order) {
+export function refundBreakdown(order) {
   const total = Number(order?.total_idr || 0);
   let fee;
   if (order?.payment_method === "wallet") fee = 0;
@@ -646,7 +646,9 @@ export async function notifyFulfilled(order, cb = null) {
   // Keyboard is callback-only now — no URL buttons at all for this card.
   const keyboard = { inline_keyboard: [...refundRows(order)] };
 
-  const mid = pickMessageId(cb, order.id);
+  // Panel actions (cb=null) after a pm2 restart: fall back to the DB-stored
+  // card id so the existing card is edited instead of a duplicate posted.
+  const mid = pickMessageId(cb, order.id) || (await recallCardMessage(order.id));
   if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
   else await send(msg, { reply_markup: keyboard });
 }
@@ -662,12 +664,12 @@ export async function notifyFailed(order, reason, cb = null) {
     ],
   };
   const msg = `❌ <b>ORDER FAILED</b>\n\n${fmtOrder(order)}\n\n⚠️ <i>${esc(reason)}</i>`;
-  const mid = pickMessageId(cb, order.id);
+  const mid = pickMessageId(cb, order.id) || (await recallCardMessage(order.id));
   if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
   else await send(msg, { reply_markup: keyboard });
 }
 
-async function notifyRefunded(order, refundResult, adminLabel) {
+export async function notifyRefunded(order, refundResult, adminLabel) {
   const header = `💸 <b>ORDER REFUNDED</b>`;
   // Prefer the fee/net the RPC actually computed; fall back to a local
   // calc only if an older RPC build returns no fields (defensive, not
@@ -684,9 +686,27 @@ async function notifyRefunded(order, refundResult, adminLabel) {
       : `📤 <b>Manual transfer</b> ${fmtIDR(net)} (admin kirim ke user via WA)\n${feeLine}`;
   const by = adminLabel ? `\n\n<i>By: ${esc(adminLabel)}</i>` : "";
   const msg = `${header}\n\n${fmtOrder(order)}\n\n${modeText}${by}`;
-  const mid = orderMessageMap.get(order.id);
+  const mid = await recallCardMessage(order.id);
   if (mid) await editMessage(mid, msg, {}); // strip keyboard — nothing left to action
   else await send(msg);
+}
+
+// Card re-renders for admin-panel actions (src/order-actions.js). Same
+// text/keyboard as the matching Telegram callback branches.
+export async function renderCancelledCard(order) {
+  const mid = await recallCardMessage(order.id);
+  if (mid) await editMessage(mid, `🚫 <b>CANCELLED</b>\n\n${fmtOrder(order)}`, {});
+}
+
+export async function renderProcessingCard(order) {
+  const keyboard = {
+    inline_keyboard: [[
+      { text: "✅ Mark DONE", callback_data: `mark_done:${order.id}` },
+      { text: "❌ Mark FAILED", callback_data: `mark_failed:${order.id}` },
+    ]],
+  };
+  const mid = await recallCardMessage(order.id);
+  if (mid) await editMessage(mid, `⚙️ <b>PROCESSING</b>\n\n${fmtOrder(order)}`, { reply_markup: keyboard });
 }
 
 // ─────────────────────────────────────────────
@@ -813,6 +833,8 @@ function buildAddonCard(rows) {
   return { text: `🕯️ <b>ADD ON</b> — ${rows.length}\n\n${lines.join("\n")}`, reply_markup: { inline_keyboard } };
 }
 
+// Logika guard harus sama dengan src/order-actions.js (aksi admin panel);
+// refactor bersama direncanakan.
 async function handleCallback(cb) {
   const data = cb.data || "";
   // Format: action:orderId[:extra...] — extra bisa berisi ":" (contoh gifter "SELRA 1")

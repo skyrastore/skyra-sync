@@ -77,11 +77,15 @@ export async function pullPricelist() {
   // writes. Cutting ~90% of upsert calls here is the quickest way to stop
   // blowing through Supabase's free-tier log quota (observed >1 GB/mo before).
   const skus = items.map((i) => i.supplier_sku);
-  const { data: existingRows } = await supabase
-    .from("products")
-    .select("id, supplier_sku, game_id, name, price_idr, cost_idr, price_vip_idr, is_available, sort_order, usd_price, event_start, event_end")
-    .eq("supplier", "manual")
-    .in("supplier_sku", skus);
+  const PROD_COLS = "id, supplier_sku, game_id, name, price_idr, cost_idr, price_vip_idr, is_available, sort_order, usd_price, event_start, event_end";
+  const selectExisting = (cols) =>
+    supabase.from("products").select(cols).eq("supplier", "manual").in("supplier_sku", skus);
+  // admin_hidden comes from the admin-panel migration; fall back if it
+  // hasn't been applied yet so this sync never loses its no-op check.
+  let { data: existingRows, error: existingErr } = await selectExisting(`${PROD_COLS}, admin_hidden`);
+  if (existingErr && /admin_hidden/.test(existingErr.message || "")) {
+    ({ data: existingRows } = await selectExisting(PROD_COLS));
+  }
   const existingBySku = new Map((existingRows || []).map((r) => [r.supplier_sku, r]));
 
   let upserted = 0;
@@ -132,9 +136,11 @@ export async function pullPricelist() {
       ...(item.event_end ? { event_end: item.event_end } : {}),
       // is_available only when the game isn't saldo-driven. For saldo-driven
       // games the Apps Script stock recompute owns the field exclusively.
+      // Admin panel "Tampil di web" off (products.admin_hidden) always wins;
+      // a DB trigger enforces it too, this just avoids a write every cycle.
       ...(isSaldoDriven
         ? {}
-        : { is_available: item.available !== false }),
+        : { is_available: cur?.admin_hidden ? false : item.available !== false }),
       sort_order: Number(item.row_index) || 0, // urut sesuai baris sheet (Apps Script kirim row_index)
       // category rule (#25):
       //   INSERT (new row): seed from Apps Script if it sent one, else NULL.
