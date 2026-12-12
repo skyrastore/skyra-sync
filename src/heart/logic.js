@@ -574,3 +574,39 @@ export function ratingSummary(rows) {
   const dist = [1, 2, 3, 4, 5].map((s) => r.filter((n) => n === s).length);
   return { count: r.length, avg: r.length ? Math.round((r.reduce((a, b) => a + b, 0) / r.length) * 100) / 100 : null, dist };
 }
+
+// ── Permintaan refund pembeli (Tahap C) ──
+// complaint "refund_request:{json}" (port REFUND_REQUEST:{json} lama). Refund PENUH
+// diajukan selama belum ada worker → router menahan order sampai admin memutuskan.
+export function isRefundRequest(complaint) {
+  return String(complaint ?? "").startsWith("refund_request");
+}
+export function isFullRefundRequest(complaint) {
+  if (!isRefundRequest(complaint)) return false;
+  try {
+    const j = JSON.parse(String(complaint).slice("refund_request".length).replace(/^:/, "") || "{}");
+    return j.kind !== "partial";
+  } catch {
+    return true; // format rusak → anggap penuh (aman: order ditahan, admin memutuskan)
+  }
+}
+// Kolom Complaint Flag lama → format baru (dipakai migrasi Tahap D).
+export function mapLegacyComplaint(v) {
+  const s = String(v ?? "").trim();
+  if (!s) return null;
+  const up = s.toUpperCase();
+  if (up.startsWith("REFUND_REQUEST")) {
+    let j = {};
+    try {
+      j = JSON.parse(s.slice("REFUND_REQUEST".length).replace(/^:/, "") || "{}") || {};
+    } catch {}
+    const reason = String(j.reason || "").slice(0, 300);
+    const refundTo = [j.bank, j.account].filter(Boolean).join(" ").slice(0, 100) || null;
+    return `refund_request:${JSON.stringify({ kind: "full", reason, refund_to: refundTo, proof_url: null, at: "" })}`;
+  }
+  if (up.startsWith("REFUND_REJECTED")) return "refund_rejected";
+  const m = s.match(/^PARTIAL_REFUND:(\d+)h=Rp(\d+)$/i);
+  if (m) return `partial:${Number(m[1])}h=${Number(m[2])}`;
+  if (up === "REFUND") return "refund";
+  return s.slice(0, 200);
+}

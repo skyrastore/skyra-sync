@@ -233,6 +233,7 @@ async function assignOne(h, order, workers, st, actor) {
     .eq("order_id", h.order_id)
     .eq("queue_status", "waiting")
     .is("worker_id", null)
+    .or("complaint.is.null,complaint.not.like.refund_request*") // balapan dengan permintaan refund pembeli
     .select("*")
     .maybeSingle();
   if (!upd) return { assigned: false, raced: true };
@@ -264,6 +265,7 @@ export async function runRouter(actor = { label: "router" }) {
     for (const h of waiting) {
       const order = orders[h.order_id];
       if (!order) continue; // belum paid
+      if (L.isFullRefundRequest(h.complaint)) continue; // pembeli minta refund penuh → tunggu keputusan admin
       if (h.product_type === "event" && h.event_start && new Date(h.event_start) > new Date()) {
         await supabase.from("heart_orders").update({ queue_status: "preorder" }).eq("order_id", h.order_id).eq("queue_status", "waiting");
         continue;
@@ -948,37 +950,76 @@ async function markPaid(p, actor) {
 }
 
 // sendMonthlyFinalPayrollHeart: rekap bulan lalu → heart_payroll_months + Telegram.
-export async function monthlyPayroll(now = new Date()) {
+// Kunci heart_cron_runs diambil dulu (2 instance tidak dobel), tapi DILEPAS lagi
+// bila penulisan payroll gagal, supaya jadwal berikutnya (tiap jam tgl 1–7)
+// mengulang otomatis. Notif baru dikirim setelah SEMUA baris payroll tersimpan.
+export async function releaseCronRun(job, period, client = supabase) {
+  const { error } = await client.from("heart_cron_runs").delete().eq("job", job).eq("period", String(period));
+  return !error;
+}
+export async function monthlyPayroll(now = new Date(), deps = {}) {
+  const db = deps.db || supabase;
   const cur = L.monthKeyWib(now);
   const [y, mo] = cur.split("-").map(Number);
   const prev = new Date(Date.UTC(y, mo - 2, 1)).toISOString().slice(0, 7);
-  const lock = await claimCronRun("monthly_payroll", prev);
+  const lock = await claimCronRun("monthly_payroll", prev, db);
   if (!lock.claimed) {
     if (lock.error) throw new Error(lock.reason);
     return ok(`payroll ${prev} dilewati (${lock.reason})`);
   }
-  const workers = await loadWorkers();
+  const rows = [];
+  try {
+    const workers = await (deps.loadWorkers || loadWorkers)();
+    for (const w of workers) {
+      const months = await (deps.computePayroll || computePayroll)(w.id);
+      const m = months.find((x) => x.monthKey === prev);
+      if (!m) continue;
+      const { error } = await db.from("heart_payroll_months").upsert({
+        worker_id: w.id,
+        month: `${prev}-01`,
+        gross_idr: m.delivery,
+        bonus_idr: Math.round(m.bonus),
+        deduction_idr: Math.round(m.deduction),
+        net_idr: m.total,
+        paid_idr: m.paid,
+        snapshot: m,
+      });
+      if (error) throw new Error(`simpan payroll ${w.name} gagal: ${String(error.message).slice(0, 120)}`);
+      rows.push({ w, m });
+    }
+  } catch (e) {
+    const released = await releaseCronRun("monthly_payroll", prev, db).catch(() => false);
+    throw new Error(`payroll ${prev} gagal${released ? " (akan diulang otomatis)" : " — KUNCI TIDAK TERLEPAS, hapus heart_cron_runs monthly_payroll/" + prev}: ${e?.message || e}`);
+  }
+  const send = deps.sendHeart || sendHeart;
+  const notifyOwner = deps.notifyHeartOwner || notifyHeartOwner;
   const lines = [];
-  for (const w of workers) {
-    const months = await computePayroll(w.id);
-    const m = months.find((x) => x.monthKey === prev);
-    if (!m) continue;
-    await supabase.from("heart_payroll_months").upsert({
-      worker_id: w.id,
-      month: `${prev}-01`,
-      gross_idr: m.delivery,
-      bonus_idr: Math.round(m.bonus),
-      deduction_idr: Math.round(m.deduction),
-      net_idr: m.total,
-      paid_idr: m.paid,
-      snapshot: m,
-    });
+  for (const { w, m } of rows) {
     const msg = `💰 <b>Payroll ${prev}</b> — ${esc(w.name)}\nKirim: Rp${m.delivery.toLocaleString("id-ID")}\nBonus: Rp${Math.round(m.bonus).toLocaleString("id-ID")}\nPotongan: Rp${Math.round(m.deduction).toLocaleString("id-ID")}\nTotal: <b>Rp${m.total.toLocaleString("id-ID")}</b>\nDibayar: Rp${m.paid.toLocaleString("id-ID")}\nSisa: <b>Rp${m.balance.toLocaleString("id-ID")}</b>`;
-    if (w.status === "active" && w.tg_chat_id) await side(sendHeart(w.tg_chat_id, msg), "rekap worker");
+    if (w.status === "active" && w.tg_chat_id) await side(send(w.tg_chat_id, msg), "rekap worker");
     lines.push(msg);
   }
-  if (lines.length) await side(notifyHeartOwner(lines.join("\n\n")), "rekap owner");
+  if (lines.length) await side(notifyOwner(lines.join("\n\n")), "rekap owner");
   return ok(`payroll ${prev}: ${lines.length} worker`);
+}
+
+// Admin menolak permintaan refund pembeli → order lanjut (router bisa assign lagi).
+async function refundReject(p, actor) {
+  const { data: h } = await supabase.from("heart_orders").select("order_id, complaint").eq("order_id", p.order_id).maybeSingle();
+  if (!h) return refuse("Order tidak ditemukan", 404);
+  if (!L.isRefundRequest(h.complaint)) return refuse("Tidak ada permintaan refund di order ini.");
+  const note = String(p.note ?? "").trim().slice(0, 200) || null;
+  const { data: u } = await supabase
+    .from("heart_orders")
+    .update({ complaint: `refund_rejected:${JSON.stringify({ at: nowIso(), note })}` })
+    .eq("order_id", h.order_id)
+    .eq("complaint", h.complaint)
+    .select("order_id")
+    .maybeSingle();
+  if (!u) return refuse("Data berubah — muat ulang.");
+  await audit(actor, "heart_admin", "heart_refund_reject", h.order_id, { complaint: "refund_request" }, { complaint: "refund_rejected", note });
+  side(runRouter({ label: "router" }), "router setelah tolak refund");
+  return ok("Permintaan refund ditolak. Order lanjut.");
 }
 
 // ═══ WORKER ADMIN (tambah / ubah / resign) ═════════════════
@@ -1459,6 +1500,7 @@ export const HEART_ADMIN_ACTIONS = {
   heart_split: (p, a) => reassign(p, a, { split: true }),
   heart_refund_full: (p, a) => refundFull(p, a),
   heart_refund_partial: (p, a) => refundPartial(p, a),
+  heart_refund_reject: (p, a) => refundReject(p, a),
   heart_adjust_delivery: (p, a) => adjustDelivery(null, p, a, "heart_admin"),
   heart_void_delivery: (p, a) => adjustDelivery(null, { ...p, actual: 0, reason: p.reason || "Void (admin)" }, a, "heart_admin"),
   heart_send_hearts: (p, a) => adminAsHolder(sendHearts, p, a),

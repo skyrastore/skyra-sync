@@ -109,10 +109,10 @@ test("claimCronRun: 2 instance / restart → hanya satu yang mengirim", async ()
 });
 
 // ── (3) jadwal cron ──
-test("jadwal cron: release tiap 5 menit, payroll tgl 1 00:05 WIB", () => {
+test("jadwal cron: release tiap 5 menit, payroll tgl 1–7 tiap jam :05 WIB (bisa diulang)", () => {
   const src = fs.readFileSync(new URL("../src/heart/cron.js", import.meta.url), "utf8");
   assert.match(src, /cron\.schedule\("\*\/5 \* \* \* \*", run\("release"/);
-  assert.match(src, /cron\.schedule\("5 0 1 \* \*", run\("payroll"/);
+  assert.match(src, /cron\.schedule\("5 \* 1-7 \* \*", run\("payroll"/);
   assert.match(src, /timezone: "Asia\/Jakarta"/);
 });
 
