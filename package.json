@@ -1,7 +1,7 @@
 {
   "name": "skyra-sync",
   "version": "1.0.0",
-  "description": "Skyra Store — UniPlay API sync worker (sync catalog + handle orders)",
+  "description": "Skyra Store \u2014 UniPlay API sync worker (sync catalog + handle orders)",
   "main": "index.js",
   "type": "module",
   "engines": {
@@ -9,12 +9,15 @@
   },
   "scripts": {
     "start": "node index.js",
-    "sync:once": "node src/sync.js"
+    "sync:once": "node src/sync.js",
+    "test": "node --test --experimental-test-module-mocks test/*.test.js",
+    "vapid-keys": "node scripts/vapid-keys.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",
     "dotenv": "^16.4.5",
     "node-cron": "^3.0.3",
+    "web-push": "^3.6.7",
     "ws": "^8.18.0"
   }
 }

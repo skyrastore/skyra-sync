@@ -8,6 +8,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { supabase } from "./supabase.js";
+import { pushPaidOnce } from "./admin-push.js";
 import { invoiceLinkFor } from "./wa-invoice.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { getSaldo } from "./uniplay.js";
@@ -493,7 +494,22 @@ export async function notifyNewOrder(order) {
   }
 }
 
+// TG_NOTIFY_PAID=false → kartu PAID tidak dikirim ke Telegram lagi (diganti
+// notif HP / Web Push). tg_paid_notified_at tetap distempel: poller
+// memakainya supaya order tidak diumumkan/diproses ulang.
+const TG_NOTIFY_PAID = String(process.env.TG_NOTIFY_PAID ?? "true").toLowerCase() !== "false";
+
 export async function notifyPaid(order) {
+  // Notif HP admin: hanya saat PAID pertama kali (klaim atomik di dalam).
+  if (order && !order.tg_paid_notified_at) {
+    pushPaidOnce(order).catch((e) => console.warn("[push] paid gagal:", e?.message || e));
+  }
+  if (!TG_NOTIFY_PAID) {
+    if (order?.id && !order.tg_paid_notified_at) {
+      await supabase.from("orders").update({ tg_paid_notified_at: new Date().toISOString() }).eq("id", order.id);
+    }
+    return;
+  }
   const isManual = order.supplier === "manual" || order.supplier === "lapakgaming";
   const isSkyGift = order.game_slug === "sky-via-gift";
   const hasGifter = !!order.custom_data?.gifter_code;

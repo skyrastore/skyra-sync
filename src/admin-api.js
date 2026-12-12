@@ -12,6 +12,7 @@
 import crypto from "node:crypto";
 import { ORDER_ACTIONS } from "./order-actions.js";
 import { fetchGifters } from "./sheet-sync.js";
+import { sendTestPush } from "./admin-push.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REPLAY_TTL_MS = 10 * 60 * 1000;
@@ -83,6 +84,18 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
       return respond(res, 200, { ok: true, message: "ok", data: { gifters } });
     } catch (e) {
       return respond(res, 502, { ok: false, message: "Gagal ambil daftar gifter" });
+    }
+  }
+
+  // Notif HP: kirim notif tes ke semua HP admin yang sudah langganan.
+  if (action === "push_test") {
+    try {
+      const r = await sendTestPush();
+      if (r.skipped === "no-vapid") return respond(res, 503, { ok: false, message: "Kunci VAPID belum diisi di VPS" });
+      return respond(res, 200, { ok: true, message: r.sent ? `Notif tes terkirim ke ${r.sent} perangkat` : "Belum ada perangkat yang aktif", data: r });
+    } catch (e) {
+      console.warn("[admin/action] push_test error:", e?.message || e);
+      return respond(res, 502, { ok: false, message: "Gagal kirim notif tes" });
     }
   }
 
