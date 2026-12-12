@@ -18,7 +18,10 @@ export async function startHeartCron() {
   const run = (label, fn) => () =>
     fn().then(
       (r) => r?.message && console.log(`[heart-cron] ${label}: ${r.message}`),
-      (e) => console.error(`[heart-cron] ${label} error:`, e?.message || e),
+      (e) => {
+        console.error(`[heart-cron] ${label} error:`, e?.message || e);
+        A.logHeartError("cron", label, null, e);
+      },
     );
   cron.schedule("*/5 * * * *", run("router", () => A.runRouter({ label: "cron" })), tz);
   cron.schedule("*/15 * * * *", run("release", () => A.releasePreOrders({ label: "cron" })), tz);

@@ -71,6 +71,23 @@ async function audit(actor, source, action, orderId, before, after) {
 
 // ── Loader ─────────────────────────────────────────────────
 const ORDER_COLS = "id, order_code, status, phone, email, product_id, product_name, product_price_idr, subtotal_idr, total_idr, admin_fee_idr, voucher_discount_idr, payment_meta, custom_data, created_at, paid_at";
+// Log error Heart → tabel heart_error_logs (read-only di /admin/heart/errors).
+// Best-effort: tidak pernah melempar; pesan dipotong & tanpa rahasia.
+export async function logHeartError(source, action, orderId, err, detail = null) {
+  try {
+    const message = String(err?.message || err || "error")
+      .replace(/(token|secret|pin|password)\s*[=:]\s*\S+/gi, "$1=***")
+      .slice(0, 500);
+    await supabase.from("heart_error_logs").insert({
+      source: String(source || "?").slice(0, 40),
+      action: action ? String(action).slice(0, 60) : null,
+      order_id: isUuid(orderId) ? orderId : null,
+      message,
+      detail: detail && typeof detail === "object" ? detail : null,
+    });
+  } catch {}
+}
+
 async function loadOrder(id) {
   const { data } = await supabase.from("orders").select(ORDER_COLS).eq("id", id).maybeSingle();
   return data || null;
@@ -1077,6 +1094,60 @@ async function priceSet(p, actor) {
   return ok(`${prod.name} diperbarui`);
 }
 
+// ═══ PERBAIKAN QC TAHAP A: fitur lama yang belum ada ═══════════════
+
+// Bulk set received (port "bulk set received" sistem lama): admin menandai
+// beberapa order sudah diterima penuh → sisa heart dicatat sebagai kiriman
+// atas nama worker pemegang (RPC atomik heart_record_delivery: kunci baris,
+// clamp ke sisa, hanya status running/expired). Klik ganda aman: order yang
+// sudah done ditolak RPC, jadi tidak tercatat dobel.
+export function parseOrderIds(v) {
+  const arr = Array.isArray(v) ? v : String(v || "").split(/[,\s]+/);
+  return [...new Set(arr.map((x) => String(x).trim().toLowerCase()).filter((x) => isUuid(x)))];
+}
+async function bulkReceived(p, actor) {
+  const ids = parseOrderIds(p.order_ids);
+  if (!ids.length) return refuse("Pilih minimal 1 order", 400);
+  if (ids.length > 50) return refuse("Maksimal 50 order sekali jalan", 400);
+  const results = [];
+  let total = 0;
+  for (const id of ids) {
+    const h = await loadHeart(id);
+    if (!h) { results.push({ order_id: id, ok: false, message: "Order tidak ditemukan" }); continue; }
+    if (!h.worker_id) { results.push({ order_id: id, ok: false, message: "Belum punya worker" }); continue; }
+    const left = Number(h.qty) - Number(h.sent);
+    if (left <= 0) { results.push({ order_id: id, ok: false, message: "Tidak ada sisa" }); continue; }
+    const w = await loadWorker(h.worker_id);
+    const r = await recordDelivery({ h, worker: w, amount: left, actor, source: "heart_admin" });
+    results.push({ order_id: id, ok: r.ok, amount: r.amount || 0, message: r.ok ? undefined : r.message });
+    if (r.ok) total += r.amount;
+  }
+  const n = results.filter((r) => r.ok).length;
+  await audit(actor, "heart_admin", "heart_bulk_received", null, { order_ids: ids }, { ok: n, total });
+  return ok(`Bulk received: ${n}/${ids.length} order, ${total} heart`, { results, total });
+}
+
+// Hapus worker permanen (RPC atomik heart_worker_delete). PIN dicek di web;
+// di sini wajib ketik ulang nama worker.
+async function workerDelete(p, actor) {
+  const w = await loadWorker(p.worker_id);
+  if (!w) return refuse("Worker tidak ditemukan", 404);
+  if (String(p.confirm_name || "").trim() !== w.name) return refuse("Ketik nama worker persis untuk konfirmasi.", 400);
+  const { data, error } = await supabase.rpc("heart_worker_delete", { p_worker: w.id, p_by: isUuid(actor?.user_id) ? actor.user_id : null });
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  if (!data?.ok) {
+    const msg = {
+      not_found: "Worker tidak ditemukan",
+      still_active: "Nonaktifkan / resign worker dulu sebelum dihapus.",
+      active_orders: `Masih ada ${data?.count || "?"} order aktif.`,
+      has_history: "Worker punya riwayat order/kiriman/payroll — tidak bisa dihapus permanen. Pakai Nonaktifkan atau Resign supaya laporan tetap utuh.",
+    }[data?.code] || "Ditolak";
+    return refuse(msg, 409);
+  }
+  await audit(actor, "heart_admin", "heart_worker_delete", null, { worker: w.name, status: w.status }, null);
+  return ok(`Worker ${w.name} dihapus permanen.`);
+}
+
 // ═══ ADMIN ACTIONS (dipanggil dari /admin/action, action "heart_*") ═══
 export const HEART_ADMIN_ACTIONS = {
   heart_run_router: (_p, a) => runRouter(a),
@@ -1111,4 +1182,6 @@ export const HEART_ADMIN_ACTIONS = {
   heart_blacklist_add: (p, a) => blacklistAdd(p, a),
   heart_blacklist_remove: (p, a) => blacklistRemove(p, a),
   heart_price_set: (p, a) => priceSet(p, a),
+  heart_bulk_received: (p, a) => bulkReceived(p, a),
+  heart_worker_delete: (p, a) => workerDelete(p, a),
 };

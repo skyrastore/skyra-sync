@@ -25,6 +25,7 @@ export async function kickHeartRouter(order, label = "paid", { retryMs = 4000 } 
     return r;
   } catch (e) {
     console.warn(`[heart] router (${label}) gagal:`, e?.message || e);
+    import("./actions.js").then((A) => A.logHeartError("router", label, order?.id, e)).catch(() => {});
     return null;
   }
 }

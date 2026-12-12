@@ -31,7 +31,7 @@ function cleanParams(p) {
   const out = {};
   for (const [k, v] of Object.entries(p).slice(0, 40)) {
     if (!/^[a-z_0-9]{1,40}$/.test(k)) continue;
-    if (typeof v === "string") out[k] = v.slice(0, 300);
+    if (typeof v === "string") out[k] = v.slice(0, k === "order_ids" ? 2000 : 300);
     else if (typeof v === "number" || typeof v === "boolean" || v === null) out[k] = v;
     else if (k === "targets" && v && typeof v === "object") {
       out.targets = {};
@@ -51,9 +51,14 @@ export async function handleHeartAdmin(action, body, actor, respond, res) {
   try {
     const { status = 200, ...rest } = (await fn(params, actor)) || {};
     console.log(`[heart/admin] ${action} by ${actor.label || "?"} → ${status} ${rest.message || ""}`);
+    if (status >= 500 || (rest.ok === false && /^Gagal/.test(String(rest.message || "")))) {
+      const { logHeartError } = await import("./actions.js");
+      await logHeartError("admin", action, params.order_id, rest.message || `status ${status}`);
+    }
     return respond(res, status, rest);
   } catch (e) {
     console.error(`[heart/admin] ${action} error:`, e?.message || e);
+    await (await import("./actions.js")).logHeartError("admin", action, params.order_id, e);
     return respond(res, 500, { ok: false, message: "server error" });
   }
 }
@@ -107,6 +112,7 @@ export async function handleWorkerAction(req, res, { readBody, respond }) {
     return respond(res, status, rest);
   } catch (e) {
     console.error(`[worker/action] ${action} error:`, e?.message || e);
+    await (await import("./actions.js")).logHeartError("worker", action, params.order_id, e);
     return respond(res, 500, { ok: false, message: "server error" });
   }
 }
