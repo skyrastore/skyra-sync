@@ -117,6 +117,47 @@ function splitFriendCodes(s) {
 }
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
+// ═══ NORMALISASI TAB ARSIP ═════════════════════════════════
+// archiveOldData (sistem lama, Minggu 03:00) memindahkan baris ke Archive_Orders /
+// Archive_Logs yang memakai header PENDEK. Samakan ke header MASTER, lalu validasi
+// kolom wajib supaya perubahan header tidak pernah membuat baris "hilang" diam-diam.
+export const ARCHIVE_ORDER_ALIASES = { Record: "Record ID", Time: "Order Time", Customer: "Customer Name", Code: "Friends Code", Type: "Order Type", Payment: "Payment Status", Complaint: "Complaint Flag", Updated: "Last Update", PriceIDR: "Price IDR", PriceUSD: "Price USD" };
+export const ARCHIVE_LOG_ALIASES = { Record: "Record ID" };
+const ORDER_REQUIRED = ["Record ID", "Order Time", "Product", "Qty", "Payment Status", "Status", "Price IDR"];
+const LOG_REQUIRED = ["Time", "Record ID", "Product", "Worker", "Amount", "Status"];
+
+function normalizeTab(values, aliases, required, tab) {
+  const rows = tabObjects(values || []);
+  if (!values || !values.length) return [];
+  const header = new Set(values[0].map((x) => str(x)));
+  for (const [a, b] of Object.entries(aliases)) if (header.has(a) && !header.has(b)) header.add(b);
+  const missing = required.filter((k) => !header.has(k));
+  const nonBlank = rows.filter((r) => r._raw.some((x) => str(x)));
+  if (missing.length && nonBlank.length) throw new Error(`${tab}: kolom wajib tidak ditemukan (${missing.join(", ")}) — header berubah?`);
+  for (const o of rows) for (const [a, b] of Object.entries(aliases)) if (o[a] !== undefined && o[b] === undefined) o[b] = o[a];
+  return nonBlank.map((o) => ({ ...o, _tab: tab }));
+}
+
+/** Semua baris order lama (MASTER + Archive) dengan header MASTER. */
+export function legacyOrderRows(snap) {
+  const rows = [
+    ...normalizeTab(snap.MASTER_ORDERS, {}, ORDER_REQUIRED, "MASTER_ORDERS"),
+    ...normalizeTab(snap.Archive_Orders, ARCHIVE_ORDER_ALIASES, ORDER_REQUIRED, "Archive_Orders"),
+  ];
+  for (const o of rows) if (!str(o["Record ID"])) throw new Error(`${o._tab} baris ${o._row}: Record ID kosong`);
+  return rows;
+}
+
+/** Semua baris log lama (DeliveryLogs_MASTER + Archive_Logs) dengan header MASTER. */
+export function legacyLogRows(snap) {
+  const rows = [
+    ...normalizeTab(snap.DeliveryLogs_MASTER, {}, LOG_REQUIRED, "DeliveryLogs_MASTER"),
+    ...normalizeTab(snap.Archive_Logs, ARCHIVE_LOG_ALIASES, LOG_REQUIRED, "Archive_Logs"),
+  ];
+  for (const l of rows) if (!str(l["Record ID"])) throw new Error(`${l._tab} baris ${l._row}: Record ID kosong (log tidak bisa ditautkan)`);
+  return rows;
+}
+
 // ═══ RENCANA MIGRASI ══════════════════════════════════════
 /**
  * @param snap {MASTER_ORDERS, Archive_Orders?, DeliveryLogs_MASTER, Archive_Logs?, InstantQueue,
@@ -131,13 +172,7 @@ export function buildMigration(snap, opts = {}) {
   const warnings = [];
 
   // ── Orders (MASTER + Archive) ──
-  const master = [
-    ...tabObjects(snap.MASTER_ORDERS).map((o) => ({ ...o, _tab: "MASTER_ORDERS" })),
-    ...tabObjects(snap.Archive_Orders || []).map((o) => ({ ...o, _tab: "Archive_Orders" })),
-  ].filter((o) => str(o["Record ID"] ?? o.Record));
-  // Archive_Orders memakai header pendek (Record, Time, …) → samakan.
-  const ARCH = { Record: "Record ID", Time: "Order Time", Customer: "Customer Name", Contact: "Contact", Code: "Friends Code", Type: "Order Type", Payment: "Payment Status", Complaint: "Complaint Flag", Updated: "Last Update", PriceIDR: "Price IDR", PriceUSD: "Price USD" };
-  for (const o of master) for (const [a, b] of Object.entries(ARCH)) if (o[a] !== undefined && o[b] === undefined) o[b] = o[a];
+  const master = legacyOrderRows(snap);
   const byRec = new Map();
   for (const o of master) {
     const rec = str(o["Record ID"]);
@@ -157,10 +192,7 @@ export function buildMigration(snap, opts = {}) {
   }
 
   // ── Log ──
-  const logRows = [
-    ...tabObjects(snap.DeliveryLogs_MASTER).map((r) => ({ ...r, _tab: "DeliveryLogs_MASTER" })),
-    ...tabObjects(snap.Archive_Logs || []).map((r) => ({ ...r, _tab: "Archive_Logs" })),
-  ].filter((r) => r._raw.some((x) => str(x)));
+  const logRows = legacyLogRows(snap);
 
   // ── Worker ──
   const wTab = tabObjects(snap.Workers || []);
@@ -525,6 +557,19 @@ export function buildMigration(snap, opts = {}) {
     });
     warnings.push(`${rec}: order yatim (tidak ada di MASTER) → placeholder ${code} status cancelled`);
   }
+  // Log non-kiriman untuk record yatim yang kini punya placeholder → tautkan.
+  for (const l of legacyLogs) if (!l.order_id && l.record_id && orphanRecords.has(l.record_id)) l.order_id = legacyUuid(l.record_id);
+  // Log yang tetap tidak tertaut ke order mana pun:
+  //  - bernominal (≠0) → GAGAL KERAS (heart/uang tidak boleh hilang dari rekonsiliasi);
+  //  - nominal 0 (catatan admin: Refund/Reassign untuk order yang sudah dihapus di sistem lama)
+  //    → disimpan utuh di legacy log + peringatan.
+  const unlinkedLogs = [];
+  for (const l of legacyLogs) {
+    if (l.order_id || !l.record_id || l.record_id === "SYSTEM") continue;
+    if ((Number(l.amount) || 0) !== 0) throw new Error(`Log yatim bernominal ${l.legacy_key} (${l.record_id}, ${l.amount}) — order tidak ada di MASTER/Archive`);
+    unlinkedLogs.push({ legacy_key: l.legacy_key, record_id: l.record_id, product: l.product, status: l.status });
+    warnings.push(`log ${l.legacy_key} (${l.record_id}/${l.product}) tanpa order (dihapus di sistem lama, nominal 0) → hanya legacy log`);
+  }
   // sent_offset = sent (antrean lama) − Σ kiriman migrasi. Data lama tidak selalu
   // konsisten (Adjustment disimpan di legacy log, log pra-migrasi Maret, dll.);
   // checkConsistency membandingkan Σkiriman + offset dengan sent supaya order lama
@@ -605,6 +650,7 @@ export function buildMigration(snap, opts = {}) {
     payrollMonths,
     settings: settingsOut,
     blacklist,
+    unlinkedLogs,
     warnings,
   };
   plan.expected = expectedTotals(plan);
@@ -644,10 +690,12 @@ export function expectedTotals(plan) {
 export function reconcile(snap, plan) {
   const res = [];
   const add = (name, want, got, note) => res.push({ name, want, got, diff: typeof want === "number" && typeof got === "number" ? round2(got - want) : want === got ? 0 : "≠", note });
-  const master = tabObjects(snap.MASTER_ORDERS).filter((o) => str(o["Record ID"]));
-  const arch = tabObjects(snap.Archive_Orders || []).filter((o) => str(o.Record || o["Record ID"]));
+  const all = legacyOrderRows(snap);
+  const masterN = all.filter((o) => o._tab === "MASTER_ORDERS").length;
+  const archN = all.length - masterN;
   const orphans = plan.orders.filter((o) => o.custom_data?.orphan).length;
-  add("jumlah order (MASTER+Archive) + yatim", master.length + arch.length + orphans, plan.orders.length);
+  add("jumlah order (MASTER+Archive) + yatim", masterN + archN + orphans, plan.orders.length, archN ? `Archive_Orders ${archN}` : "Archive_Orders kosong");
+  const master = all;
   const st = {};
   master.forEach((o) => (st[str(o.Status)] = (st[str(o.Status)] || 0) + 1));
   const ex = plan.expected.orders_by_status;
@@ -665,8 +713,12 @@ export function reconcile(snap, plan) {
   const orphanSent = 0;
   add("Σ sent antrean", qsent, plan.expected.sum_sent + orphanSent, "orders.sent = nilai antrean lama");
   // kiriman log heart (tabel delivery)
-  const logs = tabObjects(snap.DeliveryLogs_MASTER).length + tabObjects(snap.Archive_Logs || []).length;
-  add("baris log = deliveries + legacy_logs", logs, plan.deliveries.length + plan.legacyLogs.length);
+  const logAll = legacyLogRows(snap);
+  const archLogs = logAll.filter((l) => l._tab === "Archive_Logs").length;
+  add("baris log = deliveries + legacy_logs", logAll.length, plan.deliveries.length + plan.legacyLogs.length, archLogs ? `Archive_Logs ${archLogs}` : "Archive_Logs kosong");
+  const recs = new Set(plan.orders.map((o) => o.custom_data?.legacy_record_id).filter(Boolean));
+  add("log Archive_Logs tertaut ke order", archLogs, logAll.filter((l) => l._tab === "Archive_Logs" && (str(l["Record ID"]) === "SYSTEM" || recs.has(str(l["Record ID"])) || plan.unlinkedLogs.some((u) => u.legacy_key === `Archive_Logs:${l._row}`))).length);
+  add("log yatim bernominal", 0, plan.legacyLogs.filter((l) => !l.order_id && l.record_id && l.record_id !== "SYSTEM" && (Number(l.amount) || 0) !== 0).length);
   // Running per produk
   add("order Running (antrean running/paused/waiting)", st.Running || 0, plan.heartOrders.filter((h) => ["running", "paused", "waiting", "expired"].includes(h.queue_status) && plan.orders.find((o) => o.id === h.order_id)?.status === "fulfilling").length);
   return res;

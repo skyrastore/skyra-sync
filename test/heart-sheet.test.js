@@ -46,3 +46,19 @@ test("syncHeartSheet: upsert batch ke Apps Script, lewati sandbox & order lama",
   const s = await syncHeartSheet({ supabase, fetchImpl, env: { ...env, DOKU_ENV: "sandbox" } });
   assert.equal(s.pushed, 0);
 });
+
+test("HEART WEB Event: MODAL = total upah Event worker (snapshot 70% & Σ kiriman × snap/100)", async () => {
+  const L = await import("../src/heart/logic.js");
+  for (const [days, daily, price] of [[7, 50, 45000], [14, 50, 85000], [7, 100, 45000]]) {
+    const qty = L.rateQty("event", null, days, daily); // event: qty = hari × harian
+    const snap = L.rateSnapshot({ mode: "percentage", pct: 70, priceIdr: price, rateQtyHeart: qty });
+    // upah worker = Σ kiriman harian × snap/100 (sama dengan wageFor di payroll)
+    let wage = 0;
+    for (let d = 0; d < days; d++) wage += L.wageFor(daily, snap);
+    const r = heartSheetRow(o({ total_idr: price }), h({ product_type: "event", qty, event_days: days, worker_rate_snap: snap }));
+    assert.equal(r.qty, days);
+    assert.equal(r.modal, Math.round(wage), `${days}h×${daily}`);
+    assert.ok(Math.abs(r.modal - price * 0.7) <= days, "≈70% harga");
+    assert.equal(r.laba, r.diterima - r.modal);
+  }
+});

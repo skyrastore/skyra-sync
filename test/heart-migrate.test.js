@@ -185,3 +185,109 @@ test("rollback 1306 bersih & migrasi bisa di-apply ulang", { skip }, async () =>
   const acl = (await db.query(`select has_function_privilege('anon','public.heart_migrate_commit()','execute') a, has_function_privilege('authenticated','public.heart_migrate_commit()','execute') b`)).rows[0];
   assert.deepEqual([acl.a, acl.b], [false, false]);
 });
+
+// ── Tahap D2: tab Archive (header pendek, diisi trigger archiveOldData sistem lama) ──
+const H_ARCH_ORD = ["Record", "Time", "Customer", "Contact", "Code", "Product", "Type", "Qty", "Payment", "Worker", "Status", "Complaint", "Source", "Notes", "Updated", "PriceIDR", "PriceUSD", "Rating", "Feedback", "Voucher Code", "Voucher Pct", "Voucher Disc IDR", "WorkerRateSnap"];
+const H_ARCH_LOG = ["Time", "Record", "Product", "Worker", "Bot", "Amount", "Status", "Claimed", "Rate"];
+
+/** Pindahkan order + lognya ke tab Archive (seperti archiveOldData), header pendek. */
+function archived(recs) {
+  const s = snapshot();
+  const set = new Set(recs);
+  s.Archive_Orders = [[...H_ARCH_ORD], ...s.MASTER_ORDERS.slice(1).filter((r) => set.has(r[0]))];
+  s.MASTER_ORDERS = [s.MASTER_ORDERS[0], ...s.MASTER_ORDERS.slice(1).filter((r) => !set.has(r[0]))];
+  s.Archive_Logs = [[...H_ARCH_LOG], ...s.DeliveryLogs_MASTER.slice(1).filter((r) => set.has(r[1]))];
+  s.DeliveryLogs_MASTER = [s.DeliveryLogs_MASTER[0], ...s.DeliveryLogs_MASTER.slice(1).filter((r) => !set.has(r[1]))];
+  return s;
+}
+
+test("Archive_Orders + Archive_Logs (header pendek) tertaut & hasil = sebelum diarsip", () => {
+  const base = M.buildMigration(snapshot());
+  const s = archived(["AAA-011026-0001", "FFF-170326-0006", "DDD-041026-0004"]);
+  assert.equal(s.Archive_Logs.length - 1, 2);
+  const p = M.buildMigration(s);
+  const norm = (pl) => ({
+    orders: pl.orders.map((o) => [o.order_code, o.status, o.total_idr, o.paid_at]).sort(),
+    heart: pl.heartOrders.map((h) => [h.legacy_record_id, h.queue_status, h.sent, h.qty, h.worker_name, h.contact, h.reorder_of]).sort(),
+    del: pl.deliveries.map((d) => [d.order_id, d.worker_name, d.amount, d.wage_idr, d.delivered_at]).sort(),
+    payroll: pl.payrollMonths.map((m) => [m.worker_name, m.month, m.net_idr, m.paid_idr]).sort(),
+  });
+  assert.deepEqual(norm(p), norm(base));
+  // kiriman arsip tertaut ke ordernya (bukan yatim) & tetap bergaji
+  const aaa = p.deliveries.find((d) => d.order_id === M.legacyUuid("AAA-011026-0001"));
+  assert.ok(aaa && aaa.legacy_key.startsWith("Archive_Logs:"));
+  assert.equal(aaa.wage_idr, 12000);
+  assert.equal(p.orders.filter((o) => o.custom_data.orphan).length, 1); // hanya ZZZ
+  const rec = M.reconcile(s, p);
+  for (const r of rec) assert.equal(r.diff, 0, r.name);
+  assert.equal(rec.find((r) => r.name === "log Archive_Logs tertaut ke order").want, 2);
+});
+
+test("Archive: header berubah / Record kosong / log yatim bernominal → gagal keras", () => {
+  const s1 = archived(["AAA-011026-0001"]);
+  s1.Archive_Logs[0][1] = "Rec";
+  assert.throws(() => M.buildMigration(s1), /Archive_Logs: kolom wajib tidak ditemukan \(Record ID\)/);
+  const s2 = archived(["AAA-011026-0001"]);
+  s2.Archive_Orders[0][8] = "Bayar";
+  assert.throws(() => M.buildMigration(s2), /Archive_Orders: kolom wajib tidak ditemukan \(Payment Status\)/);
+  const s3 = archived(["AAA-011026-0001"]);
+  s3.Archive_Logs[1][1] = "";
+  assert.throws(() => M.buildMigration(s3), /Archive_Logs baris 2: Record ID kosong/);
+  // log bernominal untuk record yang tidak ada di MASTER/Archive & bukan kiriman bergaji
+  const s4 = snapshot();
+  s4.DeliveryLogs_MASTER.push(["04/10/2026 10:00:00", "XXX-041026-0000", "Heart Reguler", "Admin", "System", "-10", "Adjustment - manual"]);
+  assert.throws(() => M.buildMigration(s4), /Log yatim bernominal/);
+  // catatan admin nominal 0 untuk order terhapus → boleh, dicatat
+  const s5 = snapshot();
+  s5.DeliveryLogs_MASTER.push(["04/10/2026 10:00:00", "XXX-041026-0000", "Refund", "Admin", "", "0", "Refund approved"]);
+  const p5 = M.buildMigration(s5);
+  assert.equal(p5.unlinkedLogs.length, 1);
+  assert.ok(p5.warnings.some((w) => /XXX-041026-0000/.test(w)));
+  // log non-kiriman milik order yatim (punya placeholder) ikut tertaut
+  const s6 = snapshot();
+  s6.DeliveryLogs_MASTER.push(["02/09/2026 10:00:00", "ZZZ-010926-9999", "Reassign", "Admin", "", "0", "Reassigned: John → Cyha"]);
+  const p6 = M.buildMigration(s6);
+  assert.equal(p6.legacyLogs.find((l) => l.record_id === "ZZZ-010926-9999").order_id, M.legacyUuid("ZZZ-010926-9999"));
+  for (const r of M.reconcile(s6, p6)) assert.equal(r.diff, 0, r.name);
+});
+
+test("rollback 1306 menolak bila ada data migrasi; hapus-data-migrasi hanya baris legacy", { skip }, async () => {
+  const S = await import("../scripts/heart-migrate.mjs");
+  const db = await S.pgliteDb(DIR);
+  await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121302_heart_products_seed.sql"), "utf8"));
+  const ex = S.pgliteExec(db);
+  const plan = M.buildMigration(archived(["AAA-011026-0001"]));
+  assert.equal((await S.stageAndCommit(ex, plan, { currentMonth: "2026-12" })).ok, true);
+  const rb = fs.readFileSync(path.join(DIR, "rollback/2026121306_heart_data_migration_rollback.sql"), "utf8");
+  await assert.rejects(db.exec(rb), /rollback 1306 DITOLAK/);
+  assert.equal((await db.query(`select count(*)::int n from pg_proc where proname like 'heart_migrate%'`)).rows[0].n, 3); // tidak ada yang terhapus
+  const del = fs.readFileSync(path.join(DIR, "cutover/2026121902_heart_hapus_data_migrasi.sql"), "utf8");
+  await db.exec(del);
+  const act = (await db.query(`select public.heart_migrate_actual() a`)).rows[0].a;
+  for (const k of ["orders", "heart_orders", "deliveries", "legacy_logs", "adjustments"]) assert.equal(Number(act[k]), 0, k);
+  assert.equal((await db.query(`select count(*)::int n from public.heart_payroll_months where snapshot->>'source'='migrated'`)).rows[0].n, 0);
+  assert.equal((await db.query(`select count(*)::int n from public.heart_workers`)).rows[0].n, 3); // worker tidak disentuh
+  assert.equal((await db.query(`select count(*)::int n from public.admin_audit_log where action='heart_hapus_data_migrasi'`)).rows[0].n, 1);
+  // setelah data migrasi dihapus, rollback 1306 boleh jalan (tanpa paksa)
+  await db.exec(rb);
+  assert.equal((await db.query(`select count(*)::int n from pg_proc where proname like 'heart_migrate%'`)).rows[0].n, 0);
+});
+
+test("hapus-data-migrasi ditolak bila sudah ada kiriman LIVE; rollback paksa butuh flag eksplisit", { skip }, async () => {
+  const S = await import("../scripts/heart-migrate.mjs");
+  const db = await S.pgliteDb(DIR);
+  await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121302_heart_products_seed.sql"), "utf8"));
+  const ex = S.pgliteExec(db);
+  await S.stageAndCommit(ex, M.buildMigration(snapshot()), { currentMonth: "2026-12" });
+  const bbb = M.legacyUuid("BBB-021026-0002");
+  await db.query(`update public.heart_orders set queue_status='running' where order_id=$1`, [bbb]);
+  const sasa = (await db.query(`select id from public.heart_workers where name='Sasa'`)).rows[0].id;
+  assert.equal((await db.query(`select public.heart_record_delivery($1,$2,25,7000,false,'2026-10-04',null,null) r`, [bbb, sasa])).rows[0].r.ok, true);
+  const before = (await db.query(`select count(*)::int n from public.heart_deliveries`)).rows[0].n;
+  await assert.rejects(db.exec(fs.readFileSync(path.join(DIR, "cutover/2026121902_heart_hapus_data_migrasi.sql"), "utf8")), /kiriman LIVE/);
+  await db.exec("rollback");
+  assert.equal((await db.query(`select count(*)::int n from public.heart_deliveries`)).rows[0].n, before);
+  await db.exec("set skyra.heart_rollback_force = 'YA'");
+  await db.exec(fs.readFileSync(path.join(DIR, "rollback/2026121306_heart_data_migration_rollback.sql"), "utf8"));
+  assert.equal((await db.query(`select count(*)::int n from information_schema.columns where table_name='heart_deliveries' and column_name='legacy_raw'`)).rows[0].n, 0);
+});
