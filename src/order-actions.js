@@ -28,6 +28,7 @@ import {
   renderProcessingCard,
   buildInvoiceWaUrl,
   isInternationalPayment,
+  keepsPaymentMethodOnConfirm,
   refundBreakdown,
 } from "./telegram.js";
 
@@ -94,7 +95,7 @@ async function confirmPaid(id, _extra, actor) {
     .update({
       status: "paid",
       paid_at: new Date().toISOString(),
-      payment_method: isInternationalPayment(cur) ? cur.payment_method : "manual",
+      payment_method: keepsPaymentMethodOnConfirm(cur) ? cur.payment_method : "manual",
     })
     .eq("id", id)
     .in("status", ["pending_payment", "expired"])
