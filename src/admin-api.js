@@ -12,12 +12,13 @@
 import crypto from "node:crypto";
 import { ORDER_ACTIONS } from "./order-actions.js";
 import { fetchGifters } from "./sheet-sync.js";
+import { handleHeartAdmin } from "./heart/api.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REPLAY_TTL_MS = 10 * 60 * 1000;
 const seenRequestIds = new Map(); // Request-Id → first-seen ms
 
-function rememberRequestId(id) {
+export function rememberRequestId(id) {
   const now = Date.now();
   for (const [k, t] of seenRequestIds) {
     if (now - t > REPLAY_TTL_MS) seenRequestIds.delete(k);
@@ -33,7 +34,7 @@ function rememberRequestId(id) {
 const ADMIN_PATH = "/admin/action";
 const MAX_SKEW_MS = 5 * 60 * 1000;
 
-function verifyAdminSignature(req, bodyStr) {
+export function verifyBridgeSignature(req, bodyStr, path = ADMIN_PATH) {
   const secret = process.env.GATEWAY_BRIDGE_SECRET || "";
   if (!secret) return { ok: false, reason: "bridge secret not set" };
   const sig = String(req.headers["signature"] || "");
@@ -43,7 +44,7 @@ function verifyAdminSignature(req, bodyStr) {
   const tsMs = Date.parse(ts);
   if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > MAX_SKEW_MS) return { ok: false, reason: "stale request timestamp" };
   const digest = crypto.createHash("sha256").update(bodyStr, "utf8").digest("base64");
-  const raw = [`Request-Id:${reqId}`, `Request-Timestamp:${ts}`, `Digest:${digest}`, `Request-Path:${ADMIN_PATH}`].join("\n");
+  const raw = [`Request-Id:${reqId}`, `Request-Timestamp:${ts}`, `Digest:${digest}`, `Request-Path:${path}`].join("\n");
   const expected = `HMACSHA256=${crypto.createHmac("sha256", secret).update(raw, "utf8").digest("base64")}`;
   const a = Buffer.from(expected);
   const b = Buffer.from(sig);
@@ -52,7 +53,7 @@ function verifyAdminSignature(req, bodyStr) {
 
 export async function handleAdminAction(req, res, { readBody, respond }) {
   const bodyStr = await readBody(req);
-  const auth = verifyAdminSignature(req, bodyStr);
+  const auth = verifyBridgeSignature(req, bodyStr, ADMIN_PATH);
   if (!auth.ok) {
     console.warn(`[admin/action] rejected: ${auth.reason}`);
     return respond(res, 401, { ok: false, message: "unauthorized" });
@@ -74,6 +75,9 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
     user_id: UUID_RE.test(String(body?.actor?.user_id || "")) ? body.actor.user_id : null,
     label: String(body?.actor?.label || "").slice(0, 120) || null,
   };
+
+  // Heart (Sky): action heart_* → modul src/heart (503 bila HEART_ENABLED != true).
+  if (action.startsWith("heart_")) return handleHeartAdmin(action, body, actor, respond, res);
 
   // Read-only helper: gifter names + remaining $ for the pick/change UI.
   if (action === "list_gifters") {

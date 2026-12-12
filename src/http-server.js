@@ -26,6 +26,7 @@ import { resolveUniplayItem } from "./uniplay-resolver.js";
 import { notifyAdmin } from "./telegram.js";
 import { handleWaInvoice } from "./wa-invoice.js";
 import { handleAdminAction } from "./admin-api.js";
+import { handleWorkerAction } from "./heart/api.js";
 import { makeGopayNotifyHandler } from "./gopay-notify.js";
 import { ORDER_ACTIONS } from "./order-actions.js";
 
@@ -542,6 +543,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/admin/action") {
       return handleAdminAction(req, res, { readBody, respond });
+    }
+    if (req.method === "POST" && url.pathname === "/worker/action") {
+      return handleWorkerAction(req, res, { readBody, respond });
     }
     if (req.method === "POST" && url.pathname === "/gopay/notify") {
       return handleGopayNotify(req, res);
