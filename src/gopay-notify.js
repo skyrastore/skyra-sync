@@ -30,37 +30,46 @@ const RECENT_CONFIRM_MS = 15 * 60 * 1000;
 const fmtIDR = (n) => "Rp" + Number(n || 0).toLocaleString("id-ID");
 const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 
-function storeName() {
-  return (process.env.GOPAY_STORE_NAME || "Skyra Store").trim().toLowerCase();
-}
 
 // ── Parser ──────────────────────────────────────────────────
 // Return { kind: "payment", amount } | { kind: "ignore", reason } | { kind: "unparsed", reason }
-const NEGATIVE_RE = /(pencairan|penarikan|tarik dana|withdraw|refund|pengembalian|dikembalikan|gagal|failed|dibatalkan|batal|promo|cashback|tagihan dibuat|menunggu)/i;
-const POSITIVE_RE = /(diterima|masuk|received|berhasil dibayar|pembayaran berhasil)/i;
+// Ketat (QC 12/12): hanya notif dari aplikasi GoPay Merchant/GoBiz, judul persis
+// "Pembayaran QRIS (statis|dinamis) diterima", teks diawali "Rp <nominal> di <toko>".
+// Chat/SMS yang meniru teks notif ditolak karena app-nya bukan GoPay Merchant.
+const TITLE_RE = /^Pembayaran QRIS( statis| dinamis)? diterima$/i;
+const APP_NAME_RE = /^(gopay merchant|gobiz|gopay merchant app)$/i;
+const APP_PKG_RE = /^com\.(gojek|gopay|gobiz)[a-z0-9_.]*$/i;
+
+function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+export function appAllowed(app) {
+  const a = String(app || "").trim();
+  if (!a) return false;
+  return APP_NAME_RE.test(a) || APP_PKG_RE.test(a);
+}
 
 export function parseAmountIDR(s) {
-  // "Rp 25.000", "Rp25.000", "Rp 217.652,00", "IDR 217,652"? (koma ribuan tidak dipakai GoPay; tolak ambigu)
-  const m = String(s || "").match(/(?:Rp|IDR)\s?([0-9][0-9.]*)(,[0-9]{1,2})?/i);
+  // "Rp 25.000", "Rp25.000", "Rp 217.652,00", "Rp 25.000." (titik di akhir kalimat dibuang)
+  const m = String(s || "").match(/Rp\s?([0-9][0-9.]*)(,[0-9]{2})?/i);
   if (!m) return null;
-  const intPart = m[1];
-  // Titik hanya boleh sebagai pemisah ribuan: 1-3 digit lalu grup 3 digit.
+  const intPart = m[1].replace(/\.+$/, "");
   if (!/^\d{1,3}(\.\d{3})*$/.test(intPart) && !/^\d+$/.test(intPart)) return null;
   const dec = m[2] ? m[2].slice(1) : "";
-  if (dec && Number(dec) !== 0) return null; // ada sen ≠ 0 → bukan nominal kita
+  if (dec && Number(dec) !== 0) return null;
   const n = Number(intPart.replace(/\./g, ""));
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-export function parseGopayNotif({ title = "", text = "" } = {}) {
+export function parseGopayNotif({ title = "", text = "", app = "" } = {}) {
   const t = String(title || "").trim();
   const b = String(text || "").trim();
-  const all = `${t} ${b}`;
   if (!t && !b) return { kind: "ignore", reason: "empty" };
-  if (NEGATIVE_RE.test(all)) return { kind: "ignore", reason: "not a payment-in notification" };
-  if (!POSITIVE_RE.test(all)) return { kind: "ignore", reason: "no payment-received keyword" };
-  if (!all.toLowerCase().includes(storeName())) return { kind: "ignore", reason: "store name not found" };
-  const amount = parseAmountIDR(b) ?? parseAmountIDR(t);
+  if (!appAllowed(app)) return { kind: "ignore", reason: "app not GoPay Merchant" };
+  if (!TITLE_RE.test(t)) return { kind: "ignore", reason: "title not a QRIS payment-received notification" };
+  const store = (process.env.GOPAY_STORE_NAME || "Skyra Store").trim();
+  const textRe = new RegExp(`^Rp ?[\\d.]+(,\\d{2})? di ${escapeRe(store)}\\b`, "i");
+  if (!textRe.test(b)) return { kind: "ignore", reason: "text format/store mismatch" };
+  const amount = parseAmountIDR(b);
   if (!amount) return { kind: "unparsed", reason: "amount not found" };
   return { kind: "payment", amount };
 }
@@ -86,7 +95,7 @@ export function parseBody(raw, contentType = "") {
   return {
     title: pick("title", "notification_title", "not_title"),
     text: pick("text", "notification", "notification_text", "body", "message", "not_text"),
-    app: pick("app", "app_name", "package"),
+    app: pick("app", "app_name", "package", "not_app_name", "notification_app_name", "not_app_package"),
     posted_at: pick("posted_at", "time", "timestamp"),
   };
 }
@@ -145,6 +154,22 @@ export function makeGopayNotifyHandler(deps) {
       });
       req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
       req.on("error", reject);
+    });
+  }
+
+  async function nearMissOrders(amount, since) {
+    const { data, error } = await supabase
+      .from("orders")
+      .select("order_code, total_idr, payment_meta")
+      .eq("payment_method", "qris_gopay")
+      .gte("total_idr", amount - 1000)
+      .lte("total_idr", amount + 1000)
+      .or(`status.eq.pending_payment,and(status.eq.expired,created_at.gte.${since})`)
+      .limit(10);
+    if (error || !data) return [];
+    return data.filter((o) => {
+      const base = Number(o.payment_meta?.base_total_idr ?? (Number(o.total_idr) - Number(o.payment_meta?.unique_code_idr || 0)));
+      return Number.isFinite(base) && base <= amount && amount < base + 1000;
     });
   }
 
@@ -209,15 +234,31 @@ export function makeGopayNotifyHandler(deps) {
           console.log(`[gopay] ${amount} already confirmed (${done[0].order_code}), notif ignored`);
           return respond(res, 200, { ok: true, matched: false, already: done[0].order_code });
         }
+        // Alert HANYA bila kemungkinan pembeli web salah nominal: ada order
+        // qris_gopay aktif dengan base_total ≤ nominal < base_total + 1000.
+        // Pembayaran lain (order WA/manual) cukup dicatat di log (Telegram = PAID saja).
+        const near = await nearMissOrders(amount, since);
+        if (near.length) {
+          const list = near.slice(0, 3).map((o) => `<code>${esc(o.order_code)}</code> ${fmtIDR(o.total_idr)}`).join(", ");
+          await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — tidak cocok persis, mungkin salah nominal (${list}). Cek manual.`);
+          return respond(res, 200, { ok: true, matched: false, candidates: 0, near: near.length });
+        }
+        console.log(`[gopay] ${amount} received, no web order matches (manual/WA payment?) — logged only`);
+        return respond(res, 200, { ok: true, matched: false, candidates: 0 });
       }
-      const why = candidates.length === 0 ? "tidak ada order yang cocok" : `${candidates.length} order cocok (ambigu)`;
-      await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — tidak cocok otomatis (${why}), cek manual.`);
+      await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — ${candidates.length} order cocok (ambigu), cek manual.`);
       return respond(res, 200, { ok: true, matched: false, candidates: candidates.length });
     }
 
     const order = candidates[0];
     const result = await confirmPaid(order.id, {}, { user_id: null, label: "auto-gopay", source: "auto_gopay" });
     if (!result?.ok) {
+      // Race: sudah dikonfirmasi lewat panel/bot di detik yang sama → diam.
+      const { data: fresh } = await supabase.from("orders").select("status").eq("id", order.id).maybeSingle();
+      if (fresh && ["paid", "fulfilling", "done"].includes(fresh.status)) {
+        console.log(`[gopay] ${order.order_code} already ${fresh.status} (race), no alert`);
+        return respond(res, 200, { ok: true, matched: true, order_code: order.order_code, already: fresh.status });
+      }
       await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> cocok dengan <code>${esc(order.order_code)}</code> tapi gagal dikonfirmasi (${esc(result?.message || "error")}) — cek manual.`);
       return respond(res, 200, { ok: false, matched: true, order_code: order.order_code, message: result?.message });
     }

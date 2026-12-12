@@ -546,9 +546,6 @@ async function handleRequest(req, res) {
     if (req.method === "POST" && url.pathname === "/gopay/notify") {
       return handleGopayNotify(req, res);
     }
-    if (req.method === "GET" && url.pathname === "/gopay/notify") {
-      return respond(res, 200, { ok: true, info: "GoPay notification forwarder endpoint (POST expected)" });
-    }
     if (req.method === "POST" && url.pathname === "/client-error") {
       return handleClientError(req, res);
     }
