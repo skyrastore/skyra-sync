@@ -26,6 +26,8 @@ import { resolveUniplayItem } from "./uniplay-resolver.js";
 import { notifyAdmin } from "./telegram.js";
 import { handleWaInvoice } from "./wa-invoice.js";
 import { handleAdminAction } from "./admin-api.js";
+import { makeGopayNotifyHandler } from "./gopay-notify.js";
+import { ORDER_ACTIONS } from "./order-actions.js";
 
 const PORT = Number(process.env.HTTP_PORT || 3001);
 const BRIDGE_SECRET = process.env.GATEWAY_BRIDGE_SECRET || "";
@@ -509,6 +511,14 @@ async function handleClientError(req, res) {
   return respond(res, 200, { ok: true });
 }
 
+// QRIS GoPay auto-confirm (MacroDroid on the owner's phone → here).
+const handleGopayNotify = makeGopayNotifyHandler({
+  supabase,
+  confirmPaid: (id, extra, actor) => ORDER_ACTIONS.confirm_paid(id, extra, actor),
+  notifyAdmin,
+  respond,
+});
+
 async function handleRequest(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
@@ -532,6 +542,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/admin/action") {
       return handleAdminAction(req, res, { readBody, respond });
+    }
+    if (req.method === "POST" && url.pathname === "/gopay/notify") {
+      return handleGopayNotify(req, res);
     }
     if (req.method === "POST" && url.pathname === "/client-error") {
       return handleClientError(req, res);

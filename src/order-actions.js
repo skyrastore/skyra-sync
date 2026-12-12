@@ -66,7 +66,7 @@ async function audit(actor, action, orderId, before, after) {
       admin_user_id: actor?.user_id || null,
       // admin_label is NOT NULL in the table.
       admin_label: actor?.label || "panel",
-      source: "panel",
+      source: actor?.source || "panel",
       action,
       order_id: orderId || null,
       before: before ?? null,
