@@ -291,3 +291,84 @@ test("hapus-data-migrasi ditolak bila sudah ada kiriman LIVE; rollback paksa but
   await db.exec(fs.readFileSync(path.join(DIR, "rollback/2026121306_heart_data_migration_rollback.sql"), "utf8"));
   assert.equal((await db.query(`select count(*)::int n from information_schema.columns where table_name='heart_deliveries' and column_name='legacy_raw'`)).rows[0].n, 0);
 });
+
+// ── Keputusan owner 12/12 (migrate-decisions.js) ──
+import { OWNER_DECISIONS } from "../src/heart/migrate-decisions.js";
+
+function fixtureDecisions() {
+  const base = M.buildMigration(snapshot());
+  const oct = base.payrollMonths.find((m) => m.worker_name === "Sasa" && m.month === "2026-10-01");
+  return {
+    base,
+    oct,
+    d: {
+      confirmedAt: "2026-12-12",
+      payrollPaid: [{ worker: "Sasa", month: "2026-10", amount_idr: oct.net_idr }],
+      confirmedSent: [{ record: "BBB-021026-0002", qty: 150, sent: 50, queue_status: "paused", deliveries_amount: 50 }],
+      approvedOrphans: [{ record: "ZZZ-010926-9999", logs: 1 }],
+    },
+  };
+}
+
+test("keputusan owner: isi resmi 12/12 tercatat persis", () => {
+  assert.deepEqual(OWNER_DECISIONS.payrollPaid, [
+    { worker: "John", month: "2026-11", amount_idr: 3162197 },
+    { worker: "Sasa", month: "2026-11", amount_idr: 791016 },
+  ]);
+  assert.deepEqual(OWNER_DECISIONS.confirmedSent, [{ record: "SOYA-121226-86C9", qty: 200, sent: 100, queue_status: "running", deliveries_amount: 100 }]);
+  assert.deepEqual(OWNER_DECISIONS.approvedOrphans, [{ record: "HIRA-240326-P9JH", logs: 13 }]);
+});
+
+test("keputusan owner: gaji ditandai lunas (paid_at null), sent dikonfirmasi, yatim disetujui", () => {
+  const { base, oct, d } = fixtureDecisions();
+  assert.ok(oct.net_idr > oct.paid_idr, "fixture: Oktober Sasa belum lunas");
+  const p = M.buildMigration(snapshot(), { decisions: d });
+  const m = p.payrollMonths.find((x) => x.worker_name === "Sasa" && x.month === "2026-10-01");
+  assert.equal(m.paid_idr, m.net_idr);
+  assert.equal(m.paid_at, null);
+  assert.match(m.snapshot.owner_decision, /dikonfirmasi owner/);
+  const adj = p.adjustments.filter((a) => a.legacy_key === "owner:payroll-paid:Sasa:2026-10");
+  assert.equal(adj.length, 1);
+  assert.equal(adj[0].kind, "payment");
+  assert.equal(adj[0].amount_idr, oct.net_idr - oct.paid_idr);
+  // upah/total tidak berubah, hanya status bayar
+  assert.equal(p.payrollMonths.find((x) => x.worker_name === "Sasa" && x.month === "2026-10-01").net_idr, oct.net_idr);
+  assert.ok(M.payrollParity(p).every((x) => x.diff === 0));
+  assert.equal(M.reconcile(snapshot(), p).filter((r) => r.diff !== 0).length, 0);
+  assert.equal(p.deliveries.length, base.deliveries.length);
+  const h = Object.fromEntries(p.heartOrders.map((x) => [x.legacy_record_id, x]));
+  assert.match(h["BBB-021026-0002"].legacy_raw.owner_decision, /Terkirim 50 dari 150/);
+  assert.match(h["ZZZ-010926-9999"].legacy_raw.owner_decision, /Placeholder batal disetujui/);
+  // deterministik (idempoten)
+  assert.deepEqual(M.buildMigration(snapshot(), { decisions: d }).adjustments, p.adjustments);
+});
+
+test("keputusan owner: data sumber tidak sesuai → gagal keras", () => {
+  const { d } = fixtureDecisions();
+  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, approvedOrphans: [] } }), /yatim belum disetujui owner/);
+  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, approvedOrphans: [{ record: "ZZZ-010926-9999", logs: 13 }] } }), /log tertaut/);
+  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, confirmedSent: [{ ...d.confirmedSent[0], sent: 100 }] } }), /sent = 50, dikonfirmasi 100/);
+  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, confirmedSent: [{ record: "NOPE", sent: 1 }] } }), /tidak ada di snapshot/);
+  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, payrollPaid: [{ worker: "Sasa", month: "2026-10", amount_idr: 1 }] } }), /dikonfirmasi 1/);
+  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, payrollPaid: [{ worker: "Sasa", month: "2026-01", amount_idr: 1 }] } }), /tidak ada/);
+});
+
+test("keputusan owner di DB: rekap & hitungan live sama-sama lunas", { skip }, async () => {
+  const S = await import("../scripts/heart-migrate.mjs");
+  const L = await import("../src/heart/logic.js");
+  const db = await S.pgliteDb(DIR);
+  await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121302_heart_products_seed.sql"), "utf8"));
+  const { d } = fixtureDecisions();
+  const plan = M.buildMigration(snapshot(), { decisions: d });
+  const r = await S.stageAndCommit(S.pgliteExec(db), plan, { currentMonth: "2026-12" });
+  assert.equal(r.ok, true);
+  const pm = (await db.query(`select m.net_idr, m.paid_idr, m.paid_at from public.heart_payroll_months m join public.heart_workers w on w.id=m.worker_id where w.name='Sasa' and m.month='2026-10-01'`)).rows[0];
+  assert.equal(Number(pm.paid_idr), Number(pm.net_idr));
+  assert.equal(pm.paid_at, null);
+  const adj = (await db.query(`select a.month, a.kind, a.amount_idr from public.heart_payroll_adjustments a join public.heart_workers w on w.id=a.worker_id where w.name='Sasa'`)).rows;
+  const dels = (await db.query(`select d.*, h.qty order_qty, h.source order_source from public.heart_deliveries d join public.heart_orders h on h.order_id=d.order_id join public.heart_workers w on w.id=d.worker_id where w.name='Sasa'`)).rows;
+  const live = L.payrollMonthly(dels, adj.map((a) => ({ ...a, month: new Date(a.month).toISOString().slice(0, 10) }))).find((x) => x.monthKey === "2026-10");
+  assert.equal(live.balance, 0);
+  const again = await S.stageAndCommit(S.pgliteExec(db), plan, { currentMonth: "2026-12" });
+  assert.deepEqual(again.actual, r.actual);
+});

@@ -22,6 +22,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import * as M from "../src/heart/migrate.js";
+import { OWNER_DECISIONS } from "../src/heart/migrate-decisions.js";
 
 const args = process.argv.slice(2);
 const opt = (name) => {
@@ -187,6 +188,13 @@ export async function postChecks(db, plan, now = new Date()) {
   add("kode order HRT- unik", codes[0].n === codes[0].d, codes[0]);
   const noProd = await q(`select count(*)::int n from public.orders o join public.heart_orders h on h.order_id=o.id where o.product_id is null and coalesce((o.custom_data->>'orphan')::boolean,false)=false`);
   add("order lama tertaut ke produk pricelist (bila paket masih ada)", true, `${noProd[0].n} order tanpa product_id (paket lama/qty tak ada di pricelist; nama produk tetap tersimpan)`);
+  // 6) keputusan owner 12/12 benar-benar terlihat di DB
+  const nov = await q(`select w.name, m.net_idr::numeric net, m.paid_idr::numeric paid, m.paid_at from public.heart_payroll_months m join public.heart_workers w on w.id=m.worker_id where m.month='2026-11-01' and w.name in ('John','Sasa')`);
+  add("keputusan owner: gaji Nov John & Sasa lunas (paid_at kosong)", nov.length === 2 && nov.every((r) => Number(r.paid) === Number(r.net) && r.paid_at === null), nov.map((r) => `${r.name} ${r.net}/${r.paid}`).join(", "));
+  const soya = hs.find((h) => h.legacy_record_id === "SOYA-121226-86C9");
+  add("keputusan owner: SOYA terkirim 100/200, berjalan", !!soya && soya.sent === 100 && soya.qty === 200 && soya.queue_status === "running" && (sums[soya.order_id] || 0) === 100, soya ? `${soya.sent}/${soya.qty} ${soya.queue_status}, Σkiriman ${sums[soya.order_id] || 0}` : "tidak ada");
+  const hira = (await q(`select o.status, o.total_idr::numeric t, h.queue_status, (select count(*)::int from public.heart_deliveries d where d.order_id=o.id) + (select count(*)::int from public.heart_legacy_logs l where l.order_id=o.id) logs from public.orders o join public.heart_orders h on h.order_id=o.id where h.legacy_record_id='HIRA-240326-P9JH'`))[0];
+  add("keputusan owner: HIRA placeholder batal, Rp0, 13 log", !!hira && hira.status === "cancelled" && Number(hira.t) === 0 && hira.queue_status === "cancelled" && hira.logs === 13, hira || "tidak ada");
   return { checks };
 }
 
@@ -197,7 +205,8 @@ async function main() {
   else throw new Error("pakai --snapshot DIR atau --from-appsscript");
   if (opt("--save")) saveSnapshot(opt("--save"), snap);
 
-  const plan = M.buildMigration(snap);
+  // Keputusan owner 12/12 selalu diterapkan & diverifikasi (lihat src/heart/migrate-decisions.js).
+  const plan = M.buildMigration(snap, { decisions: OWNER_DECISIONS });
   const sum = summarize(snap, plan);
   console.log("── Rekonsiliasi sheet → rencana ──");
   console.table(sum.reconcile);

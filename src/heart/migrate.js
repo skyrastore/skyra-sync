@@ -169,6 +169,8 @@ export function buildMigration(snap, opts = {}) {
   const instantDays = opts.instantDays ?? 3;
   const specialDays = opts.specialDays ?? 3;
   const penaltyPer100 = opts.penaltyPer100 ?? 2000;
+  // Keputusan owner (lihat migrate-decisions.js). null = tanpa keputusan (dipakai tes fixture).
+  const decisions = opts.decisions || null;
   const warnings = [];
 
   // ── Orders (MASTER + Archive) ──
@@ -557,6 +559,14 @@ export function buildMigration(snap, opts = {}) {
     });
     warnings.push(`${rec}: order yatim (tidak ada di MASTER) → placeholder ${code} status cancelled`);
   }
+  if (decisions) {
+    const approved = new Map((decisions.approvedOrphans || []).map((a) => [a.record, a]));
+    for (const rec of orphanRecords) {
+      if (!approved.has(rec)) throw new Error(`${rec}: order yatim belum disetujui owner (tambahkan ke approvedOrphans bila disetujui)`);
+      const h = heartOrders.find((x) => x.legacy_record_id === rec);
+      h.legacy_raw.owner_decision = `Placeholder batal disetujui owner ${decisions.confirmedAt}`;
+    }
+  }
   // Log non-kiriman untuk record yatim yang kini punya placeholder → tautkan.
   for (const l of legacyLogs) if (!l.order_id && l.record_id && orphanRecords.has(l.record_id)) l.order_id = legacyUuid(l.record_id);
   // Log yang tetap tidak tertaut ke order mana pun:
@@ -577,6 +587,24 @@ export function buildMigration(snap, opts = {}) {
   const delSum = {};
   for (const d of deliveries) delSum[d.order_id] = (delSum[d.order_id] || 0) + d.amount;
   for (const h of heartOrders) h.legacy_raw.sent_offset = h.sent - (delSum[h.order_id] || 0);
+  if (decisions) {
+    for (const c of decisions.confirmedSent || []) {
+      const h = heartOrders.find((x) => x.legacy_record_id === c.record);
+      if (!h) throw new Error(`Keputusan owner: order ${c.record} tidak ada di snapshot`);
+      const got = { qty: h.qty, sent: h.sent, queue_status: h.queue_status, deliveries_amount: delSum[h.order_id] || 0 };
+      for (const k of ["qty", "sent", "queue_status", "deliveries_amount"]) {
+        if (c[k] !== undefined && got[k] !== c[k]) throw new Error(`Keputusan owner ${c.record}: ${k} = ${got[k]}, dikonfirmasi ${c[k]} — data sumber berubah, cek ulang`);
+      }
+      h.legacy_raw.owner_decision = `Terkirim ${c.sent} dari ${c.qty} dikonfirmasi owner/worker ${decisions.confirmedAt} (log koreksi kepencet 2x tetap utuh di legacy log)`;
+      warnings.push(`${c.record}: keputusan owner — terkirim ${c.sent}/${c.qty}, Σkiriman ${got.deliveries_amount} (cocok)`);
+    }
+    for (const a of decisions.approvedOrphans || []) {
+      const id = legacyUuid(a.record);
+      const n = deliveries.filter((d) => d.order_id === id).length + legacyLogs.filter((l) => l.order_id === id).length;
+      if (!orphanRecords.has(a.record)) throw new Error(`Keputusan owner: ${a.record} bukan order yatim di snapshot ini`);
+      if (a.logs !== undefined && n !== a.logs) throw new Error(`Keputusan owner ${a.record}: ${n} log tertaut, dikonfirmasi ${a.logs}`);
+    }
+  }
   for (const rec of queues.keys()) if (!byRec.has(rec) && !orphanRecords.has(rec)) warnings.push(`antrean ${rec} tanpa order & tanpa kiriman → hanya di legacy_raw (tidak dibuat)`);
 
   // ── WorkerFinance → heart_payroll_adjustments ──
@@ -628,6 +656,23 @@ export function buildMigration(snap, opts = {}) {
         paid_at: payments.length ? payments.map((p) => p.created_at).sort().at(-1) : null,
         snapshot: { source: "migrated", delivery: round2(m.delivery), bonus: m.bonus, deduction: m.deduction, payment: m.payment, withdraw: m.withdraw, total: Math.round(m.total), paid: Math.round(m.paid), balance: Math.round(m.balance) },
       });
+    }
+  }
+
+  // Keputusan owner: gaji bulan tertentu sudah dibayar di luar sistem lama.
+  if (decisions) {
+    for (const p of decisions.payrollPaid || []) {
+      const m = payrollMonths.find((x) => x.worker_name === p.worker && x.month === `${p.month}-01`);
+      if (!m) throw new Error(`Keputusan owner: payroll ${p.worker} ${p.month} tidak ada`);
+      if (m.net_idr !== p.amount_idr) throw new Error(`Keputusan owner: payroll ${p.worker} ${p.month} = ${m.net_idr}, dikonfirmasi ${p.amount_idr}`);
+      const due = m.net_idr - m.paid_idr;
+      if (due <= 0) throw new Error(`Keputusan owner: payroll ${p.worker} ${p.month} sudah lunas di data lama`);
+      const note = `[OWNER ${decisions.confirmedAt}] Gaji ${p.month} sudah dibayar di luar sistem lama (dikonfirmasi owner; tanggal bayar tidak diketahui)`;
+      adjustments.push({ worker_name: p.worker, month: m.month, kind: "payment", amount_idr: due, note, created_at: new Date(`${decisions.confirmedAt}T00:00:00+07:00`).toISOString(), legacy_key: `owner:payroll-paid:${p.worker}:${p.month}`, legacy_amount: String(due) });
+      m.paid_idr += due;
+      m.paid_at = null; // tanggal bayar sebenarnya tidak diketahui
+      m.snapshot = { ...m.snapshot, paid: m.paid_idr, balance: m.net_idr - m.paid_idr, payment: (m.snapshot.payment || 0) + due, owner_decision: note };
+      warnings.push(`payroll ${p.worker} ${p.month}: ditandai sudah dibayar (Rp${due}) — keputusan owner`);
     }
   }
 
