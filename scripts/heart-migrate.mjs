@@ -14,6 +14,7 @@
 //                           seed, staging, commit, verifikasi, commit ulang (idempoten).
 //                           Butuh HEART_MIGRATION_DIR=<marketplace>/supabase
 //   --commit                tulis ke Supabase (service key). WAJIB env HEART_MIGRATE_CONFIRM=YA
+//   --commit --stage-only   isi staging saja; commit lewat SQL `select public.heart_migrate_commit()`
 //
 // Keluaran: ringkasan rekonsiliasi (stdout) + --report FILE (JSON lengkap, berisi data pribadi →
 // simpan di luar folder web, chmod 600).
@@ -75,13 +76,14 @@ function summarize(snap, plan) {
 }
 
 // ── staging + commit (supabase-js atau PGlite) ──
-export async function stageAndCommit(exec, plan, { currentMonth } = {}) {
+export async function stageAndCommit(exec, plan, { currentMonth, stageOnly = false } = {}) {
   const payload = M.stagePayload(plan, { currentMonth });
   await exec.rpc("heart_migrate_reset_stage");
   for (const [kind, rows] of Object.entries(payload)) {
     const chunks = M.chunk(rows, kind === "deliveries" || kind === "legacy_logs" ? 500 : 300);
     for (let i = 0; i < chunks.length; i++) await exec.stage(kind, i, chunks[i]);
   }
+  if (stageOnly) return { ok: true, staged: Object.fromEntries(Object.entries(payload).map(([k, v]) => [k, v.length])) };
   return exec.rpc("heart_migrate_commit");
 }
 
@@ -227,8 +229,10 @@ async function main() {
   } else if (has("--commit")) {
     if (process.env.HEART_MIGRATE_CONFIRM !== "YA") throw new Error("set HEART_MIGRATE_CONFIRM=YA untuk menulis ke Supabase");
     const { supabase } = await import("../src/supabase.js");
-    commit = await stageAndCommit(supabaseExec(supabase), plan);
-    console.log("✅ Supabase commit:", JSON.stringify(commit.actual));
+    // --stage-only: hanya isi staging; commit dijalankan CCH lewat Supabase SQL
+    // (`select public.heart_migrate_commit()`) bila RPC kena batas waktu PostgREST.
+    commit = await stageAndCommit(supabaseExec(supabase), plan, { stageOnly: has("--stage-only") });
+    console.log(has("--stage-only") ? "✅ Staging terisi:" : "✅ Supabase commit:", JSON.stringify(commit.actual || commit.staged));
   } else {
     console.log("(dry-run: tidak ada yang ditulis)");
   }
