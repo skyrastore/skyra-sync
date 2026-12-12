@@ -1096,35 +1096,102 @@ async function priceSet(p, actor) {
 
 // ═══ PERBAIKAN QC TAHAP A: fitur lama yang belum ada ═══════════════
 
-// Bulk set received (port "bulk set received" sistem lama): admin menandai
-// beberapa order sudah diterima penuh → sisa heart dicatat sebagai kiriman
-// atas nama worker pemegang (RPC atomik heart_record_delivery: kunci baris,
-// clamp ke sisa, hanya status running/expired). Klik ganda aman: order yang
-// sudah done ditolak RPC, jadi tidak tercatat dobel.
-export function parseOrderIds(v) {
-  const arr = Array.isArray(v) ? v : String(v || "").split(/[,\s]+/);
-  return [...new Set(arr.map((x) => String(x).trim().toLowerCase()).filter((x) => isUuid(x)))];
+// Bulk set received — port adminBulkSetReceived(ByRecord)(worker, [{record, received:N}])
+// sistem lama: rekonsiliasi angka "diterima" laporan pembeli per order milik worker.
+// Per baris: set total terkirim = N lewat RPC atomik heart_set_received
+// (over-log → "Adjustment - Over-log (customer report)"; kurang → "Backfill - Admin
+// recorded missing delivery" atas nama worker, masuk payroll; N > qty → dilewati;
+// done bila N ≥ qty, kembali running bila < qty). dry_run = pratinjau tanpa menulis.
+export function parseReceivedItems(text) {
+  const items = [];
+  const errors = [];
+  for (const raw of String(text || "").split(/\r?\n|;/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = line.match(/^([A-Za-z0-9_\-#.]{3,64})\s*[,:=\t ]\s*(\d{1,6})$/);
+    if (!m) { errors.push(`Baris tidak dikenali: "${line.slice(0, 60)}" (format: KODE angka)`); continue; }
+    items.push({ ref: m[1].replace(/^#/, ""), received: Number(m[2]) });
+  }
+  const seen = new Set();
+  for (const it of items) {
+    const k = it.ref.toUpperCase();
+    if (seen.has(k)) errors.push(`Kode ${it.ref} ditulis dua kali`);
+    seen.add(k);
+  }
+  return { items, errors };
 }
-async function bulkReceived(p, actor) {
-  const ids = parseOrderIds(p.order_ids);
-  if (!ids.length) return refuse("Pilih minimal 1 order", 400);
-  if (ids.length > 50) return refuse("Maksimal 50 order sekali jalan", 400);
+const SET_RECEIVED_MSG = {
+  not_found: "Order tidak ditemukan",
+  not_yours: "Bukan order worker ini",
+  bad_status: "Status antrean tidak bisa diubah",
+  bad_amount: "Angka tidak valid",
+  over_qty: "Melebihi qty — dilewati",
+  no_change: "Sudah sama",
+};
+async function bulkSetReceived(p, actor) {
+  const w = await loadWorker(p.worker_id);
+  if (!w) return refuse("Worker tidak ditemukan", 404);
+  const { items, errors } = parseReceivedItems(p.items);
+  if (errors.length) return refuse(errors.slice(0, 5).join(" · "), 400);
+  if (!items.length) return refuse("Isi minimal 1 baris: KODE angka", 400);
+  if (items.length > 100) return refuse("Maksimal 100 baris sekali jalan", 400);
+  const dry = p.dry_run === true || p.dry_run === "true";
+  const refs = items.map((i) => i.ref);
+  // Cocokkan kode order web (orders.order_code) atau Record ID lama (legacy_record_id).
+  const [{ data: byCode }, { data: byRec }] = await Promise.all([
+    supabase.from("orders").select("id, order_code").eq("game_slug", "heart-sky-service").in("order_code", refs.map((r) => r.toUpperCase())),
+    supabase.from("heart_orders").select("order_id, legacy_record_id").in("legacy_record_id", refs),
+  ]);
+  const idOf = new Map();
+  for (const r of byCode || []) idOf.set(String(r.order_code).toUpperCase(), r.id);
+  for (const r of byRec || []) idOf.set(String(r.legacy_record_id).toUpperCase(), r.order_id);
+  const st = await getSettings();
+  const skyDay = L.skyDay(new Date(), st.resetHour);
+  const logs = await statusLog(w.id);
   const results = [];
-  let total = 0;
-  for (const id of ids) {
+  for (const it of items) {
+    const id = idOf.get(it.ref.toUpperCase());
+    if (!id) { results.push({ ref: it.ref, received: it.received, ok: false, message: "Kode tidak ditemukan" }); continue; }
     const h = await loadHeart(id);
-    if (!h) { results.push({ order_id: id, ok: false, message: "Order tidak ditemukan" }); continue; }
-    if (!h.worker_id) { results.push({ order_id: id, ok: false, message: "Belum punya worker" }); continue; }
-    const left = Number(h.qty) - Number(h.sent);
-    if (left <= 0) { results.push({ order_id: id, ok: false, message: "Tidak ada sisa" }); continue; }
-    const w = await loadWorker(h.worker_id);
-    const r = await recordDelivery({ h, worker: w, amount: left, actor, source: "heart_admin" });
-    results.push({ order_id: id, ok: r.ok, amount: r.amount || 0, message: r.ok ? undefined : r.message });
-    if (r.ok) total += r.amount;
+    if (!h) { results.push({ ref: it.ref, received: it.received, ok: false, message: "Order tidak ditemukan" }); continue; }
+    if (h.worker_id !== w.id) { results.push({ ref: it.ref, received: it.received, ok: false, message: "Bukan order worker ini" }); continue; }
+    // Rate backfill = aturan kiriman biasa (snapshot + penalti telat instant/special).
+    let rate = Number(h.worker_rate_snap) || 0;
+    let late = false;
+    if (h.product_type === "instant" || h.product_type === "special") {
+      const start = h.assigned_at || h.created_at;
+      const pd = L.pausedDays(logs, start, new Date());
+      ({ rate, late } = L.effectiveRate({ productType: h.product_type, rate, deliveredAt: new Date(), startedAt: start, deadlineDays: deadlineDaysFor(st, h.product_type), paused: pd, penaltyPer100: st.penalty }));
+    }
+    const { data, error } = await supabase.rpc("heart_set_received", {
+      p_order: id, p_worker: w.id, p_received: it.received, p_rate: rate, p_late: late,
+      p_sky_day: skyDay, p_by: isUuid(actor?.user_id) ? actor.user_id : null, p_dry_run: dry,
+    });
+    if (error) { results.push({ ref: it.ref, received: it.received, ok: false, message: `Gagal: ${String(error.message).slice(0, 120)}` }); continue; }
+    const okRow = !!data?.ok && data?.code !== "no_change";
+    results.push({
+      ref: it.ref,
+      order_id: id,
+      received: it.received,
+      ok: okRow,
+      skipped: !okRow,
+      sent_before: data?.sent ?? h.sent,
+      qty: data?.qty ?? h.qty,
+      diff: data?.diff ?? 0,
+      new_status: data?.new_status || data?.queue_status || h.queue_status,
+      kind: data?.diff > 0 ? "backfill" : data?.diff < 0 ? "over_log" : "status",
+      unlogged: data?.unlogged || 0,
+      message: okRow ? undefined : SET_RECEIVED_MSG[data?.code] || "Ditolak",
+    });
+    if (okRow && !dry) {
+      await audit(actor, "heart_admin", "heart_set_received", id, { sent: data.sent, queue_status: data.queue_status }, { sent: data.received, queue_status: data.new_status, diff: data.diff, worker: w.name });
+      if (data.new_status === "done" && data.queue_status !== "done") await finishOrder(id, actor, "heart_admin");
+      if (data.queue_status === "done" && data.new_status !== "done") await supabase.from("orders").update({ status: "fulfilling", fulfilled_at: null }).eq("id", id).eq("status", "done");
+    }
   }
   const n = results.filter((r) => r.ok).length;
-  await audit(actor, "heart_admin", "heart_bulk_received", null, { order_ids: ids }, { ok: n, total });
-  return ok(`Bulk received: ${n}/${ids.length} order, ${total} heart`, { results, total });
+  const label = dry ? "Pratinjau" : "Set received";
+  return ok(`${label}: ${n} order berubah, ${results.length - n} dilewati`, { dry_run: dry, worker: w.name, results });
 }
 
 // Hapus worker permanen (RPC atomik heart_worker_delete). PIN dicek di web;
@@ -1182,6 +1249,6 @@ export const HEART_ADMIN_ACTIONS = {
   heart_blacklist_add: (p, a) => blacklistAdd(p, a),
   heart_blacklist_remove: (p, a) => blacklistRemove(p, a),
   heart_price_set: (p, a) => priceSet(p, a),
-  heart_bulk_received: (p, a) => bulkReceived(p, a),
+  heart_bulk_set_received: (p, a) => bulkSetReceived(p, a),
   heart_worker_delete: (p, a) => workerDelete(p, a),
 };

@@ -31,7 +31,7 @@ function cleanParams(p) {
   const out = {};
   for (const [k, v] of Object.entries(p).slice(0, 40)) {
     if (!/^[a-z_0-9]{1,40}$/.test(k)) continue;
-    if (typeof v === "string") out[k] = v.slice(0, k === "order_ids" ? 2000 : 300);
+    if (typeof v === "string") out[k] = v.slice(0, k === "items" ? 4000 : 300);
     else if (typeof v === "number" || typeof v === "boolean" || v === null) out[k] = v;
     else if (k === "targets" && v && typeof v === "object") {
       out.targets = {};

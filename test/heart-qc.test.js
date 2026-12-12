@@ -53,13 +53,58 @@ test("heart_worker_delete: hanya worker nonaktif tanpa riwayat", { skip }, async
   assert.equal((await one(db, `select count(*)::int n from public.heart_error_logs`)).n, 1);
 });
 
-test("aksi QC terdaftar + parseOrderIds", async () => {
+test("heart_set_received: over-log, backfill, over_qty, worker salah, dry run", { skip }, async () => {
+  const db = new PGlite();
+  await db.exec(STUB);
+  await db.exec(fs.readFileSync(MIG, "utf8"));
+  await db.exec(fs.readFileSync(MIG3, "utf8"));
+  const W = U(1), W2 = U(2), O1 = U(11), O2 = U(12), O3 = U(13);
+  await db.exec(`
+    insert into public.heart_workers (id, name) values ('${W}','John'), ('${W2}','Sasa');
+    insert into public.orders (id, order_code, status) values ('${O1}','HRT-1','done'), ('${O2}','HRT-2','fulfilling'), ('${O3}','HRT-3','fulfilling');
+    insert into public.heart_orders (order_id, product_type, qty, worker_id, worker_rate_snap, queue_status, daily_limit)
+      values ('${O1}','instant',100,'${W}',14000,'running',null), ('${O2}','reguler',150,'${W}',7000,'running',25), ('${O3}','instant',100,'${W2}',14000,'running',null);
+  `);
+  const rec = (o, w, n) => one(db, `select public.heart_record_delivery($1,$2,$3,${"$"}4,false,'2026-12-12',null,null) r`, [o, w, n, 14000]);
+  await rec(O1, W, 60); await rec(O1, W, 40); // tercatat 100, done
+  const set = async (o, w, n, dry = false, rate = 14000) => (await one(db, `select public.heart_set_received($1,$2,$3,$4,false,'2026-12-13',null,$5) r`, [o, w, n, rate, dry])).r;
+  // dry run tidak menulis
+  const pv = await set(O1, W, 70, true);
+  assert.deepEqual([pv.ok, pv.diff, pv.new_status], [true, -30, "running"]);
+  assert.equal((await one(db, `select sent from public.heart_orders where order_id=$1`, [O1])).sent, 100);
+  // over-log 100 → 70: adjust −30 pada kiriman terbaru (40), upah −4200, kembali running
+  const a = await set(O1, W, 70);
+  assert.deepEqual([a.ok, a.diff, a.new_status, a.unlogged], [true, -30, "running", 0]);
+  const adj = await one(db, `select amount, reason, wage_idr::numeric w from public.heart_deliveries where order_id=$1 and status='adjust'`, [O1]);
+  assert.deepEqual([adj.amount, adj.reason, Number(adj.w)], [-30, "Adjustment - Over-log (customer report)", -4200]);
+  // over-log lebih besar dari satu baris: 70 → 5 menyebar ke dua kiriman
+  const b = await set(O1, W, 5);
+  assert.equal(b.diff, -65);
+  assert.equal((await one(db, `select coalesce(sum(amount),0)::int s from public.heart_deliveries where order_id=$1`, [O1])).s, 5);
+  // backfill 5 → 100: kiriman +95 atas nama worker, done
+  const c = await set(O1, W, 100);
+  assert.deepEqual([c.diff, c.new_status], [95, "done"]);
+  const bf = await one(db, `select amount, reason, worker_id from public.heart_deliveries where order_id=$1 and reason like 'Backfill%'`, [O1]);
+  assert.deepEqual([bf.amount, bf.reason, bf.worker_id], [95, "Backfill - Admin recorded missing delivery", W]);
+  // over qty dilewati, worker salah ditolak, sama → no_change
+  assert.equal((await set(O1, W, 101)).code, "over_qty");
+  assert.equal((await set(O3, W, 50)).code, "not_yours");
+  assert.equal((await set(O1, W, 100)).code, "no_change");
+  // reguler: backfill di hari Sky yang sama dengan kiriman harian tetap boleh
+  await one(db, `select public.heart_record_delivery($1,$2,25,7000,false,'2026-12-13',null,null) r`, [O2, W]);
+  const d = await set(O2, W, 50, false, 7000);
+  assert.deepEqual([d.ok, d.diff, d.new_status], [true, 25, "running"]);
+});
+
+test("aksi QC terdaftar + parseReceivedItems", async () => {
   const A = await import("../src/heart/actions.js");
-  assert.equal(typeof A.HEART_ADMIN_ACTIONS.heart_bulk_received, "function");
+  assert.equal(typeof A.HEART_ADMIN_ACTIONS.heart_bulk_set_received, "function");
   assert.equal(typeof A.HEART_ADMIN_ACTIONS.heart_worker_delete, "function");
-  const id = U(5);
-  assert.deepEqual(A.parseOrderIds(`${id}, ${id.toUpperCase()} bukan-uuid`), [id]);
-  assert.deepEqual(A.parseOrderIds(""), []);
+  assert.equal(A.HEART_ADMIN_ACTIONS.heart_bulk_received, undefined);
+  const r = A.parseReceivedItems("SKY-ABC123 100\nREC0042: 25\n#HRT-9=0\n\nrusak");
+  assert.deepEqual(r.items, [{ ref: "SKY-ABC123", received: 100 }, { ref: "REC0042", received: 25 }, { ref: "HRT-9", received: 0 }]);
+  assert.equal(r.errors.length, 1);
+  assert.equal(A.parseReceivedItems("A1B 5\na1b 6").errors.length, 1); // dobel
 });
 
 test("logHeartError tidak pernah melempar", async () => {
