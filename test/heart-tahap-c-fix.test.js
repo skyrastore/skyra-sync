@@ -87,26 +87,25 @@ test("migrasi 2026121305: kunci verifikasi 10 gagal/1 jam global, reset saat suk
   assert.equal(col.n, 0);
 });
 
-test("migrasi 2026121305: throttle email (cooldown & batas harian) + tautan order via email terverifikasi", { skip }, async () => {
+test("migrasi 2026121305: tanpa throttle email; tautan order hanya akun Google terverifikasi", { skip }, async () => {
   const db = new PGlite();
   await db.exec(STUB);
   for (const f of MIGS) await db.exec(fs.readFileSync(f, "utf8"));
-  const key = "a".repeat(64);
-  const take = async (cd = 900, max = 3) => (await one(db, "select public.heart_email_throttle_take($1,$2,$3) as ok", [key, cd, max])).ok;
-  assert.equal(await take(), true);
-  assert.equal(await take(), false); // cooldown
-  assert.equal(await take(0, 3), true);
-  assert.equal(await take(0, 3), true);
-  assert.equal(await take(0, 3), false); // 3/hari
-  assert.equal((await one(db, "select public.heart_email_throttle_take('short',0,3) as ok")).ok, false);
+  assert.equal((await one(db, "select to_regclass('public.heart_email_throttle') as t")).t, null);
+  assert.equal((await one(db, "select count(*)::int n from pg_proc where proname='heart_email_throttle_take'")).n, 0);
 
-  await db.query("insert into auth.users (id, email, email_confirmed_at) values ($1,'Buyer@Mail.com',now()), ($2,'other@mail.com',null)", [U(10), U(11)]);
+  await db.query(`insert into auth.users (id, email, email_confirmed_at, raw_app_meta_data) values
+    ($1,'Buyer@Mail.com',now(),'{"provider":"google","providers":["google"]}'),
+    ($2,'other@mail.com',null,'{"provider":"google"}'),
+    ($3,'buyer@mail.com',now(),'{"provider":"email","providers":["email"]}')`, [U(10), U(11), U(13)]);
   await db.query(`insert into public.orders (id, order_code, game_slug, status, email, user_id) values
     ($1,'A','heart-sky-service','done',' buyer@mail.com',null),
     ($2,'B','heart-sky-service','done','BUYER@MAIL.COM',null),
     ($3,'C','mlbb','done','buyer@mail.com',null),
     ($4,'D','heart-sky-service','done','buyer@mail.com',$5),
     ($6,'E','heart-sky-service','done','other@mail.com',null)`, [U(1), U(2), U(3), U(4), U(12), U(5)]);
+  // Email terverifikasi tapi bukan Google → tidak menautkan.
+  assert.equal((await one(db, "select public.heart_link_orders($1) as n", [U(13)])).n, 0);
   assert.equal((await one(db, "select public.heart_link_orders($1) as n", [U(10)])).n, 2);
   assert.equal((await one(db, "select public.heart_link_orders($1) as n", [U(10)])).n, 0); // idempoten
   const rows = (await db.query("select order_code, user_id from public.orders order by order_code")).rows;
