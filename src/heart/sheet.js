@@ -1,0 +1,115 @@
+// ═══════════════════════════════════════════════════════════
+// Heart Tahap D — pembukuan order Heart WEB → LPH tab "HEART WEB".
+//
+// Kolom A–J identik dengan tab HEART lama (IMPORTRANGE MASTER_ORDERS), supaya
+// RINGKASAN cukup menjumlah HEART!J + 'HEART WEB'!J per tanggal:
+//   A TANGGAL (tanggal bayar WIB) · B KODE ORDER · C NAMA · D PRODUK · E QTY
+//   (heart; Event = jumlah hari, sama seperti lama) · F BAYAR · G HARGA ·
+//   H DITERIMA · I MODAL · J LABA · K STATUS · L WORKER · M DIPERBARUI
+// Aturan (sama dengan tab HEART lama / ADDENDUM #7):
+//   DITERIMA: QRIS GoPay ≤ Rp100.000 → harga; > Rp100.000 → harga − ceil(0,7%);
+//             PayPal → USD paket × 17.000; Wise / Saldo → harga.
+//   MODAL = qty heart × upah snapshot / 100 (snapshot Rp/100 heart saat assign).
+//   LABA = DITERIMA − MODAL. Batal / refund → DITERIMA, MODAL, LABA = 0.
+//   Belum ada worker → MODAL & LABA kosong (terisi saat di-assign).
+// Order hasil migrasi (legacy_record_id terisi) TIDAK ditulis — sudah ada di tab
+// HEART lama (hindari laba dobel).
+// Sinkron = upsert per KODE ORDER (kolom B) lewat Apps Script action
+// "upsert_heart_orders". Idempoten; tidak pernah menggeser/menghapus baris.
+// ═══════════════════════════════════════════════════════════
+
+import { WIB_OFFSET_MS } from "./logic.js";
+
+export const PAYPAL_RATE_IDR = 17000;
+const QRIS_GOPAY_FEE_PCT = Number(process.env.QRIS_GOPAY_FEE_PCT) || 0.007;
+const QRIS_GOPAY_FEE_TIER_IDR = Number(process.env.QRIS_GOPAY_FEE_TIER_IDR) || 100000;
+const COUNTED = ["paid", "fulfilling", "done"];
+
+const LABEL = { instant: "Heart Instant", special: "Heart Special", reguler: "Heart Reguler", event: "Heart Event" };
+const BAYAR = { qris_gopay: "QRIS", paypal: "PayPal", wise: "Wise", wallet: "Saldo" };
+const STATUS = { paid: "dibayar", fulfilling: "diproses", done: "selesai", cancelled: "batal", expired: "kedaluwarsa", failed: "gagal", refunded: "refund", pending_payment: "belum bayar" };
+
+function wibDate(iso) {
+  const d = new Date(new Date(iso).getTime() + WIB_OFFSET_MS);
+  return d.toISOString().slice(0, 10); // yyyy-mm-dd (Apps Script mengubah ke tanggal sheet)
+}
+
+/** Satu baris HEART WEB dari orders + heart_orders (+ nama worker). null = tidak dibukukan. */
+export function heartSheetRow(order, h, workerName = null) {
+  if (!order || !h || h.legacy_record_id || !order.paid_at) return null;
+  const total = Math.round(Number(order.total_idr) || 0);
+  const method = String(order.payment_method || "").toLowerCase();
+  const refunded = !!order.refunded_at || order.status === "refunded";
+  const counted = COUNTED.includes(order.status) && !refunded;
+  let diterima = total;
+  if (method === "qris_gopay") diterima = total > QRIS_GOPAY_FEE_TIER_IDR ? total - Math.ceil(total * QRIS_GOPAY_FEE_PCT) : total;
+  else if (method === "paypal") {
+    const usd = Number(h.price_usd ?? order.payment_meta?.usd_total);
+    diterima = Number.isFinite(usd) && usd > 0 ? Math.round(usd * PAYPAL_RATE_IDR) : total;
+  }
+  const snap = h.worker_rate_snap == null ? null : Number(h.worker_rate_snap);
+  const modal = snap == null || !Number.isFinite(snap) ? null : Math.round(((Number(h.qty) || 0) * snap) / 100);
+  return {
+    tanggal: wibDate(order.paid_at),
+    kode: order.order_code,
+    nama: h.customer_name || order.custom_data?.buyer_name || "",
+    produk: LABEL[h.product_type] || order.product_name || "",
+    qty: h.product_type === "event" ? Number(h.event_days) || 0 : Number(h.qty) || 0,
+    bayar: BAYAR[method] || method || "",
+    harga: total,
+    diterima: counted ? diterima : 0,
+    modal: counted ? modal : 0,
+    laba: counted ? (modal == null ? null : diterima - modal) : 0,
+    status: refunded ? "refund" : STATUS[order.status] || order.status,
+    worker: workerName || "",
+    diperbarui: new Date().toISOString(),
+  };
+}
+
+function gatewayIsProduction(env = process.env) {
+  const doku = (env.DOKU_ENV || "sandbox").toLowerCase() === "production";
+  const ipaymu = (env.IPAYMU_ENV || "sandbox").toLowerCase() === "production";
+  return doku || ipaymu;
+}
+
+/**
+ * Kirim ulang semua order Heart web yang masih bisa berubah (belum selesai/batal) atau
+ * berubah dalam `windowDays` hari terakhir. Dipanggil cron (lihat cron.js).
+ */
+export async function syncHeartSheet({ windowDays = 45, supabase, fetchImpl = fetch, env = process.env } = {}) {
+  const url = env.APPS_SCRIPT_URL;
+  const key = env.APPS_SCRIPT_SECRET;
+  if (!url || !key) return { message: "APPS_SCRIPT belum di-set", pushed: 0 };
+  if (!gatewayIsProduction(env) && env.HEART_SHEET_FORCE !== "true") return { message: "sandbox — dilewati", pushed: 0 };
+  if (!supabase) ({ supabase } = await import("../supabase.js"));
+  const since = new Date(Date.now() - windowDays * 864e5).toISOString();
+  const { data: orders, error } = await supabase
+    .from("orders")
+    .select("id, order_code, status, paid_at, total_idr, payment_method, payment_meta, refunded_at, product_name, custom_data, updated_at")
+    .eq("game_slug", "heart-sky-service")
+    .not("paid_at", "is", null)
+    .or(`updated_at.gte.${since},status.in.(paid,fulfilling)`)
+    .order("paid_at", { ascending: true })
+    .limit(2000);
+  if (error) throw new Error(`HEART WEB: ${error.message}`);
+  if (!orders?.length) return { message: "tidak ada order", pushed: 0 };
+  const ids = orders.map((o) => o.id);
+  const hs = [];
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error: e2 } = await supabase
+      .from("heart_orders")
+      .select("order_id, legacy_record_id, product_type, qty, event_days, customer_name, worker_id, worker_rate_snap, price_usd")
+      .in("order_id", ids.slice(i, i + 200));
+    if (e2) throw new Error(`HEART WEB: ${e2.message}`);
+    hs.push(...(data || []));
+  }
+  const { data: ws } = await supabase.from("heart_workers").select("id, name");
+  const wName = Object.fromEntries((ws || []).map((w) => [w.id, w.name]));
+  const byId = Object.fromEntries(hs.map((h) => [h.order_id, h]));
+  const rows = orders.map((o) => heartSheetRow(o, byId[o.id], wName[byId[o.id]?.worker_id])).filter(Boolean);
+  if (!rows.length) return { message: "tidak ada baris web", pushed: 0 };
+  const res = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "upsert_heart_orders", key, rows }), redirect: "follow" });
+  const data = await res.json();
+  if (data.error) throw new Error(`HEART WEB Apps Script: ${data.error}`);
+  return { message: `HEART WEB: ${rows.length} baris (baru ${data.inserted ?? "?"}, ubah ${data.updated ?? "?"})`, pushed: rows.length, ...data };
+}

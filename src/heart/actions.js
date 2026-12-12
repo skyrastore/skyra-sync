@@ -338,7 +338,9 @@ export async function checkConsistency() {
   }
   const issues = [];
   for (const h of all) {
-    const list = L.consistencyIssues(h, h.source === "migrated" ? null : sums[h.order_id] || 0, workers[h.worker_id]?.status);
+    // Order hasil migrasi Tahap D: Σkiriman lama tidak selalu = sent lama → pakai sent_offset.
+    const off = Number(h.legacy_raw?.sent_offset) || 0;
+    const list = L.consistencyIssues(h, h.source === "migrated" ? null : (sums[h.order_id] || 0) + off, workers[h.worker_id]?.status);
     if (list.length) issues.push({ order_id: h.order_id, legacy: h.legacy_record_id, issues: list });
   }
   if (issues.length) {

@@ -5,3 +5,7 @@ node_modules/
 *.log
 .DS_Store
 backups/
+
+# Tahap D: snapshot & laporan migrasi Heart berisi data pembeli — jangan pernah di-commit
+heart-snapshot*/
+*.heart-report.json

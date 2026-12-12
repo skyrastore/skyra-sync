@@ -2019,6 +2019,10 @@ async function handleCommand(msg) {
       .from("orders")
       .select("*")
       .in("status", ["pending_payment", "paid", "fulfilling", "failed"])
+      // Heart yang sudah dibayar (kiriman harian berminggu-minggu, termasuk 28 order lama
+      // hasil migrasi) dikelola di menu Heart / bot Heart — tidak memenuhi /pending.
+      // Heart yang belum dibayar tetap tampil (tombol "Udah Bayar").
+      .or("supplier.neq.heart,status.eq.pending_payment")
       .order("created_at", { ascending: false })
       .limit(10);
     if (!data?.length) {

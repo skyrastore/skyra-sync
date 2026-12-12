@@ -4,7 +4,7 @@
 //   router 5 mnt · release pre-order 5 mnt · expire tiap jam ·
 //   konsistensi 12 jam · payroll bulanan tgl 1–7 tiap jam (:05; jalan sekali,
 //   gagal → kunci dilepas → diulang jam berikutnya) · pengingat 15:05 ·
-//   backup Minggu 03:00.
+//   backup Minggu 03:00 · LPH HEART WEB tiap 15 menit.
 // Notif gaji & pengingat harian dijaga heart_cron_runs (job, periode) →
 // tidak dobel walau restart / 2 instance.
 //
@@ -40,6 +40,10 @@ export async function startHeartCron() {
   cron.schedule("13 */12 * * *", run("konsistensi", () => A.checkConsistency()), tz);
   cron.schedule("5 * 1-7 * *", run("payroll", () => A.monthlyPayroll()), tz);
   cron.schedule("0 3 * * 0", run("backup", async () => (await import("./backup.js")).backupHeart()), tz);
+  // Pembukuan LPH tab HEART WEB (Tahap D). HEART_SHEET_SYNC=false untuk mematikan.
+  if (process.env.HEART_SHEET_SYNC !== "false") {
+    cron.schedule("*/15 * * * *", run("heart-web-sheet", async () => (await import("./sheet.js")).syncHeartSheet()), tz);
+  }
   const st = await A.getSettings().catch(() => ({ resetHour: 15 }));
   cron.schedule(`5 ${st.resetHour ?? 15} * * *`, run("pengingat", () => A.dailyReminder()), tz);
   console.log("💗 Heart: cron aktif");
