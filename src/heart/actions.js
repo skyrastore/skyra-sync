@@ -162,6 +162,18 @@ export async function resolveWorker(userId) {
   return { worker: w };
 }
 
+// Mode lihat admin: pemanggil harus administrator (cek ulang di VPS); worker
+// dimuat berdasarkan id, status apa pun (admin boleh melihat panel worker
+// nonaktif/resign). Hanya aksi baca yang sampai ke sini (dicek di api.js).
+export async function resolveViewAsWorker(adminUserId, workerId) {
+  if (!isUuid(adminUserId) || !isUuid(workerId)) return { error: refuse("unauthorized", 403) };
+  const { data: role } = await supabase.from("user_roles").select("role").eq("user_id", adminUserId).eq("role", "administrator").maybeSingle();
+  if (!role) return { error: refuse("Bukan admin", 403) };
+  const { data: w } = await supabase.from("heart_workers").select("*").eq("id", workerId).maybeSingle();
+  if (!w) return { error: refuse("Worker tidak ditemukan", 404) };
+  return { worker: w };
+}
+
 // ── Selesai order ──────────────────────────────────────────
 async function finishOrder(orderId, actor, source) {
   const { data: o } = await supabase

@@ -21,3 +21,20 @@ test("checkWorkerBody menolak bentuk tidak valid", () => {
   const ok = checkWorkerBody({ action: "send_all", params: { kind: "reguler" }, actor: { user_id: U.toUpperCase(), worker_id: "x" } });
   assert.deepEqual(ok, { ok: true, userId: U });
 });
+
+test("checkWorkerBody: mode lihat admin (view_as_worker_id)", () => {
+  const W = "6f1c2b9e-1d2a-4c3b-8e4f-5a6b7c8d9e0f";
+  assert.deepEqual(checkWorkerBody({ action: "me", actor: { user_id: U, view_as_worker_id: W.toUpperCase() } }), { ok: true, userId: U, viewAsWorkerId: W });
+  assert.equal(checkWorkerBody({ action: "me", actor: { user_id: U, view_as_worker_id: "abc" } }).status, 400);
+  assert.equal(checkWorkerBody({ action: "me", actor: { user_id: U, view_as_worker_id: 7 } }).status, 400);
+});
+
+test("mode lihat: hanya aksi baca yang boleh (daftar baca tanpa aksi tulis)", async () => {
+  const { HEART_WORKER_READ_ACTIONS, HEART_WORKER_ACTIONS } = await import("../src/heart/actions.js");
+  for (const w of ["send_hearts", "send_today", "send_all", "mark_bot_added", "toggle_pause", "set_status", "adjust_delivery", "set_note", "update_daily_limit", "set_product_status"]) {
+    assert.ok(HEART_WORKER_ACTIONS[w], `aksi ${w} ada`);
+    assert.equal(HEART_WORKER_READ_ACTIONS.has(w), false, `${w} bukan aksi baca`);
+  }
+  const src = (await import("node:fs")).readFileSync(new URL("../src/heart/api.js", import.meta.url), "utf8");
+  assert.match(src, /viewAsWorkerId && !HEART_WORKER_READ_ACTIONS\.has\(action\)[\s\S]{0,80}403/);
+});

@@ -73,6 +73,12 @@ export function checkWorkerBody(body) {
   const a = body.actor;
   if (!a || typeof a !== "object" || Array.isArray(a)) return { ok: false, status: 401, message: "unauthorized" };
   if (typeof a.user_id !== "string" || !UUID_RE.test(a.user_id)) return { ok: false, status: 401, message: "unauthorized" };
+  // Mode lihat admin ("Buka panel" dari admin panel): web sudah memverifikasi
+  // role administrator; VPS memeriksa ulang dan hanya mengizinkan aksi baca.
+  if (a.view_as_worker_id != null) {
+    if (typeof a.view_as_worker_id !== "string" || !UUID_RE.test(a.view_as_worker_id)) return { ok: false, status: 400, message: "view_as tidak valid" };
+    return { ok: true, userId: a.user_id.toLowerCase(), viewAsWorkerId: a.view_as_worker_id.toLowerCase() };
+  }
   return { ok: true, userId: a.user_id.toLowerCase() };
 }
 
@@ -95,18 +101,25 @@ export async function handleWorkerAction(req, res, { readBody, respond }) {
   if (!shape.ok) return respond(res, shape.status, { ok: false, message: shape.message });
   const userId = shape.userId;
   const action = String(body?.action || "");
-  const { HEART_WORKER_ACTIONS, HEART_WORKER_READ_ACTIONS, resolveWorker } = await import("./actions.js");
+  const { HEART_WORKER_ACTIONS, HEART_WORKER_READ_ACTIONS, resolveWorker, resolveViewAsWorker } = await import("./actions.js");
   const fn = Object.prototype.hasOwnProperty.call(HEART_WORKER_ACTIONS, action) ? HEART_WORKER_ACTIONS[action] : null;
   if (!fn) return respond(res, 400, { ok: false, message: "action tidak dikenal" });
   const params = cleanParams(body?.params);
   if (params.order_id && !UUID_RE.test(params.order_id)) return respond(res, 400, { ok: false, message: "order_id tidak valid" });
+  if (shape.viewAsWorkerId && !HEART_WORKER_READ_ACTIONS.has(action)) {
+    return respond(res, 403, { ok: false, message: "Mode lihat: aksi ini tidak diizinkan." });
+  }
   try {
-    const { worker, error } = await resolveWorker(userId); // cek ulang tiap request (addendum #4)
+    const { worker, error } = shape.viewAsWorkerId
+      ? await resolveViewAsWorker(userId, shape.viewAsWorkerId)
+      : await resolveWorker(userId); // cek ulang tiap request (addendum #4)
     if (error) {
       const { status, ...rest } = error;
       return respond(res, status, rest);
     }
-    const actor = { user_id: userId, label: `worker:${worker.name}` };
+    const actor = shape.viewAsWorkerId
+      ? { user_id: userId, label: `admin-view:${worker.name}` }
+      : { user_id: userId, label: `worker:${worker.name}` };
     const { status = 200, ...rest } = (await fn(worker, params, actor)) || {};
     if (!HEART_WORKER_READ_ACTIONS.has(action) || status >= 400) console.log(`[worker/action] ${action} by ${worker.name} → ${status} ${rest.message || ""}`);
     return respond(res, status, rest);
