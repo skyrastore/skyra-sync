@@ -70,7 +70,7 @@ async function audit(actor, source, action, orderId, before, after) {
 }
 
 // ── Loader ─────────────────────────────────────────────────
-const ORDER_COLS = "id, order_code, status, phone, email, product_id, product_name, product_price_idr, subtotal_idr, total_idr, custom_data, created_at, paid_at";
+const ORDER_COLS = "id, order_code, status, phone, email, product_id, product_name, product_price_idr, subtotal_idr, total_idr, admin_fee_idr, voucher_discount_idr, payment_meta, custom_data, created_at, paid_at";
 async function loadOrder(id) {
   const { data } = await supabase.from("orders").select(ORDER_COLS).eq("id", id).maybeSingle();
   return data || null;
@@ -610,8 +610,8 @@ async function refundFull(p, actor) {
     .select("order_id")
     .maybeSingle();
   if (!upd) return refuse("Status berubah, muat ulang.");
-  const { ORDER_ACTIONS } = await import("../order-actions.js");
-  const r = await ORDER_ACTIONS.refund_do(h.order_id, mode, actor);
+  const { refundDoCore } = await import("../order-actions.js");
+  const r = await refundDoCore(h.order_id, mode, actor);
   if (!r?.ok) {
     await supabase.from("heart_orders").update({ queue_status: h.queue_status, complaint: h.complaint, worker_id: h.worker_id }).eq("order_id", h.order_id);
     return refuse(r?.message || "Refund gagal");
@@ -628,8 +628,8 @@ async function refundPartial(p, actor) {
   if (!h) return refuse("Order tidak ditemukan", 404);
   if (h.complaint === "refund") return refuse("Sudah refund penuh.");
   const order = await loadOrder(h.order_id);
-  const price = Number(order?.subtotal_idr ?? order?.product_price_idr ?? 0);
-  const origPrice = price; // harga asli order (qty awal = qty + refund_heart)
+  // Nominal yang benar-benar dibayar (setelah voucher/diskon, tanpa kode unik QRIS).
+  const origPrice = L.paidBaseIdr(order);
   const r = L.partialRefund({ qty: h.qty, sent: h.sent, priceIdr: origPrice, heart: p.heart, refundedHeart: h.refund_heart, refundedIdr: h.refund_idr });
   if (!r.ok) return refuse(r.reason, 400);
   const patch = { qty: r.newQty, refund_heart: r.refundHeart, refund_idr: r.refundIdr, complaint: r.complaint };
@@ -895,7 +895,8 @@ async function cancelOrder(p, actor) {
     .select("order_id")
     .maybeSingle();
   if (!upd) return refuse("Status berubah, muat ulang.");
-  const r = await ORDER_ACTIONS.refund_do(h.order_id, mode, actor);
+  const { refundDoCore } = await import("../order-actions.js");
+  const r = await refundDoCore(h.order_id, mode, actor);
   if (!r?.ok) {
     await supabase.from("heart_orders").update({ queue_status: h.queue_status, complaint: h.complaint, worker_id: h.worker_id }).eq("order_id", h.order_id);
     return refuse(r?.message || "Refund gagal");
@@ -910,12 +911,10 @@ async function cancelOrder(p, actor) {
 }
 
 // Edit terbatas (bukan harga/qty/worker): nama, friend code, catatan, limit harian.
-const FC_RE = /^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/;
 export function parseFriendCodes(s) {
-  return String(s || "")
-    .split(/[\s,;]+/)
-    .map((x) => x.trim().toUpperCase())
-    .filter(Boolean);
+  // Pemisah antar kode: koma/titik koma/baris baru (spasi boleh di dalam kode).
+  const raw = Array.isArray(s) ? s : String(s || "").split(/[,;\n]+/);
+  return raw.map((x) => String(x).trim()).filter(Boolean).map((x) => L.normFriendCode(x) || x);
 }
 async function editOrder(p, actor) {
   const h = await loadHeart(p.order_id);
@@ -927,9 +926,9 @@ async function editOrder(p, actor) {
   if (p.worker_note !== undefined) patch.worker_note = String(p.worker_note || "").slice(0, 300) || null;
   if (p.friend_codes !== undefined) {
     const fcs = parseFriendCodes(p.friend_codes);
-    const need = h.product_type === "special" ? 3 : 1;
-    if (fcs.length !== need || !fcs.every((c) => FC_RE.test(c))) return refuse(`Friend code harus ${need} kode format XXXX-XXXX-XXXX.`, 400);
-    patch.friend_codes = fcs;
+    const chk = L.checkFriendCodes(fcs, h.product_type === "special");
+    if (!chk.ok) return refuse(chk.error, 400);
+    patch.friend_codes = chk.codes;
   }
   if (p.daily_limit !== undefined && p.daily_limit !== null && p.daily_limit !== "") {
     if (!["reguler", "event"].includes(h.product_type)) return refuse("Limit harian hanya untuk reguler/event.", 400);
@@ -1005,9 +1004,10 @@ async function settingSet(p, actor) {
 
 async function blacklistAdd(p, actor) {
   const contact = p.contact ? L.normContact(p.contact) : null;
-  const fc = p.friend_code ? String(p.friend_code).trim().toUpperCase() : null;
+  const fcN = p.friend_code ? L.normFriendCode(p.friend_code) : "";
+  if (fcN === null || fcN === L.ALREADY_FRIENDS) return refuse("Friend code format XXXX-XXXX-XXXX", 400);
+  const fc = fcN || null;
   if (!contact && !fc) return refuse("Isi kontak atau friend code", 400);
-  if (fc && !FC_RE.test(fc)) return refuse("Friend code format XXXX-XXXX-XXXX", 400);
   const { data, error } = await supabase
     .from("heart_blacklist")
     .insert({ contact, friend_code: fc, reason: p.reason ? String(p.reason).slice(0, 200) : null, created_by: isUuid(actor?.user_id) ? actor.user_id : null })

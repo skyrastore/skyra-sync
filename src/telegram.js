@@ -7,7 +7,7 @@
 // Get chat id: @userinfobot → paste TELEGRAM_CHAT_ID env
 // ═══════════════════════════════════════════════════════════
 
-import { kickHeartRouter } from "./heart/hooks.js";
+import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { invoiceLinkFor } from "./wa-invoice.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
@@ -524,7 +524,11 @@ export async function notifyPaid(order) {
   //   other manual order            → [Set Processing] [Mark DONE] [Mark FAILED]
   //   auto-fulfilled (uniplay)      → no keyboard (handled by poller)
   let keyboard;
-  if (isSkyGift && needsAdminPick) {
+  if (isHeartOrder(order)) {
+    // Heart: worker dipilih otomatis; aksi lewat menu Heart di admin panel.
+    msg = `💰 <b>PAYMENT RECEIVED</b> — Heart (worker dipilih otomatis, kelola di menu Heart)\n\n${fmtOrder(order)}`;
+    keyboard = undefined;
+  } else if (isSkyGift && needsAdminPick) {
     keyboard = {
       inline_keyboard: [
         [{ text: "🎁 Pilih Gifter", callback_data: `assign_gifter:${order.id}` }],
@@ -669,7 +673,7 @@ export async function notifyFulfilled(order, cb = null) {
 }
 
 export async function notifyFailed(order, reason, cb = null) {
-  const keyboard = {
+  const keyboard = isHeartOrder(order) ? { inline_keyboard: [] } : {
     inline_keyboard: [
       [
         { text: "🔁 Retry", callback_data: `retry:${order.id}` },
@@ -872,6 +876,16 @@ async function handleCallback(cb) {
 
   // Cache message id
   if (cb.message?.message_id && !fromList) orderMessageMap.set(orderId, cb.message.message_id);
+
+  // Order Heart diselesaikan lewat menu Heart (admin panel). Tombol umum
+  // DONE/FAILED/Retry/Proses/Refund dari kartu lama ditolak di sini.
+  if (["mark_done", "mark_failed", "retry", "set_processing", "refund_start", "refund_confirm", "refund_do", "recheck", "assign_gifter", "pick_gifter", "change_gifter", "change_gifter_do"].includes(action)) {
+    const { data: hcheck } = await supabase.from("orders").select("supplier, game_slug").eq("id", orderId).maybeSingle();
+    if (isHeartOrder(hcheck)) {
+      await answerCallback(cb.id, "Selesaikan lewat menu Heart");
+      return;
+    }
+  }
 
   if (action === "confirm_paid") {
     // Check current state first so we can give a better error
@@ -2017,7 +2031,7 @@ async function handleCommand(msg) {
             { text: "✅ Udah Bayar", callback_data: `confirm_paid:${o.id}` },
             { text: "🚫 Cancel", callback_data: `cancel:${o.id}` },
           ]]}
-        : o.status === "failed"
+        : o.status === "failed" && !isHeartOrder(o)
         ? { inline_keyboard: [[{ text: "🔁 Retry", callback_data: `retry:${o.id}` }]] }
         : undefined;
       const res = await send(fmtOrder(o), keyboard ? { reply_markup: keyboard } : {});

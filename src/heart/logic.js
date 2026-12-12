@@ -221,7 +221,9 @@ export function partialRefund({ qty, sent, priceIdr, heart, refundedHeart = 0, r
   if (!(h > 0)) return { ok: false, reason: "Jumlah heart tidak valid." };
   if (h > remaining) return { ok: false, reason: `Maks ${remaining} heart (sisa belum terkirim).` };
   const origQty = Number(qty) + Number(refundedHeart);
-  const idr = Math.round((h / origQty) * Number(priceIdr));
+  // Tidak pernah melebihi nominal yang dibayar (akumulasi refund ≤ priceIdr).
+  const cap = Math.max(0, Number(priceIdr) - Number(refundedIdr));
+  const idr = Math.min(cap, Math.round((h / origQty) * Number(priceIdr)));
   const newQty = Number(qty) - h;
   const totalHeart = Number(refundedHeart) + h;
   const totalIdr = Number(refundedIdr) + idr;
@@ -235,6 +237,18 @@ export function partialRefund({ qty, sent, priceIdr, heart, refundedHeart = 0, r
     complaint: `partial:${totalHeart}h=${totalIdr}`,
     done: Number(sent) >= newQty,
   };
+}
+
+// Nominal barang yang benar-benar dibayar pembeli: total setelah voucher/diskon
+// reorder, TANPA kode unik QRIS GoPay dan tanpa biaya admin channel.
+export function paidBaseIdr(order) {
+  if (!order) return 0;
+  const total = Number(order.total_idr ?? 0);
+  const unique = Number(order.payment_meta?.unique_code_idr ?? 0) || 0;
+  const fee = Number(order.admin_fee_idr ?? 0) || 0;
+  const base = total - unique - fee;
+  if (base > 0) return base;
+  return Number(order.subtotal_idr ?? order.product_price_idr ?? 0) || 0;
 }
 
 // ── Split (addendum #1) ────────────────────────────────────
@@ -460,4 +474,35 @@ export const LEGACY_UNPAID_CANCEL_MIN = 1440;
 export function unpaidCancelMinutes(env = process.env) {
   const n = Number(env.HEART_UNPAID_CANCEL_MIN);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+}
+
+// ── Friend code (Perbaikan QC Tahap A) ──────────────────────
+// Sama dengan lib/heart.ts di web: 12 alfanumerik dengan/tanpa strip/spasi
+// → "XXXX-XXXX-XXXX"; "already friends"/"sudah berteman" → ALREADY_FRIENDS;
+// kosong/"-" → ""; lainnya → null (tidak valid).
+export const ALREADY_FRIENDS = "ALREADY_FRIENDS";
+const FC_ALREADY_RE = /^(already\s*friends?|sudah\s*berteman|udah\s*temenan|sudah\s*temenan|udah\s*berteman)$/i;
+export function normFriendCode(s) {
+  const raw = String(s ?? "").trim();
+  if (/^[-–—.\s]*$/.test(raw)) return "";
+  if (FC_ALREADY_RE.test(raw) || raw === ALREADY_FRIENDS) return ALREADY_FRIENDS;
+  const c = raw.toUpperCase().replace(/[\s\-_.]+/g, "");
+  if (!/^[A-Z0-9]{12}$/.test(c)) return null;
+  return `${c.slice(0, 4)}-${c.slice(4, 8)}-${c.slice(8, 12)}`;
+}
+/** Validasi isian friend code (edit admin). Special: ≥1 kode valid, sisanya boleh kosong.
+ *  Non-special: 1 kode valid atau ALREADY_FRIENDS. → {ok, codes} | {ok:false, error} */
+export function checkFriendCodes(values, special) {
+  const norm = (values || []).map(normFriendCode);
+  if (norm.some((v) => v === null)) return { ok: false, error: "Friend code harus 12 huruf/angka (XXXX-XXXX-XXXX)." };
+  const codes = norm.filter((v) => v && v !== ALREADY_FRIENDS);
+  const already = norm.includes(ALREADY_FRIENDS);
+  if (new Set(codes).size !== codes.length) return { ok: false, error: "Friend code tidak boleh sama." };
+  if (special) {
+    if (codes.length < 1) return { ok: false, error: "Special butuh minimal 1 friend code valid." };
+    if (codes.length > 3) return { ok: false, error: "Special maksimal 3 friend code." };
+  } else if (codes.length + (already ? 1 : 0) !== 1) {
+    return { ok: false, error: "Isi 1 friend code atau 'already friends'." };
+  }
+  return { ok: true, codes: already ? [...codes, ALREADY_FRIENDS] : codes };
 }

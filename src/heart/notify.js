@@ -74,7 +74,9 @@ export function buildAssignMessage({ order, heart, kind = "new", qtyOverride = n
   } else {
     lines.push(`${PRODUCT_LABEL[heart.product_type] || heart.product_type} x${qty}`);
   }
-  const codes = heart.friend_codes || [];
+  const all = heart.friend_codes || [];
+  const codes = all.filter((c) => c !== "ALREADY_FRIENDS");
+  if (all.includes("ALREADY_FRIENDS")) lines.push("🤝 <b>Already friends</b> (tanpa kode — cari pakai nama Sky)");
   if (codes.length > 1) lines.push("Code:\n" + codes.map((c, i) => `${i + 1}. <code>${esc(c)}</code>`).join("\n"));
   else if (codes.length) lines.push(`Code — <code>${esc(codes[0])}</code>`);
   if (heart.customer_note) lines.push(`\n📝 Notes — <i>${esc(String(heart.customer_note).slice(0, 200))}</i>`);

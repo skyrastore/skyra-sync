@@ -15,7 +15,7 @@
 // Every successful mutation writes one admin_audit_log row (source 'panel').
 // ═══════════════════════════════════════════════════════════
 
-import { kickHeartRouter } from "./heart/hooks.js";
+import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
@@ -32,6 +32,12 @@ import {
   keepsPaymentMethodOnConfirm,
   refundBreakdown,
 } from "./telegram.js";
+
+// Order Heart diselesaikan lewat menu Heart (modul src/heart), bukan aksi
+// umum DONE/FAILED/Retry/Proses/Refund — supaya heart_orders, payroll, dan
+// pembukuan tidak tidak sinkron.
+export const HEART_ONLY_MSG = "Selesaikan lewat menu Heart";
+const refuseHeart = () => ({ status: 409, ok: false, message: HEART_ONLY_MSG });
 
 const ok = (message, order, data) => ({ status: 200, ok: true, message, order: slim(order), data });
 const refuse = (message, status = 409) => ({ status, ok: false, message });
@@ -136,6 +142,7 @@ async function cancelPending(id, _extra, actor) {
 async function retry(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (isHeartOrder(cur)) return refuseHeart();
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "paid" })
@@ -156,6 +163,7 @@ async function retry(id, _extra, actor) {
 async function setProcessing(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (isHeartOrder(cur)) return refuseHeart();
   if (cur.status === "fulfilling") return ok("Sudah diproses", cur);
   if (cur.status !== "paid") return refuse(`Status ${cur.status}, tidak bisa diproses`);
   const { data: order } = await supabase
@@ -180,6 +188,7 @@ async function setProcessing(id, _extra, actor) {
 async function markDone(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (isHeartOrder(cur)) return refuseHeart();
   if (cur.game_slug === "sky-via-gift" && !cur.custom_data?.gifter_code) {
     return refuse("Pilih gifter dulu sebelum DONE");
   }
@@ -205,6 +214,7 @@ async function markDone(id, _extra, actor) {
 async function markFailed(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (isHeartOrder(cur)) return refuseHeart();
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "failed" })
@@ -366,7 +376,14 @@ async function refundPreview(id, extra) {
 }
 
 // ── refund_do (refund_order RPC enforces the real guards) ──
+// Refund umum: order Heart wajib lewat menu Heart (yang memanggil refundDoCore).
 async function refundDo(id, extra, actor) {
+  const cur = await load(id);
+  if (cur && isHeartOrder(cur)) return refuseHeart();
+  return refundDoCore(id, extra, actor);
+}
+
+export async function refundDoCore(id, extra, actor) {
   const mode = String(extra || "");
   if (!["wallet", "manual"].includes(mode)) return refuse("Mode refund tidak valid", 400);
   const cur = await load(id);
