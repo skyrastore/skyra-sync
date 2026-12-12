@@ -2,7 +2,15 @@
 // Cron Heart (pengganti trigger Apps Script). Hanya jalan bila
 // HEART_ENABLED=true. Jadwal WIB (Asia/Jakarta):
 //   router 5 mnt · release pre-order 15 mnt · expire tiap jam ·
-//   konsistensi 12 jam · payroll bulanan tgl 1 08:00 · pengingat 15:05.
+//   konsistensi 12 jam · payroll bulanan tgl 1 08:00 · pengingat 15:05 ·
+//   backup Minggu 03:00.
+//
+// Trigger lama yang SENGAJA tidak di-port:
+//   autoCancelUnpaidOrders → expirer web utama (QRIS 60 mnt, PayPal/Wise 24 j)
+//   cleanupEmptyRows / archiveOldData / autoClearCacheHeart → tidak perlu di DB
+//     (tidak ada baris kosong; data lama tetap di tabel, query ber-index)
+//   _onEditWorkersBlacklist → validasi di route admin (workerUpdate/blacklistAdd)
+//   backupSpreadsheet → backupHeart() di bawah + backup harian Supabase
 // ═══════════════════════════════════════════════════════════
 
 import cron from "node-cron";
@@ -28,6 +36,7 @@ export async function startHeartCron() {
   cron.schedule("7 * * * *", run("expire", () => A.autoExpire({ label: "cron" })), tz);
   cron.schedule("13 */12 * * *", run("konsistensi", () => A.checkConsistency()), tz);
   cron.schedule("0 8 1 * *", run("payroll", () => A.monthlyPayroll()), tz);
+  cron.schedule("0 3 * * 0", run("backup", async () => (await import("./backup.js")).backupHeart()), tz);
   const st = await A.getSettings().catch(() => ({ resetHour: 15 }));
   cron.schedule(`5 ${st.resetHour ?? 15} * * *`, run("pengingat", () => A.dailyReminder()), tz);
   console.log("💗 Heart: cron aktif");

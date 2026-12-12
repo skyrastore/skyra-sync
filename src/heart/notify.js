@@ -48,6 +48,11 @@ export function notifyHeartOwner(html) {
   return sendHeart(process.env.HEART_TG_OWNER_CHAT_ID || "", html);
 }
 
+// Link panel worker di setiap notif (DESIGN §5: "link ke /worker").
+export function workerPanelUrl() {
+  return `${String(process.env.PUBLIC_SITE_URL || "https://skyra.id").replace(/\/$/, "")}/worker`;
+}
+
 const PRODUCT_LABEL = { instant: "Heart Instant", special: "Heart Special", reguler: "Heart Reguler", event: "Heart Event" };
 
 function fmtTimeWib(d = new Date()) {
@@ -81,6 +86,7 @@ export function buildAssignMessage({ order, heart, kind = "new", qtyOverride = n
   else if (codes.length) lines.push(`Code — <code>${esc(codes[0])}</code>`);
   if (heart.customer_note) lines.push(`\n📝 Notes — <i>${esc(String(heart.customer_note).slice(0, 200))}</i>`);
   lines.push(`\n<i>${esc(fmtTimeWib())} WIB</i>`);
+  lines.push(`🔗 Panel: ${esc(workerPanelUrl())}`);
   return lines.join("\n");
 }
 
@@ -90,5 +96,6 @@ export function buildDailyReminder(workerName, items) {
     lines.push(`• <code>${esc(it.order_code)}</code> ${esc(it.customer_name || "")} — ${it.sent}/${it.qty}, kirim ${it.daily}`);
   }
   if (items.length > 40) lines.push(`… +${items.length - 40} lagi (lihat panel)`);
+  lines.push("", `🔗 Panel: ${esc(workerPanelUrl())}`);
   return lines.join("\n");
 }

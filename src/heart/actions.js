@@ -561,6 +561,164 @@ async function adjustDelivery(worker, p, actor, source) {
   return ok(`Dikoreksi: −${data.diff} heart (${data.sent}/${data.qty})`, data);
 }
 
+// ═══ WORKER: baca data sendiri (Tahap B) ════════════════════
+// Semua query difilter worker_id = worker yang sudah diverifikasi resolveWorker.
+// Kolom dibatasi (L.workerOrderView) — tanpa harga jual/total/laba.
+async function orderMeta(ids) {
+  const out = {};
+  const uniq = [...new Set(ids.filter(Boolean))];
+  for (let i = 0; i < uniq.length; i += 200) {
+    const { data } = await supabase.from("orders").select("id, order_code, phone, email").in("id", uniq.slice(i, i + 200));
+    for (const o of data || []) out[o.id] = o;
+  }
+  return out;
+}
+function workerSelf(w) {
+  return {
+    name: w.name,
+    status: w.status,
+    work_status: w.work_status,
+    work_note: w.work_note || null,
+    open: { instant: w.open_instant, special: w.open_special, reguler: w.open_reguler, event: w.open_event },
+    limit: { instant: w.limit_instant, special: w.limit_special, reguler: w.limit_reguler },
+    telegram_linked: !!w.tg_chat_id,
+  };
+}
+async function workerMe(worker) {
+  const st = await getSettings();
+  const now = new Date();
+  return ok("me", {
+    worker: workerSelf(worker),
+    sky_day: L.skyDay(now, st.resetHour),
+    reset_hour_wib: st.resetHour,
+    next_reset_at: L.nextResetAt(now, st.resetHour).toISOString(),
+    testing: st.testing,
+    server_time: now.toISOString(),
+  });
+}
+async function workerQueue(worker) {
+  const st = await getSettings();
+  const { data, error } = await supabase
+    .from("heart_orders")
+    .select("*")
+    .eq("worker_id", worker.id)
+    .in("queue_status", L.WORKER_QUEUE_STATUSES)
+    .order("assigned_at", { ascending: true, nullsFirst: false });
+  if (error) return refuse(`Gagal memuat: ${String(error.message).slice(0, 120)}`, 500);
+  const meta = await orderMeta((data || []).map((h) => h.order_id));
+  const now = new Date();
+  const orders = (data || []).map((h) => L.workerOrderView(h, meta[h.order_id], now, st.resetHour));
+  return ok("queue", { orders, sky_day: L.skyDay(now, st.resetHour), next_reset_at: L.nextResetAt(now, st.resetHour).toISOString(), testing: st.testing });
+}
+async function ownHeart(worker, orderId) {
+  if (!isUuid(orderId)) return { error: refuse("order_id tidak valid", 400) };
+  const h = await loadHeart(orderId);
+  // Order milik worker lain / tidak ada → jawaban sama (tidak bocor keberadaan).
+  if (!h || h.worker_id !== worker.id) return { error: refuse("Order tidak ditemukan", 404) };
+  return { h };
+}
+async function workerOrderDetail(worker, p) {
+  const { h, error } = await ownHeart(worker, p.order_id);
+  if (error) return error;
+  const st = await getSettings();
+  const meta = await orderMeta([h.order_id]);
+  const { data: dels } = await supabase
+    .from("heart_deliveries")
+    .select("id, delivered_at, sky_day, amount, status, reason, late, bot_number, adjusts_id")
+    .eq("order_id", h.order_id)
+    .eq("worker_id", worker.id)
+    .order("delivered_at", { ascending: false })
+    .limit(200);
+  // Koreksi boleh berulang selama jumlah efektif (kirim + koreksinya) > 0 (sesuai RPC).
+  const adj = {};
+  for (const d of dels || []) if (d.adjusts_id) adj[d.adjusts_id] = (adj[d.adjusts_id] || 0) + Number(d.amount);
+  const deliveries = (dels || []).map((d) => {
+    const effective = d.status === "sent" ? Number(d.amount) + (adj[d.id] || 0) : null;
+    return { ...d, effective, adjustable: d.status === "sent" && effective > 0 };
+  });
+  return ok("detail", { order: L.workerOrderView(h, meta[h.order_id], new Date(), st.resetHour), deliveries });
+}
+async function workerHistory(worker, p) {
+  const limit = Math.min(Math.max(Number(p.limit) || 50, 1), 100);
+  let q = supabase
+    .from("heart_deliveries")
+    .select("id, order_id, delivered_at, sky_day, amount, status, product_type, late, wage_idr, reason")
+    .eq("worker_id", worker.id)
+    .order("id", { ascending: false })
+    .limit(limit);
+  const before = Number(p.before);
+  if (Number.isInteger(before) && before > 0) q = q.lt("id", before);
+  const { data, error } = await q;
+  if (error) return refuse(`Gagal memuat: ${String(error.message).slice(0, 120)}`, 500);
+  const meta = await orderMeta((data || []).map((d) => d.order_id));
+  const rows = (data || []).map((d) => ({
+    id: d.id,
+    order_id: d.order_id,
+    order_code: meta[d.order_id]?.order_code || String(d.order_id).slice(0, 8).toUpperCase(),
+    delivered_at: d.delivered_at,
+    sky_day: d.sky_day,
+    amount: d.amount,
+    status: d.status,
+    product_type: d.product_type,
+    late: d.late,
+    wage_idr: Math.round(Number(d.wage_idr) || 0),
+    reason: d.reason || null,
+  }));
+  return ok("history", { rows, next_before: rows.length === limit ? rows[rows.length - 1].id : null });
+}
+async function workerRatings(worker) {
+  const rows = await pageAll(() =>
+    supabase.from("heart_orders").select("order_id, product_type, qty, rating, feedback, rated_at").eq("worker_id", worker.id).not("rating", "is", null).order("rated_at", { ascending: false, nullsFirst: false }),
+  );
+  const meta = await orderMeta(rows.slice(0, 100).map((r) => r.order_id));
+  return ok("ratings", {
+    summary: L.ratingSummary(rows),
+    recent: rows.slice(0, 100).map((r) => ({ order_code: meta[r.order_id]?.order_code || String(r.order_id).slice(0, 8).toUpperCase(), product_type: r.product_type, qty: r.qty, rating: r.rating, feedback: r.feedback || null, rated_at: r.rated_at })),
+  });
+}
+// Rincian upah satu bulan: kiriman (per order) + bonus/potongan/pembayaran. Tanpa harga jual.
+async function workerPayrollDetail(worker, p) {
+  const month = /^\d{4}-\d{2}$/.test(String(p.month || "")) ? String(p.month) : L.monthKeyWib(new Date());
+  const [y, m] = month.split("-").map(Number);
+  // Batas bulan WIB → UTC.
+  const from = new Date(Date.UTC(y, m - 1, 1) - L.WIB_OFFSET_MS).toISOString();
+  const to = new Date(Date.UTC(y, m, 1) - L.WIB_OFFSET_MS).toISOString();
+  const months = await computePayroll(worker.id);
+  const summary = months.find((x) => x.monthKey === month) || null;
+  const dels = await pageAll(() =>
+    supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, status, product_type, late, wage_idr, source").eq("worker_id", worker.id).gte("delivered_at", from).lt("delivered_at", to).order("delivered_at"),
+  );
+  const meta = await orderMeta(dels.map((d) => d.order_id));
+  const byOrder = {};
+  for (const d of dels) {
+    const k = d.order_id;
+    const r = (byOrder[k] ||= { order_code: meta[k]?.order_code || String(k).slice(0, 8).toUpperCase(), product_type: d.product_type, hearts: 0, wage_idr: 0, late: 0, count: 0 });
+    r.hearts += Number(d.amount) || 0;
+    r.wage_idr += Number(d.wage_idr) || 0;
+    if (d.late) r.late += 1;
+    r.count += 1;
+  }
+  const { data: adj } = await supabase.from("heart_payroll_adjustments").select("kind, amount_idr, note, created_at").eq("worker_id", worker.id).eq("month", `${month}-01`).order("created_at");
+  return ok("payroll_detail", {
+    month,
+    summary,
+    orders: Object.values(byOrder).map((r) => ({ ...r, wage_idr: Math.round(r.wage_idr) })),
+    adjustments: (adj || []).map((a) => ({ kind: a.kind, amount_idr: Math.round(Number(a.amount_idr) || 0), note: a.note || null, created_at: a.created_at })),
+  });
+}
+// Catatan worker ke pembeli (tampil di halaman order pembeli).
+async function workerSetNote(worker, p, actor, source) {
+  const lock = workerCanAct(worker);
+  if (lock) return refuse(lock, 403);
+  const { h, error } = await ownHeart(worker, p.order_id);
+  if (error) return error;
+  const note = String(p.note ?? "").trim().slice(0, 300) || null;
+  const { data: u } = await supabase.from("heart_orders").update({ worker_note: note }).eq("order_id", h.order_id).eq("worker_id", worker.id).select("order_id").maybeSingle();
+  if (!u) return refuse("Gagal menyimpan, coba lagi.");
+  await audit(actor, source, "heart_worker_note", h.order_id, { worker_note: h.worker_note }, { worker_note: note });
+  return ok("Catatan tersimpan");
+}
+
 // ═══ WORKER ACTIONS ════════════════════════════════════════
 export const HEART_WORKER_ACTIONS = {
   send_hearts: (w, p, a) => sendHearts(w, p, a, "heart_worker"),
@@ -571,7 +729,16 @@ export const HEART_WORKER_ACTIONS = {
   set_status: (w, p, a) => setWorkStatus(w, p, a, "heart_worker"),
   adjust_delivery: (w, p, a) => adjustDelivery(w, p, a, "heart_worker"),
   my_payroll: async (w) => ok("payroll", { months: await computePayroll(w.id) }),
+  set_note: (w, p, a) => workerSetNote(w, p, a, "heart_worker"),
+  // baca (tanpa mutasi)
+  me: (w) => workerMe(w),
+  my_queue: (w) => workerQueue(w),
+  order_detail: (w, p) => workerOrderDetail(w, p),
+  my_history: (w, p) => workerHistory(w, p),
+  my_ratings: (w) => workerRatings(w),
+  my_payroll_detail: (w, p) => workerPayrollDetail(w, p),
 };
+export const HEART_WORKER_READ_ACTIONS = new Set(["me", "my_queue", "order_detail", "my_history", "my_ratings", "my_payroll", "my_payroll_detail"]);
 
 // ═══ ADMIN: reassign / split / refund ══════════════════════
 async function reassign(p, actor, { split = false } = {}) {

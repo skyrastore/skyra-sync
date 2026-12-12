@@ -506,3 +506,61 @@ export function checkFriendCodes(values, special) {
   }
   return { ok: true, codes: already ? [...codes, ALREADY_FRIENDS] : codes };
 }
+
+// ── Tampilan panel worker (Tahap B) ────────────────────────
+// Whitelist kolom yang BOLEH dilihat worker. Tidak ada harga jual, total,
+// voucher, fee, laba, upah snapshot order, atau data worker lain.
+export const WORKER_QUEUE_STATUSES = ["preorder", "running", "paused", "expired"];
+export function nextResetAt(now = new Date(), resetHourWib = 15) {
+  return new Date(skyDayStart(now, resetHourWib).getTime() + DAY_MS);
+}
+// Tugas hari ini:
+//   instant/special running → kirim (sisa)
+//   reguler/event running + bot sudah add + belum kirim hari Sky ini → kirim harian
+//   reguler/event running + bot belum add → add bot dulu
+export function workerTask(h, now = new Date(), resetHourWib = 15) {
+  const left = Math.max(0, (Number(h.qty) || 0) - (Number(h.sent) || 0));
+  if (left <= 0) return null;
+  if (h.queue_status !== "running" && !(h.queue_status === "expired" && (h.product_type === "instant" || h.product_type === "special"))) return null;
+  if (h.product_type === "instant" || h.product_type === "special") return { kind: "send", amount: left };
+  if (!h.bot_added) return { kind: "add_bot", amount: 0 };
+  if (!canSendToday(h.last_delivery_at, now, resetHourWib)) return null;
+  const amount = Math.min(Number(h.daily_limit) || 0, left);
+  return amount > 0 ? { kind: "send_today", amount } : null;
+}
+export function workerOrderView(h, order = {}, now = new Date(), resetHourWib = 15) {
+  const left = Math.max(0, (Number(h.qty) || 0) - (Number(h.sent) || 0));
+  return {
+    order_id: h.order_id,
+    order_code: order.order_code || String(h.order_id || "").slice(0, 8).toUpperCase(),
+    legacy_record_id: h.legacy_record_id || null,
+    product_type: h.product_type,
+    queue_status: h.queue_status,
+    qty: Number(h.qty) || 0,
+    sent: Number(h.sent) || 0,
+    left,
+    daily_limit: h.daily_limit ?? null,
+    event_days: h.event_days ?? null,
+    friend_codes: Array.isArray(h.friend_codes) ? h.friend_codes : [],
+    customer_name: h.customer_name || null,
+    contact: h.contact || order.phone || null,
+    email: order.email || null,
+    customer_note: h.customer_note || null,
+    worker_note: h.worker_note || null,
+    bot_added: !!h.bot_added,
+    bot_number: h.bot_number || null,
+    assigned_at: h.assigned_at || null,
+    deadline_at: h.deadline_at || null,
+    event_start: h.event_start || null,
+    event_end: h.event_end || null,
+    last_delivery_at: h.last_delivery_at || null,
+    completed_at: h.completed_at || null,
+    can_send_today: canSendToday(h.last_delivery_at, now, resetHourWib),
+    task: workerTask(h, now, resetHourWib),
+  };
+}
+export function ratingSummary(rows) {
+  const r = rows.map((x) => Number(x.rating)).filter((n) => n >= 1 && n <= 5);
+  const dist = [1, 2, 3, 4, 5].map((s) => r.filter((n) => n === s).length);
+  return { count: r.length, avg: r.length ? Math.round((r.reduce((a, b) => a + b, 0) / r.length) * 100) / 100 : null, dist };
+}

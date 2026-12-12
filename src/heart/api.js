@@ -95,7 +95,7 @@ export async function handleWorkerAction(req, res, { readBody, respond }) {
   if (!shape.ok) return respond(res, shape.status, { ok: false, message: shape.message });
   const userId = shape.userId;
   const action = String(body?.action || "");
-  const { HEART_WORKER_ACTIONS, resolveWorker } = await import("./actions.js");
+  const { HEART_WORKER_ACTIONS, HEART_WORKER_READ_ACTIONS, resolveWorker } = await import("./actions.js");
   const fn = Object.prototype.hasOwnProperty.call(HEART_WORKER_ACTIONS, action) ? HEART_WORKER_ACTIONS[action] : null;
   if (!fn) return respond(res, 400, { ok: false, message: "action tidak dikenal" });
   const params = cleanParams(body?.params);
@@ -108,7 +108,7 @@ export async function handleWorkerAction(req, res, { readBody, respond }) {
     }
     const actor = { user_id: userId, label: `worker:${worker.name}` };
     const { status = 200, ...rest } = (await fn(worker, params, actor)) || {};
-    console.log(`[worker/action] ${action} by ${worker.name} → ${status} ${rest.message || ""}`);
+    if (!HEART_WORKER_READ_ACTIONS.has(action) || status >= 400) console.log(`[worker/action] ${action} by ${worker.name} → ${status} ${rest.message || ""}`);
     return respond(res, status, rest);
   } catch (e) {
     console.error(`[worker/action] ${action} error:`, e?.message || e);
