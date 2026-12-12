@@ -316,13 +316,16 @@ function fmtOrder(o) {
     wallet: "Wallet",
     paypal: "PayPal",
     wise: "Wise / bank transfer",
+    qris_gopay: "QRIS GoPay (manual)",
     manual: "Manual (confirmed)",
   };
   const pmLabel = pmMap[o.payment_method] || o.payment_method || "(unknown)";
   const meta = o.payment_meta || {};
   const usdSuffix = o.payment_method === "paypal" && meta.usd_total
     ? ` $${Number(meta.usd_total).toFixed(2)}`
-    : "";
+    : o.payment_method === "qris_gopay" && meta.unique_code_idr
+      ? ` · kode unik +${fmtIDR(meta.unique_code_idr)}`
+      : "";
   const originalMethod = meta.method && meta.method !== o.payment_method
     ? ` <i>(awalnya ${esc(meta.method)})</i>`
     : "";
@@ -592,6 +595,14 @@ export function isInternationalPayment(order) {
   return m === "paypal" || m === "wise";
 }
 
+// Manual-confirm methods whose payment_method must survive confirm_paid
+// (instead of being rewritten to "manual"): PayPal/Wise (refund guards key
+// off it) and QRIS GoPay (sheet METODE + fee rule key off it).
+export function keepsPaymentMethodOnConfirm(order) {
+  const m = (order?.payment_method || "").toLowerCase();
+  return m === "paypal" || m === "wise" || m === "qris_gopay";
+}
+
 // Refund fee: 0.7% of total, rounded up (matches the DB default on
 // refund_order.p_fee_pct). Mirrored in the bot UI so admin sees the
 // same number the RPC will compute — bot never *sends* p_fee_pct so
@@ -606,6 +617,9 @@ export function refundBreakdown(order) {
   if (order?.payment_method === "wallet") fee = 0;
   else if (order?.payment_method === "ipaymu" && /QRIS/i.test(order?.doku_channel || ""))
     fee = Math.ceil(total * (total > 100000 ? 0.007 : 0.005));
+  // QRIS GoPay merchant: free up to Rp100k, 0.7% above (merchant-absorbed).
+  else if (order?.payment_method === "qris_gopay")
+    fee = total > 100000 ? Math.ceil(total * 0.007) : 0;
   else fee = Number(order?.admin_fee_idr || 0);
   return { fee, net: Math.max(0, total - fee) };
 }
@@ -665,8 +679,10 @@ export async function notifyFailed(order, reason, cb = null) {
   };
   const msg = `❌ <b>ORDER FAILED</b>\n\n${fmtOrder(order)}\n\n⚠️ <i>${esc(reason)}</i>`;
   const mid = pickMessageId(cb, order.id) || (await recallCardMessage(order.id));
+  // Owner 12/12/2026: Telegram only announces PAID orders. A failure
+  // updates the existing paid card in place (no new message); if there
+  // is no card, it shows up only in the admin panel ("Gagal").
   if (mid) await editMessage(mid, msg, { reply_markup: keyboard });
-  else await send(msg, { reply_markup: keyboard });
 }
 
 export async function notifyRefunded(order, refundResult, adminLabel) {
@@ -880,7 +896,7 @@ async function handleCallback(cb) {
       .update({
         status: "paid",
         paid_at: new Date().toISOString(),
-        payment_method: isInternationalPayment(existing) ? existing.payment_method : "manual",
+        payment_method: keepsPaymentMethodOnConfirm(existing) ? existing.payment_method : "manual",
       })
       .eq("id", orderId)
       .in("status", ["pending_payment", "expired"])
@@ -1605,7 +1621,7 @@ async function handleCommand(msg) {
         `/status &lt;code&gt; — detail order\n` +
         `/cek_addgift — gift yg belum di-add teman (+ tombol)\n` +
         `/cek_addon — gift yg beli add-on open friendship\n` +
-        `/confirm &lt;code&gt; — approve manual payment (PayPal/Wise) → auto-fulfill\n` +
+        `/confirm &lt;code&gt; — approve manual payment (PayPal/Wise/QRIS GoPay) → auto-fulfill\n` +
         `/refund &lt;code&gt; — refund order (done/failed), pilih mode\n` +
         `/revenue [day|week|month] — omzet\n\n` +
         `<b>💰 Supplier & Sync</b>\n` +
@@ -2078,14 +2094,20 @@ async function handleCommand(msg) {
       .maybeSingle();
     if (qErr) return await send(`❌ Query failed: ${esc(qErr.message)}`);
     if (!ord) return await send(`❌ Order <code>${esc(code)}</code> not found`);
-    if (ord.status !== "pending_payment") {
+    // QRIS GoPay: a late payer can still be confirmed after the 60-min
+    // expiry (same as the panel / confirm_paid button).
+    const okStatuses = ord.payment_method === "qris_gopay" ? ["pending_payment", "expired"] : ["pending_payment"];
+    if (!okStatuses.includes(ord.status)) {
       return await send(`⚠ Order <code>${esc(code)}</code> status = <b>${ord.status}</b>, bukan pending_payment. Skip.`);
     }
-    const { error: uErr } = await supabase
+    const { data: upd, error: uErr } = await supabase
       .from("orders")
       .update({ status: "paid", paid_at: new Date().toISOString() })
-      .eq("id", ord.id);
+      .eq("id", ord.id)
+      .in("status", okStatuses)
+      .select("id");
     if (uErr) return await send(`❌ Update failed: ${esc(uErr.message)}`);
+    if (!upd?.length) return await send(`⚠ Order <code>${esc(code)}</code> sudah berubah status. Skip.`);
     await send(
       `✅ Order <b>${esc(code)}</b> → <b>paid</b>\n` +
         `Method: ${ord.payment_method} · ${fmtIDR(ord.total_idr)}\n` +

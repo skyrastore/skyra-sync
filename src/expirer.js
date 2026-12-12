@@ -24,17 +24,21 @@ const EXPIRY_HOURS = Number(process.env.ORDER_EXPIRY_HOURS) || 24;
 // 5 min grace for a late notify, instead of holding it 24h. PayPal /
 // Wise stay on EXPIRY_HOURS because admin confirms those manually.
 const IPAYMU_EXPIRY_MINUTES = Number(process.env.IPAYMU_EXPIRY_MINUTES) || 65;
+// QRIS GoPay (manual): the buyer page counts down 60 minutes. Admin can
+// still confirm an expired QRIS GoPay order (late payer) from the panel.
+const QRIS_GOPAY_EXPIRY_MINUTES = Number(process.env.QRIS_GOPAY_EXPIRY_MINUTES) || 60;
 const POLL_SECONDS = Number(process.env.ORDER_EXPIRE_POLL_SECONDS) || 300;
 const BATCH_LIMIT = 50; // cap single-run blast to protect the sheet quota
 
 export async function expireStaleOrders() {
   const cutoff = new Date(Date.now() - EXPIRY_HOURS * 60 * 60 * 1000).toISOString();
   const ipaymuCutoff = new Date(Date.now() - IPAYMU_EXPIRY_MINUTES * 60 * 1000).toISOString();
+  const qrisCutoff = new Date(Date.now() - QRIS_GOPAY_EXPIRY_MINUTES * 60 * 1000).toISOString();
   const COLS = "id, order_code, user_id, voucher_code, voucher_discount_idr, created_at";
 
   // Fetch first so we can release vouchers + push sheet updates per row.
   // A bulk UPDATE would be faster but loses the per-row side effects.
-  const [ipRes, otherRes] = await Promise.all([
+  const [ipRes, qrisRes, otherRes] = await Promise.all([
     supabase
       .from("orders")
       .select(COLS)
@@ -46,17 +50,24 @@ export async function expireStaleOrders() {
       .from("orders")
       .select(COLS)
       .eq("status", "pending_payment")
+      .eq("payment_method", "qris_gopay")
+      .lt("created_at", qrisCutoff)
+      .limit(BATCH_LIMIT),
+    supabase
+      .from("orders")
+      .select(COLS)
+      .eq("status", "pending_payment")
       .lt("created_at", cutoff)
       .limit(BATCH_LIMIT),
   ]);
 
-  const selErr = ipRes.error || otherRes.error;
+  const selErr = ipRes.error || qrisRes.error || otherRes.error;
   if (selErr) {
     console.error("[expirer] select failed:", selErr.message);
     return { flipped: 0 };
   }
   const seen = new Set();
-  const stale = [...(ipRes.data || []), ...(otherRes.data || [])].filter((o) => {
+  const stale = [...(ipRes.data || []), ...(qrisRes.data || []), ...(otherRes.data || [])].filter((o) => {
     if (seen.has(o.id)) return false;
     seen.add(o.id);
     return true;

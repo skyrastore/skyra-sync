@@ -26,6 +26,9 @@ const ANY_GATEWAY_IS_PRODUCTION = DOKU_IS_PRODUCTION || IPAYMU_IS_PRODUCTION;
 // IPAYMU_QRIS_FEE_PCT=0.023 in env if that flips later, no code change.
 const IPAYMU_QRIS_FEE_PCT = Number(process.env.IPAYMU_QRIS_FEE_PCT) || 0.005;
 const IPAYMU_QRIS_FEE_PCT_HIGH = Number(process.env.IPAYMU_QRIS_FEE_PCT_HIGH) || 0.007;
+// QRIS GoPay merchant MDR (owner 12/12/2026): ≤ Rp100k free, above 0.7%.
+const QRIS_GOPAY_FEE_PCT = Number(process.env.QRIS_GOPAY_FEE_PCT) || 0.007;
+const QRIS_GOPAY_FEE_TIER_IDR = Number(process.env.QRIS_GOPAY_FEE_TIER_IDR) || 100000;
 const IPAYMU_QRIS_TIER_IDR = Number(process.env.IPAYMU_QRIS_TIER_IDR) || 100000;
 
 // ─────────────────────────────────────────────
@@ -369,9 +372,15 @@ export async function pushOrderToSheet(orderInput) {
   // Rp222.500 → 1.558 = 0.7%). Above Rp100k it is 0.7%.
   const qrisTotal = Number(order.total_idr) || 0;
   const qrisPct = qrisTotal > IPAYMU_QRIS_TIER_IDR ? IPAYMU_QRIS_FEE_PCT_HIGH : IPAYMU_QRIS_FEE_PCT;
+  // QRIS GoPay (manual, owner 12/12/2026): GoPay merchant MDR is free up
+  // to Rp100.000 and 0.7% above, absorbed by the merchant. total_idr
+  // already includes the unique code (it is income).
+  const isQrisGopay = (order.payment_method || "").toLowerCase() === "qris_gopay";
   const storeFeeIdr = isIpaymuQris
     ? Math.ceil(qrisTotal * qrisPct)
-    : 0;
+    : isQrisGopay
+      ? (qrisTotal > QRIS_GOPAY_FEE_TIER_IDR ? Math.ceil(qrisTotal * QRIS_GOPAY_FEE_PCT) : 0)
+      : 0;
 
   const body = {
     action: "upsert_order",
@@ -397,8 +406,10 @@ export async function pushOrderToSheet(orderInput) {
       // (joki-mlbb boost etc.) — sheet falls back to its ARRAYFORMULA
       // lookup in that case.
       cost_idr: costIdrTotal,
-      payment_method: order.payment_method || "doku",
-      payment_channel: order.payment_channel || null,
+      // Sheet METODE column = "<method> / <channel>": QRIS GoPay shows
+      // as a single readable label.
+      payment_method: isQrisGopay ? "QRIS GoPay" : (order.payment_method || "doku"),
+      payment_channel: isQrisGopay ? null : (order.payment_channel || null),
       status: order.status || "done",
       paid_at: order.paid_at || order.fulfilled_at || order.created_at,
       // Hanya untuk sky-via-gift — admin pilih gifter saat mark done via Telegram.

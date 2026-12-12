@@ -229,8 +229,15 @@ async function pollFulfillingOrders() {
   }
 }
 
+// Owner 12/12/2026: Telegram only announces PAID orders — the
+// "ORDER BARU (nunggu pembayaran)" card filled the chat with orders that
+// were never paid. Manual payments (PayPal/Wise/QRIS GoPay) are confirmed
+// from the admin panel tab "Menunggu bayar" or /confirm. Set
+// TG_NOTIFY_PENDING=true to bring the pending cards back.
+const NOTIFY_PENDING = String(process.env.TG_NOTIFY_PENDING || "").toLowerCase() === "true";
+
 async function tick() {
-  await Promise.allSettled([pollNewPendingOrders(), pollPaidOrders()]);
+  await Promise.allSettled([NOTIFY_PENDING ? pollNewPendingOrders() : Promise.resolve(), pollPaidOrders()]);
 }
 
 async function fulfillingTick() {
