@@ -856,7 +856,8 @@ async function refundFull(p, actor) {
     .update({ queue_status: "cancelled", complaint: "refund", worker_id: null })
     .eq("order_id", h.order_id)
     .eq("sent", 0)
-    .in("queue_status", ["waiting", "preorder", "running", "paused", "expired"])
+    .is("worker_id", null)
+    .in("queue_status", L.REFUNDABLE_QUEUE)
     .select("order_id")
     .maybeSingle();
   if (!upd) return refuse("Status berubah, muat ulang.");
@@ -871,33 +872,8 @@ async function refundFull(p, actor) {
   return ok("Refund penuh berhasil", r.data);
 }
 
-// Refund parsial per heart: kurangi qty, catat complaint partial:<h>h=<Rp>.
-// Dana: dicatat (refund_idr); pengembalian dana manual/dompet belum otomatis (lihat T0-REPORT).
-async function refundPartial(p, actor) {
-  const h = await loadHeart(p.order_id);
-  if (!h) return refuse("Order tidak ditemukan", 404);
-  if (h.complaint === "refund") return refuse("Sudah refund penuh.");
-  const order = await loadOrder(h.order_id);
-  // Nominal yang benar-benar dibayar (setelah voucher/diskon, tanpa kode unik QRIS).
-  const origPrice = L.paidBaseIdr(order);
-  const r = L.partialRefund({ qty: h.qty, sent: h.sent, priceIdr: origPrice, heart: p.heart, refundedHeart: h.refund_heart, refundedIdr: h.refund_idr });
-  if (!r.ok) return refuse(r.reason, 400);
-  const patch = { qty: r.newQty, refund_heart: r.refundHeart, refund_idr: r.refundIdr, complaint: r.complaint };
-  if (r.done) {
-    patch.queue_status = "done";
-    patch.completed_at = nowIso();
-  }
-  const { data: upd } = await supabase.from("heart_orders").update(patch).eq("order_id", h.order_id).eq("qty", h.qty).eq("sent", h.sent).select("order_id").maybeSingle();
-  if (!upd) return refuse("Order berubah, muat ulang.");
-  await audit(actor, "heart_admin", "heart_refund_partial", h.order_id, { qty: h.qty, refund_heart: h.refund_heart }, { qty: r.newQty, heart: r.heart, idr: r.idr });
-  if (r.done) await finishOrder(h.order_id, actor, "heart_admin");
-  // Pengembalian dana: dompet (bila pembeli punya akun & admin pilih wallet) lewat
-  // apply_wallet_tx tipe 'refund' — sekali, karena update di atas dijaga qty/sent.
-  // Selain itu: catat + instruksi transfer manual.
-  const mode = String(p.mode || "manual");
-  const money = await refundMoney(h.order_id, r.idr, mode, `Refund parsial ${r.heart} heart`, actor);
-  return ok(`Refund parsial ${r.heart} heart = Rp${r.idr.toLocaleString("id-ID")}. ${money.message}`, { ...r, refund: money });
-}
+// Refund parsial DIHAPUS (ADDENDUM #11). Data partial:<h>h=<Rp> historis tetap
+// tersimpan di complaint/refund_heart/refund_idr sebagai riwayat read-only.
 
 // ═══ PAYROLL ═══════════════════════════════════════════════
 export async function computePayroll(workerId) {
@@ -1133,32 +1109,8 @@ async function adminAsHolder(fn, p, actor) {
   return fn(w, p, actor, "heart_admin");
 }
 
-// ═══ TAHAP A: dana refund, cancel, edit terbatas, worker on/off,
+// ═══ TAHAP A: cancel, edit terbatas, worker on/off,
 //     settings, blacklist, pricelist ═══════════════════════
-async function refundMoney(orderId, idr, mode, label, actor) {
-  const { data: o } = await supabase.from("orders").select("id, order_code, user_id, phone, email").eq("id", orderId).maybeSingle();
-  const manualMsg = `Transfer manual Rp${Number(idr).toLocaleString("id-ID")} ke pembeli (WA ${o?.phone || "-"}).`;
-  if (!(Number(idr) > 0)) return { mode: "none", message: "" };
-  if (mode === "wallet" && o?.user_id) {
-    const { error } = await supabase.rpc("apply_wallet_tx", {
-      p_user_id: o.user_id,
-      p_tx_type: "refund",
-      p_amount_idr: Math.round(Number(idr)),
-      p_description: `${label} — ${o.order_code}`,
-      p_related_order_id: o.id,
-      p_midtrans_order_id: null,
-    });
-    if (!error) {
-      await audit(actor, "heart_admin", "heart_refund_wallet", orderId, null, { idr, label });
-      return { mode: "wallet", message: `Rp${Number(idr).toLocaleString("id-ID")} masuk saldo pembeli.` };
-    }
-    await audit(actor, "heart_admin", "heart_refund_wallet_fail", orderId, null, { idr, error: String(error.message).slice(0, 160) });
-    return { mode: "manual", message: `Saldo gagal (${String(error.message).slice(0, 80)}). ${manualMsg}` };
-  }
-  await audit(actor, "heart_admin", "heart_refund_manual_due", orderId, null, { idr, label, reason: mode === "wallet" ? "tamu (tanpa akun)" : "manual" });
-  return { mode: "manual", message: mode === "wallet" ? `Pembeli tanpa akun. ${manualMsg}` : manualMsg };
-}
-
 // Cancel order Heart. Belum bayar → cancel_pending web utama. Sudah bayar &
 // belum ada kiriman → batalkan antrean + refund penuh lewat refund_do (mode wajib).
 async function cancelOrder(p, actor) {
@@ -1177,7 +1129,9 @@ async function cancelOrder(p, actor) {
     await audit(actor, "heart_admin", "heart_cancel", h.order_id, { queue_status: h.queue_status, status: order.status }, { queue_status: "cancelled" });
     return ok("Order dibatalkan (belum dibayar).");
   }
-  if (Number(h.sent) > 0) return refuse("Sudah ada heart terkirim — pakai refund parsial.");
+  // Sudah dibayar → cancel = refund penuh; hanya bila belum diproses sama sekali (ADDENDUM #11).
+  const g = L.canFullRefund(h);
+  if (!g.ok) return refuse(g.reason);
   const mode = String(p.mode || "");
   if (!["wallet", "manual"].includes(mode)) return refuse("Pilih mode refund (wallet/manual).", 400);
   const { data: upd } = await supabase
@@ -1185,6 +1139,7 @@ async function cancelOrder(p, actor) {
     .update({ queue_status: "cancelled", complaint: "refund", worker_id: null })
     .eq("order_id", h.order_id)
     .eq("sent", 0)
+    .is("worker_id", null)
     .eq("queue_status", h.queue_status)
     .select("order_id")
     .maybeSingle();
@@ -1499,7 +1454,6 @@ export const HEART_ADMIN_ACTIONS = {
   heart_reassign: (p, a) => reassign(p, a),
   heart_split: (p, a) => reassign(p, a, { split: true }),
   heart_refund_full: (p, a) => refundFull(p, a),
-  heart_refund_partial: (p, a) => refundPartial(p, a),
   heart_refund_reject: (p, a) => refundReject(p, a),
   heart_adjust_delivery: (p, a) => adjustDelivery(null, p, a, "heart_admin"),
   heart_void_delivery: (p, a) => adjustDelivery(null, { ...p, actual: 0, reason: p.reason || "Void (admin)" }, a, "heart_admin"),

@@ -1,4 +1,4 @@
-// Guard Tahap A (QC): order Heart tidak ke ORDER WEB, refund parsial ≤ dibayar.
+// Guard Tahap A (QC): order Heart tidak ke ORDER WEB, refund parsial dihapus (ADDENDUM #11).
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -32,18 +32,10 @@ test("paidBaseIdr: total setelah voucher/diskon, tanpa kode unik & fee", () => {
   assert.equal(L.paidBaseIdr({ subtotal_idr: 45000, total_idr: 0 }), 45000);
 });
 
-test("refund parsial tidak pernah melebihi nominal dibayar", () => {
-  // Order 500 heart Rp120.000 tapi dibayar Rp90.000 (voucher).
-  const paid = L.paidBaseIdr({ subtotal_idr: 120000, total_idr: 90412, payment_meta: { unique_code_idr: 412 } });
-  let r = L.partialRefund({ qty: 500, sent: 0, priceIdr: paid, heart: 250 });
-  assert.equal(r.ok, true);
-  assert.equal(r.idr, 45000);
-  r = L.partialRefund({ qty: 250, sent: 0, priceIdr: paid, heart: 250, refundedHeart: 250, refundedIdr: 45000 });
-  assert.equal(r.idr, 45000);
-  assert.ok(r.refundIdr <= paid);
-  // Pembulatan tidak bisa melewati sisa yang dibayar.
-  r = L.partialRefund({ qty: 3, sent: 0, priceIdr: 100, heart: 3, refundedHeart: 0, refundedIdr: 99 });
-  assert.equal(r.idr, 1);
+test("ADDENDUM #11: refund parsial dihapus dari logic & aksi admin", async () => {
+  assert.equal(L.partialRefund, undefined);
+  const A = await import("../src/heart/actions.js");
+  assert.equal(A.HEART_ADMIN_ACTIONS.heart_refund_partial, undefined);
 });
 
 import { normFriendCode as nfc, checkFriendCodes as cfc, ALREADY_FRIENDS as AF } from "../src/heart/logic.js";

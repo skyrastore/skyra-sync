@@ -127,26 +127,17 @@ test("payroll bulanan: cap qty, adjust, bonus/potongan/bayar, migrated dilewati"
   assert.equal(L.totalOwed([dec, nov]), 12366);
 });
 
-test("refund penuh hanya bila belum diproses (port approveRefund guard)", () => {
-  assert.equal(L.canFullRefund({ product_type: "instant", sent: 0, worker_id: null }).ok, true);
+test("refund penuh hanya bila belum diproses sama sekali (ADDENDUM #11)", () => {
+  assert.equal(L.canFullRefund({ product_type: "instant", sent: 0, worker_id: null, queue_status: "waiting" }).ok, true);
+  assert.equal(L.canFullRefund({ product_type: "event", sent: 0, worker_id: null, queue_status: "preorder" }).ok, true);
   assert.equal(L.canFullRefund({ product_type: "instant", sent: 0, worker_id: "j" }).ok, false);
-  assert.equal(L.canFullRefund({ product_type: "reguler", sent: 0, worker_id: "j", bot_added: false }).ok, true);
+  // Reguler/event: punya worker (walau bot belum di-add) → TIDAK bisa refund lagi.
+  assert.equal(L.canFullRefund({ product_type: "reguler", sent: 0, worker_id: "j", bot_added: false }).ok, false);
   assert.equal(L.canFullRefund({ product_type: "reguler", sent: 0, worker_id: "j", bot_added: true }).ok, false);
-  assert.equal(L.canFullRefund({ product_type: "event", sent: 100 }).ok, false);
-});
-
-test("refund parsial per heart (PARTIAL_REFUND:<h>h=Rp<idr>)", () => {
-  // Special 500 @120.000, terkirim 200, refund 300 → Rp72.000, qty jadi 200 → selesai
-  let r = L.partialRefund({ qty: 500, sent: 200, priceIdr: 120000, heart: 300 });
-  assert.deepEqual([r.ok, r.idr, r.newQty, r.done, r.complaint], [true, 72000, 200, true, "partial:300h=72000"]);
-  // melebihi sisa ditolak
-  assert.equal(L.partialRefund({ qty: 500, sent: 200, priceIdr: 120000, heart: 301 }).ok, false);
-  assert.equal(L.partialRefund({ qty: 500, sent: 200, priceIdr: 120000, heart: 0 }).ok, false);
-  // dua kali: Reguler 1050 @105.000, sent 500 → refund 250 lalu 300 (harga dasar tetap qty awal)
-  r = L.partialRefund({ qty: 1050, sent: 500, priceIdr: 105000, heart: 250 });
-  assert.deepEqual([r.idr, r.newQty, r.done], [25000, 800, false]);
-  r = L.partialRefund({ qty: 800, sent: 500, priceIdr: 105000, heart: 300, refundedHeart: 250, refundedIdr: 25000 });
-  assert.deepEqual([r.idr, r.newQty, r.refundHeart, r.refundIdr, r.done, r.complaint], [30000, 500, 550, 55000, true, "partial:550h=55000"]);
+  assert.equal(L.canFullRefund({ product_type: "event", sent: 100, worker_id: null }).ok, false);
+  assert.equal(L.canFullRefund({ product_type: "instant", sent: 0, worker_id: null, complaint: "refund" }).ok, false);
+  assert.equal(L.canFullRefund({ product_type: "instant", sent: 0, worker_id: null, queue_status: "done" }).ok, false);
+  assert.deepEqual(L.REFUNDABLE_QUEUE, ["waiting", "preorder", "expired"]);
 });
 
 test("split (addendum #1): seluruh sisa ke worker B, A dibayar atas kirimannya", () => {

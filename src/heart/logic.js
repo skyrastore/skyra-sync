@@ -213,41 +213,19 @@ export function totalOwed(months) {
 }
 
 // ── Refund ─────────────────────────────────────────────────
-// Lama: refund penuh hanya bila belum ada worker (instant/special) / bot belum
-// di-add (reguler/event) / belum ada yang terkirim.
+// Keputusan owner 12/12 (DESIGN.md ADDENDUM #11): TIDAK ADA refund parsial.
+// Refund hanya PENUH dan hanya bila order belum diproses sama sekali:
+// belum punya worker (semua jenis produk) & belum ada heart terkirim.
 export function canFullRefund(h) {
-  if (Number(h.sent) > 0) return { ok: false, reason: "Sudah ada heart terkirim — pakai refund parsial." };
-  if ((h.product_type === "instant" || h.product_type === "special") && h.worker_id) return { ok: false, reason: "Sudah ada worker — reassign/cancel dulu." };
-  if ((h.product_type === "reguler" || h.product_type === "event") && h.bot_added) return { ok: false, reason: "Bot sudah di-add worker." };
   if (h.complaint === "refund") return { ok: false, reason: "Sudah direfund." };
+  if (Number(h.sent) > 0) return { ok: false, reason: "Sudah ada heart terkirim — tidak bisa direfund (tidak ada refund parsial)." };
+  if (h.worker_id) return { ok: false, reason: "Order sudah punya worker — tidak bisa direfund." };
+  if (["done", "cancelled"].includes(h.queue_status)) return { ok: false, reason: `Status ${h.queue_status} — tidak bisa direfund.` };
   return { ok: true };
 }
 
-// Refund parsial per heart. Format lama: PARTIAL_REFUND:<h>h=Rp<idr>, qty & harga dikurangi
-// (origQty = h + qty). Nilai = round(h / qtyAwal × harga). h ≤ sisa (qty − sent).
-export function partialRefund({ qty, sent, priceIdr, heart, refundedHeart = 0, refundedIdr = 0 }) {
-  const h = Math.floor(Number(heart));
-  const remaining = Number(qty) - Number(sent);
-  if (!(h > 0)) return { ok: false, reason: "Jumlah heart tidak valid." };
-  if (h > remaining) return { ok: false, reason: `Maks ${remaining} heart (sisa belum terkirim).` };
-  const origQty = Number(qty) + Number(refundedHeart);
-  // Tidak pernah melebihi nominal yang dibayar (akumulasi refund ≤ priceIdr).
-  const cap = Math.max(0, Number(priceIdr) - Number(refundedIdr));
-  const idr = Math.min(cap, Math.round((h / origQty) * Number(priceIdr)));
-  const newQty = Number(qty) - h;
-  const totalHeart = Number(refundedHeart) + h;
-  const totalIdr = Number(refundedIdr) + idr;
-  return {
-    ok: true,
-    heart: h,
-    idr,
-    newQty,
-    refundHeart: totalHeart,
-    refundIdr: totalIdr,
-    complaint: `partial:${totalHeart}h=${totalIdr}`,
-    done: Number(sent) >= newQty,
-  };
-}
+// Status antrean yang boleh direfund penuh (belum diproses).
+export const REFUNDABLE_QUEUE = ["waiting", "preorder", "expired"];
 
 // Nominal barang yang benar-benar dibayar pembeli: total setelah voucher/diskon
 // reorder, TANPA kode unik QRIS GoPay dan tanpa biaya admin channel.
