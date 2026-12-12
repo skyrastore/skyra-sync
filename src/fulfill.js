@@ -120,7 +120,7 @@ export async function fulfillOrder(orderId) {
 
   // Manual supplier: DON'T auto-transition to fulfilling. Keep status='paid'
   // so Telegram notifyPaid shows DONE/PROCESSING buttons for admin to action.
-  if (order.supplier === "manual" || order.supplier === "lapakgaming") {
+  if (order.supplier === "manual" || order.supplier === "lapakgaming" || order.supplier === "heart") {
     await appendLog(orderId, {
       action: "manual_queue",
       note: "Manual supplier — waiting for admin Telegram action",

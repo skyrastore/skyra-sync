@@ -5,6 +5,7 @@
 // - Interval: POLL_INTERVAL_MS (default 5000ms)
 // ═══════════════════════════════════════════════════════════
 
+import { kickHeartRouter } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { fulfillOrder, recheckUniPlayOrder } from "./fulfill.js";
 import { notifyNewOrder, notifyPaid, notifyFulfilled, notifyFailed, notifyAdmin } from "./telegram.js";
@@ -94,7 +95,7 @@ async function pollPaidOrders() {
     // sit in 'paid' for days (Sky gift preorders waiting for an event); if
     // they stayed in this query, 10+ of them would fill the limit and new
     // paid orders would never be notified or fulfilled.
-    .or("tg_paid_notified_at.is.null,supplier.not.in.(manual,lapakgaming)")
+    .or("tg_paid_notified_at.is.null,supplier.not.in.(manual,lapakgaming,heart)")
     .order("paid_at", { ascending: true })
     .limit(10);
 
@@ -107,7 +108,8 @@ async function pollPaidOrders() {
   for (const o of data) {
     if (inflight.has(o.id)) continue;
 
-    const isManual = o.supplier === "manual" || o.supplier === "lapakgaming";
+    const isHeart = o.supplier === "heart";
+    const isManual = o.supplier === "manual" || o.supplier === "lapakgaming" || isHeart;
     const alreadyNotified = !!o.tg_paid_notified_at;
 
     // Manual order already announced to admin: nothing for the poller
@@ -127,6 +129,11 @@ async function pollPaidOrders() {
           await pushOrderToSheet(fullOrder); // insert awal — nanti di-update ke done/failed
         }
 
+        if (isHeart) {
+          // Heart: dikerjakan worker lewat router Heart (idempoten), bukan fulfillOrder.
+          await kickHeartRouter(fullOrder, "poller");
+          return;
+        }
         if (isManual) {
           console.log(`Order ${o.order_code} queued for manual (admin via Telegram)`);
           return;

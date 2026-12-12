@@ -112,7 +112,8 @@ export async function pullPricelist() {
 
   for (const item of items) {
     const game_id = gameBySlug.get(item.game_slug);
-    if (!game_id) {
+    // Pricelist Heart dikelola di admin panel (heart_price_set), bukan dari sheet.
+    if (!game_id || item.game_slug === "heart-sky-service") {
       skipped++;
       continue;
     }

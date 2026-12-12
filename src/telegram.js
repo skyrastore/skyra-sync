@@ -7,6 +7,7 @@
 // Get chat id: @userinfobot → paste TELEGRAM_CHAT_ID env
 // ═══════════════════════════════════════════════════════════
 
+import { kickHeartRouter } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { invoiceLinkFor } from "./wa-invoice.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
@@ -921,6 +922,7 @@ async function handleCallback(cb) {
       }
       await notifyPaid(order);
       await pushOrderToSheet(order); // insert ke ORDER WEB
+      kickHeartRouter(order, "tg_confirm").catch(() => {});
     } else {
       await answerCallback(cb.id, `Can't confirm (current: ${existing.status})`);
     }

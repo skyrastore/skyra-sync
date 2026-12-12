@@ -641,7 +641,12 @@ async function refundPartial(p, actor) {
   if (!upd) return refuse("Order berubah, muat ulang.");
   await audit(actor, "heart_admin", "heart_refund_partial", h.order_id, { qty: h.qty, refund_heart: h.refund_heart }, { qty: r.newQty, heart: r.heart, idr: r.idr });
   if (r.done) await finishOrder(h.order_id, actor, "heart_admin");
-  return ok(`Refund parsial ${r.heart} heart = Rp${r.idr.toLocaleString("id-ID")}`, r);
+  // Pengembalian dana: dompet (bila pembeli punya akun & admin pilih wallet) lewat
+  // apply_wallet_tx tipe 'refund' — sekali, karena update di atas dijaga qty/sent.
+  // Selain itu: catat + instruksi transfer manual.
+  const mode = String(p.mode || "manual");
+  const money = await refundMoney(h.order_id, r.idr, mode, `Refund parsial ${r.heart} heart`, actor);
+  return ok(`Refund parsial ${r.heart} heart = Rp${r.idr.toLocaleString("id-ID")}. ${money.message}`, { ...r, refund: money });
 }
 
 // ═══ PAYROLL ═══════════════════════════════════════════════
@@ -834,6 +839,244 @@ async function adminAsHolder(fn, p, actor) {
   return fn(w, p, actor, "heart_admin");
 }
 
+// ═══ TAHAP A: dana refund, cancel, edit terbatas, worker on/off,
+//     settings, blacklist, pricelist ═══════════════════════
+async function refundMoney(orderId, idr, mode, label, actor) {
+  const { data: o } = await supabase.from("orders").select("id, order_code, user_id, phone, email").eq("id", orderId).maybeSingle();
+  const manualMsg = `Transfer manual Rp${Number(idr).toLocaleString("id-ID")} ke pembeli (WA ${o?.phone || "-"}).`;
+  if (!(Number(idr) > 0)) return { mode: "none", message: "" };
+  if (mode === "wallet" && o?.user_id) {
+    const { error } = await supabase.rpc("apply_wallet_tx", {
+      p_user_id: o.user_id,
+      p_tx_type: "refund",
+      p_amount_idr: Math.round(Number(idr)),
+      p_description: `${label} — ${o.order_code}`,
+      p_related_order_id: o.id,
+      p_midtrans_order_id: null,
+    });
+    if (!error) {
+      await audit(actor, "heart_admin", "heart_refund_wallet", orderId, null, { idr, label });
+      return { mode: "wallet", message: `Rp${Number(idr).toLocaleString("id-ID")} masuk saldo pembeli.` };
+    }
+    await audit(actor, "heart_admin", "heart_refund_wallet_fail", orderId, null, { idr, error: String(error.message).slice(0, 160) });
+    return { mode: "manual", message: `Saldo gagal (${String(error.message).slice(0, 80)}). ${manualMsg}` };
+  }
+  await audit(actor, "heart_admin", "heart_refund_manual_due", orderId, null, { idr, label, reason: mode === "wallet" ? "tamu (tanpa akun)" : "manual" });
+  return { mode: "manual", message: mode === "wallet" ? `Pembeli tanpa akun. ${manualMsg}` : manualMsg };
+}
+
+// Cancel order Heart. Belum bayar → cancel_pending web utama. Sudah bayar &
+// belum ada kiriman → batalkan antrean + refund penuh lewat refund_do (mode wajib).
+async function cancelOrder(p, actor) {
+  const h = await loadHeart(p.order_id);
+  if (!h) return refuse("Order tidak ditemukan", 404);
+  const order = await loadOrder(h.order_id);
+  if (!order) return refuse("Order tidak ditemukan", 404);
+  if (h.queue_status === "cancelled") return refuse("Sudah dibatalkan.");
+  const { ORDER_ACTIONS } = await import("../order-actions.js");
+  if (["pending_payment", "expired"].includes(order.status)) {
+    if (order.status === "pending_payment") {
+      const r = await ORDER_ACTIONS.cancel_pending(h.order_id, null, actor);
+      if (!r?.ok) return refuse(r?.message || "Gagal membatalkan");
+    }
+    await supabase.from("heart_orders").update({ queue_status: "cancelled" }).eq("order_id", h.order_id).neq("queue_status", "cancelled");
+    await audit(actor, "heart_admin", "heart_cancel", h.order_id, { queue_status: h.queue_status, status: order.status }, { queue_status: "cancelled" });
+    return ok("Order dibatalkan (belum dibayar).");
+  }
+  if (Number(h.sent) > 0) return refuse("Sudah ada heart terkirim — pakai refund parsial.");
+  const mode = String(p.mode || "");
+  if (!["wallet", "manual"].includes(mode)) return refuse("Pilih mode refund (wallet/manual).", 400);
+  const { data: upd } = await supabase
+    .from("heart_orders")
+    .update({ queue_status: "cancelled", complaint: "refund", worker_id: null })
+    .eq("order_id", h.order_id)
+    .eq("sent", 0)
+    .eq("queue_status", h.queue_status)
+    .select("order_id")
+    .maybeSingle();
+  if (!upd) return refuse("Status berubah, muat ulang.");
+  const r = await ORDER_ACTIONS.refund_do(h.order_id, mode, actor);
+  if (!r?.ok) {
+    await supabase.from("heart_orders").update({ queue_status: h.queue_status, complaint: h.complaint, worker_id: h.worker_id }).eq("order_id", h.order_id);
+    return refuse(r?.message || "Refund gagal");
+  }
+  await audit(actor, "heart_admin", "heart_cancel", h.order_id, { queue_status: h.queue_status, worker_id: h.worker_id }, { queue_status: "cancelled", mode });
+  await side(deleteHeartMessage(h.worker_tg_chat_id, h.worker_tg_message_id), "hapus notif");
+  if (h.worker_id) {
+    const w = await loadWorker(h.worker_id);
+    if (w?.tg_chat_id) await side(sendHeart(w.tg_chat_id, `❌ Order <code>${esc(order.order_code)}</code> dibatalkan admin. Tidak perlu dikerjakan.`), "notif batal");
+  }
+  return ok("Order dibatalkan & direfund penuh", r.data);
+}
+
+// Edit terbatas (bukan harga/qty/worker): nama, friend code, catatan, limit harian.
+const FC_RE = /^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/;
+export function parseFriendCodes(s) {
+  return String(s || "")
+    .split(/[\s,;]+/)
+    .map((x) => x.trim().toUpperCase())
+    .filter(Boolean);
+}
+async function editOrder(p, actor) {
+  const h = await loadHeart(p.order_id);
+  if (!h) return refuse("Order tidak ditemukan", 404);
+  if (["done", "cancelled"].includes(h.queue_status)) return refuse(`Status ${h.queue_status} — tidak bisa diedit.`);
+  const patch = {};
+  if (p.customer_name !== undefined) patch.customer_name = String(p.customer_name || "").trim().slice(0, 60) || null;
+  if (p.customer_note !== undefined) patch.customer_note = String(p.customer_note || "").slice(0, 300) || null;
+  if (p.worker_note !== undefined) patch.worker_note = String(p.worker_note || "").slice(0, 300) || null;
+  if (p.friend_codes !== undefined) {
+    const fcs = parseFriendCodes(p.friend_codes);
+    const need = h.product_type === "special" ? 3 : 1;
+    if (fcs.length !== need || !fcs.every((c) => FC_RE.test(c))) return refuse(`Friend code harus ${need} kode format XXXX-XXXX-XXXX.`, 400);
+    patch.friend_codes = fcs;
+  }
+  if (p.daily_limit !== undefined && p.daily_limit !== null && p.daily_limit !== "") {
+    if (!["reguler", "event"].includes(h.product_type)) return refuse("Limit harian hanya untuk reguler/event.", 400);
+    const d = Math.round(Number(p.daily_limit));
+    if (!(d > 0 && d <= 1000)) return refuse("Limit harian tidak valid.", 400);
+    patch.daily_limit = d;
+  }
+  if (!Object.keys(patch).length) return refuse("Tidak ada perubahan", 400);
+  const before = Object.fromEntries(Object.keys(patch).map((k) => [k, h[k]]));
+  const { error } = await supabase.from("heart_orders").update(patch).eq("order_id", h.order_id);
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  await audit(actor, "heart_admin", "heart_edit", h.order_id, before, patch);
+  return ok("Tersimpan");
+}
+
+// Nonaktifkan / aktifkan worker (tanpa resign). Nonaktif hanya bila tanpa order
+// aktif; resolveWorker menolak status ≠ active di setiap request.
+async function workerDisable(p, actor) {
+  const w = await loadWorker(p.worker_id);
+  if (!w) return refuse("Worker tidak ditemukan", 404);
+  const { count } = await supabase.from("heart_orders").select("order_id", { count: "exact", head: true }).eq("worker_id", w.id).in("queue_status", ["waiting", "running", "paused", "expired"]);
+  if (count) return refuse(`Masih ada ${count} order aktif — pindahkan dulu.`);
+  const { data: u } = await supabase.from("heart_workers").update({ status: "disabled" }).eq("id", w.id).eq("status", "active").select("id").maybeSingle();
+  if (!u) return refuse(`Status ${w.status} — tidak bisa dinonaktifkan.`);
+  await audit(actor, "heart_admin", "heart_worker_disable", null, { worker: w.name, status: w.status }, { status: "disabled" });
+  return ok(`${w.name} dinonaktifkan.`);
+}
+async function workerEnable(p, actor) {
+  const w = await loadWorker(p.worker_id);
+  if (!w) return refuse("Worker tidak ditemukan", 404);
+  const { data: u } = await supabase.from("heart_workers").update({ status: "active" }).eq("id", w.id).eq("status", "disabled").select("id").maybeSingle();
+  if (!u) return refuse(`Status ${w.status} — hanya worker nonaktif yang bisa diaktifkan.`);
+  await audit(actor, "heart_admin", "heart_worker_enable", null, { worker: w.name, status: "disabled" }, { status: "active" });
+  return ok(`${w.name} aktif lagi.`);
+}
+
+// Settings non-rahasia (whitelist kunci + validasi).
+export const SETTING_RULES = {
+  store_open: "bool",
+  testing_mode: "bool",
+  announcement: "text",
+  announcement_expires_at: "date",
+  reset_hour_wib: [0, 23],
+  instant_deadline_days: [1, 30],
+  special_deadline_days: [1, 30],
+  late_penalty_per100: [0, 100000],
+  reorder_discount_pct: [0, 50],
+  max_unpaid_per_contact: [1, 50],
+  max_orders_per_hour: [1, 500],
+  default_worker_pct: [0, 100],
+  paypal_rate_idr: [1000, 100000],
+};
+export function validSetting(key, value) {
+  const rule = SETTING_RULES[key];
+  if (!rule) return { ok: false, reason: "Kunci tidak dikenal" };
+  const v = value == null ? "" : String(value).trim();
+  if (rule === "bool") return v === "true" || v === "false" ? { ok: true, value: v } : { ok: false, reason: "Harus true/false" };
+  if (rule === "text") return { ok: true, value: v.slice(0, 300) };
+  if (rule === "date") return v === "" || !Number.isNaN(Date.parse(v)) ? { ok: true, value: v } : { ok: false, reason: "Tanggal tidak valid" };
+  const n = Number(v);
+  if (v === "" || !Number.isFinite(n) || n < rule[0] || n > rule[1]) return { ok: false, reason: `Angka ${rule[0]}–${rule[1]}` };
+  return { ok: true, value: String(n) };
+}
+async function settingSet(p, actor) {
+  const key = String(p.key || "");
+  const v = validSetting(key, p.value);
+  if (!v.ok) return refuse(v.reason, 400);
+  const st = await getSettings(true);
+  await setSetting(key, v.value);
+  await audit(actor, "heart_admin", "heart_setting", null, { key, value: st.raw[key] ?? null }, { key, value: v.value });
+  return ok(`${key} = ${v.value || "(kosong)"}`);
+}
+
+async function blacklistAdd(p, actor) {
+  const contact = p.contact ? L.normContact(p.contact) : null;
+  const fc = p.friend_code ? String(p.friend_code).trim().toUpperCase() : null;
+  if (!contact && !fc) return refuse("Isi kontak atau friend code", 400);
+  if (fc && !FC_RE.test(fc)) return refuse("Friend code format XXXX-XXXX-XXXX", 400);
+  const { data, error } = await supabase
+    .from("heart_blacklist")
+    .insert({ contact, friend_code: fc, reason: p.reason ? String(p.reason).slice(0, 200) : null, created_by: isUuid(actor?.user_id) ? actor.user_id : null })
+    .select("id")
+    .single();
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  await audit(actor, "heart_admin", "heart_blacklist_add", null, null, { id: data.id, contact, friend_code: fc });
+  return ok("Ditambahkan ke blacklist", { id: data.id });
+}
+async function blacklistRemove(p, actor) {
+  const id = Number(p.id);
+  if (!Number.isInteger(id) || id <= 0) return refuse("id tidak valid", 400);
+  const { data } = await supabase.from("heart_blacklist").delete().eq("id", id).select("id, contact, friend_code").maybeSingle();
+  if (!data) return refuse("Tidak ditemukan", 404);
+  await audit(actor, "heart_admin", "heart_blacklist_remove", null, data, null);
+  return ok("Dihapus dari blacklist");
+}
+
+// Pricelist: ubah satu paket produk game heart-sky-service. Riwayat = audit
+// heart_price_change (before/after).
+async function priceSet(p, actor) {
+  if (!isUuid(p.product_id)) return refuse("product_id tidak valid", 400);
+  const { data: prod } = await supabase
+    .from("products")
+    .select("id, name, category, amount, price_idr, usd_price, is_available, notes, event_start, event_end, supplier, games!inner(slug)")
+    .eq("id", p.product_id)
+    .eq("games.slug", "heart-sky-service")
+    .maybeSingle();
+  if (!prod) return refuse("Produk Heart tidak ditemukan", 404);
+  const patch = {};
+  if (p.price_idr !== undefined) {
+    const n = Math.round(Number(p.price_idr));
+    if (!(n >= 1000 && n <= 50_000_000)) return refuse("Harga IDR tidak valid", 400);
+    patch.price_idr = n;
+  }
+  if (p.usd_price !== undefined) {
+    const n = Number(p.usd_price);
+    if (!(n >= 0 && n <= 10000)) return refuse("Harga USD tidak valid", 400);
+    patch.usd_price = n;
+  }
+  if (p.is_available !== undefined) patch.is_available = p.is_available === true || p.is_available === "true";
+  if (p.daily !== undefined && p.daily !== null && p.daily !== "") {
+    const d = Math.round(Number(p.daily));
+    if (!(d > 0 && d <= 1000)) return refuse("Daily tidak valid", 400);
+    let notes = {};
+    try {
+      notes = typeof prod.notes === "string" && prod.notes ? JSON.parse(prod.notes) : {};
+    } catch {
+      notes = {};
+    }
+    patch.notes = JSON.stringify({ ...notes, daily: d });
+  }
+  for (const k of ["event_start", "event_end"]) {
+    if (p[k] === undefined) continue;
+    if (p[k] === null || p[k] === "") patch[k] = null;
+    else if (Number.isNaN(Date.parse(p[k]))) return refuse(`${k} tidak valid`, 400);
+    else patch[k] = new Date(p[k]).toISOString();
+  }
+  if (!Object.keys(patch).length) return refuse("Tidak ada perubahan", 400);
+  const before = Object.fromEntries(Object.keys(patch).map((k) => [k, prod[k] ?? null]));
+  const changed = Object.keys(patch).filter((k) => String(before[k]) !== String(patch[k]));
+  if (!changed.length) return refuse("Tidak ada perubahan", 400);
+  patch.updated_at = nowIso();
+  const { error } = await supabase.from("products").update(patch).eq("id", prod.id);
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  await audit(actor, "heart_admin", "heart_price_change", null, { product_id: prod.id, name: prod.name, ...before }, { product_id: prod.id, name: prod.name, ...Object.fromEntries(changed.map((k) => [k, patch[k]])) });
+  return ok(`${prod.name} diperbarui`);
+}
+
 // ═══ ADMIN ACTIONS (dipanggil dari /admin/action, action "heart_*") ═══
 export const HEART_ADMIN_ACTIONS = {
   heart_run_router: (_p, a) => runRouter(a),
@@ -860,4 +1103,12 @@ export const HEART_ADMIN_ACTIONS = {
     return ok("payroll", { worker: w.name, months: await computePayroll(w.id) });
   },
   heart_check_consistency: () => checkConsistency(),
+  heart_cancel: (p, a) => cancelOrder(p, a),
+  heart_edit: (p, a) => editOrder(p, a),
+  heart_worker_disable: (p, a) => workerDisable(p, a),
+  heart_worker_enable: (p, a) => workerEnable(p, a),
+  heart_setting_set: (p, a) => settingSet(p, a),
+  heart_blacklist_add: (p, a) => blacklistAdd(p, a),
+  heart_blacklist_remove: (p, a) => blacklistRemove(p, a),
+  heart_price_set: (p, a) => priceSet(p, a),
 };

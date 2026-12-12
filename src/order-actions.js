@@ -15,6 +15,7 @@
 // Every successful mutation writes one admin_audit_log row (source 'panel').
 // ═══════════════════════════════════════════════════════════
 
+import { kickHeartRouter } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
@@ -109,6 +110,7 @@ async function confirmPaid(id, _extra, actor) {
   await audit(actor, "confirm_paid", id, snap(cur), snap(order));
   await sideEffect(notifyPaid(order), "notifyPaid");
   await sideEffect(pushOrderToSheet(order), "pushOrderToSheet");
+  await sideEffect(kickHeartRouter(order, "confirm_paid"), "heartRouter");
   return ok("Ditandai sudah bayar", order);
 }
 
