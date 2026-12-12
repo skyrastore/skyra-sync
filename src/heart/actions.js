@@ -51,6 +51,17 @@ async function setSetting(key, value) {
 }
 const deadlineDaysFor = (st, type) => (type === "special" ? st.specialDays : st.instantDays);
 
+// ── Kunci single-instance cron (heart_cron_runs, PK job+periode) ──
+// Insert dulu, baru kirim notif. Bentrok PK (23505) = periode ini sudah
+// dikerjakan instance/restart lain → lewati. Error lain (mis. tabel belum
+// ada) → fail-closed: tidak kirim, supaya notif tidak pernah dobel.
+export async function claimCronRun(job, period, client = supabase) {
+  const { error } = await client.from("heart_cron_runs").insert({ job, period: String(period) });
+  if (!error) return { claimed: true };
+  if (error.code === "23505" || /duplicate key/i.test(String(error.message))) return { claimed: false, reason: "sudah jalan" };
+  return { claimed: false, reason: `kunci cron gagal: ${String(error.message).slice(0, 120)}`, error: true };
+}
+
 // ── Audit ──────────────────────────────────────────────────
 async function audit(actor, source, action, orderId, before, after) {
   try {
@@ -336,8 +347,13 @@ export async function checkConsistency() {
 }
 
 // Pengingat harian setelah reset (15:05 WIB).
-export async function dailyReminder() {
+export async function dailyReminder(now = new Date()) {
   const st = await getSettings();
+  const lock = await claimCronRun("daily_reminder", L.skyDay(now, st.resetHour));
+  if (!lock.claimed) {
+    if (lock.error) throw new Error(lock.reason);
+    return ok(`pengingat dilewati (${lock.reason})`);
+  }
   const workers = (await loadWorkers()).filter((w) => w.status === "active" && w.tg_chat_id);
   let sent = 0;
   for (const w of workers) {
@@ -719,6 +735,52 @@ async function workerSetNote(worker, p, actor, source) {
   return ok("Catatan tersimpan");
 }
 
+// Port updateDailyLimit: hanya Reguler (sama seperti sistem lama — limit Event
+// = qty/hari event, tidak diubah worker). Idempoten bila nilai sama.
+async function updateDailyLimit(worker, p, actor, source) {
+  const lock = workerCanAct(worker);
+  if (lock) return refuse(lock, 403);
+  const h = await loadHeart(p.order_id);
+  if (!h || h.worker_id !== worker.id) return refuse("Order tidak ditemukan", 404);
+  if (h.product_type !== "reguler") return refuse("Limit harian hanya bisa diubah untuk Heart Reguler (Event mengikuti paket event).", 400);
+  if (["done", "cancelled"].includes(h.queue_status)) return refuse(`Status ${h.queue_status} — tidak bisa diubah.`);
+  const { data: o } = await supabase.from("orders").select("product_id").eq("id", h.order_id).maybeSingle();
+  const { data: product } = o?.product_id ? await supabase.from("products").select("notes").eq("id", o.product_id).maybeSingle() : { data: null };
+  const v = L.validateDailyLimit(p.daily, h.qty, productDaily(product));
+  if (!v.ok) return refuse(v.error, 400);
+  if (Number(h.daily_limit) === v.daily) return ok(`Daily limit updated to ${v.daily}`, { daily: v.daily, max: v.max, unchanged: true });
+  const { data: u } = await supabase
+    .from("heart_orders")
+    .update({ daily_limit: v.daily })
+    .eq("order_id", h.order_id)
+    .eq("worker_id", worker.id)
+    .not("queue_status", "in", "(done,cancelled)")
+    .select("order_id")
+    .maybeSingle();
+  if (!u) return refuse("Status berubah, coba lagi.");
+  await audit(actor, source, "heart_daily_limit", h.order_id, { daily_limit: h.daily_limit }, { daily_limit: v.daily });
+  return ok(`Daily limit updated to ${v.daily}`, { daily: v.daily, max: v.max });
+}
+
+// Port setProductStatus: worker buka/tutup slot produknya sendiri. Router
+// (L.availableWorkers → workerOpen) tidak mengirim order baru ke slot tutup.
+async function setProductStatus(worker, p, actor, source) {
+  const lock = workerCanAct(worker);
+  if (lock) return refuse(lock, 403);
+  const type = String(p.product || "").toLowerCase().replace(/^heart\s+/, "");
+  if (!L.PRODUCT_TYPES.includes(type)) return refuse("Produk tidak valid.", 400);
+  const st = String(p.status || "").toLowerCase();
+  if (st !== "open" && st !== "close") return refuse("Status harus Open/Close.", 400);
+  const col = `open_${type}`;
+  const val = st === "open";
+  if (worker[col] === val) return ok(`Heart ${type}: ${val ? "Open" : "Close"}`, { product: type, open: val, unchanged: true });
+  const { error } = await supabase.from("heart_workers").update({ [col]: val }).eq("id", worker.id);
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  await audit(actor, source, "heart_product_status", null, { worker: worker.name, [col]: worker[col] }, { worker: worker.name, [col]: val });
+  if (val) side(runRouter({ label: "router" }), "router setelah buka slot");
+  return ok(`Heart ${type}: ${val ? "Open" : "Close"}`, { product: type, open: val });
+}
+
 // ═══ WORKER ACTIONS ════════════════════════════════════════
 export const HEART_WORKER_ACTIONS = {
   send_hearts: (w, p, a) => sendHearts(w, p, a, "heart_worker"),
@@ -730,6 +792,8 @@ export const HEART_WORKER_ACTIONS = {
   adjust_delivery: (w, p, a) => adjustDelivery(w, p, a, "heart_worker"),
   my_payroll: async (w) => ok("payroll", { months: await computePayroll(w.id) }),
   set_note: (w, p, a) => workerSetNote(w, p, a, "heart_worker"),
+  update_daily_limit: (w, p, a) => updateDailyLimit(w, p, a, "heart_worker"),
+  set_product_status: (w, p, a) => setProductStatus(w, p, a, "heart_worker"),
   // baca (tanpa mutasi)
   me: (w) => workerMe(w),
   my_queue: (w) => workerQueue(w),
@@ -888,6 +952,11 @@ export async function monthlyPayroll(now = new Date()) {
   const cur = L.monthKeyWib(now);
   const [y, mo] = cur.split("-").map(Number);
   const prev = new Date(Date.UTC(y, mo - 2, 1)).toISOString().slice(0, 7);
+  const lock = await claimCronRun("monthly_payroll", prev);
+  if (!lock.claimed) {
+    if (lock.error) throw new Error(lock.reason);
+    return ok(`payroll ${prev} dilewati (${lock.reason})`);
+  }
   const workers = await loadWorkers();
   const lines = [];
   for (const w of workers) {

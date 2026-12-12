@@ -40,6 +40,16 @@ export function regulerDaily(qty, pricelistDaily) {
   if (Number.isFinite(d) && d > 0) return d;
   return Number(qty) < 1200 ? 25 : 50;
 }
+// Port updateDailyLimit (lama, khusus Reguler): bilangan bulat 1..100 dan
+// ≤ paket pricelist (_pricelistDaily(qty); fallback qty<1200 → 25, lainnya 50).
+export function validateDailyLimit(input, qty, pricelistDaily) {
+  const raw = String(input ?? "").trim();
+  const n = Number(raw);
+  if (!raw || !Number.isInteger(n) || n < 1 || n > 100) return { ok: false, error: "Daily must be 1-100." };
+  const max = regulerDaily(qty, pricelistDaily);
+  if (n > max) return { ok: false, error: `❌ Max ${max}/day untuk qty ${qty} (paket ${max}/hari). Input kamu: ${n}/day.` };
+  return { ok: true, daily: n, max };
+}
 export function eventDaily(pricelistDaily) {
   const d = Number(pricelistDaily);
   return Number.isFinite(d) && d > 0 ? d : 50;

@@ -12,25 +12,43 @@ export function heartTgConfigured() {
 }
 
 export function esc(s) {
-  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-async function call(method, body) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Retry 3x dengan backoff (0,5 dtk → 1,5 dtk; hormati retry_after 429).
+// Hanya diulang untuk error jaringan / 429 / 5xx — 4xx lain (chat salah,
+// HTML rusak) tidak akan berhasil walau diulang. Token tidak pernah di-log.
+export async function call(method, body, { attempts = 3, fetchImpl = fetch, delays = [500, 1500] } = {}) {
   const token = process.env.HEART_TG_TOKEN;
   if (!token) return { ok: false, skipped: true };
-  try {
-    const r = await fetch(`${API}/bot${token}/${method}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!j.ok) console.warn(`[heart-tg] ${method} gagal: ${j.description || r.status}`);
-    return j;
-  } catch (e) {
-    console.warn(`[heart-tg] ${method} error: ${e?.message || e}`);
-    return { ok: false };
+  let last = { ok: false };
+  for (let i = 0; i < attempts; i++) {
+    let retryAfter = null;
+    try {
+      const r = await fetchImpl(`${API}/bot${token}/${method}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (j.ok) return j;
+      last = j;
+      const st = Number(j.error_code || r.status || 0);
+      if (st && st < 500 && st !== 429) {
+        console.warn(`[heart-tg] ${method} gagal: ${j.description || st}`);
+        return j;
+      }
+      retryAfter = j?.parameters?.retry_after ? Math.min(Number(j.parameters.retry_after), 10) * 1000 : null;
+      console.warn(`[heart-tg] ${method} gagal (percobaan ${i + 1}/${attempts}): ${j.description || st}`);
+    } catch (e) {
+      last = { ok: false };
+      console.warn(`[heart-tg] ${method} error (percobaan ${i + 1}/${attempts}): ${e?.message || e}`);
+    }
+    if (i < attempts - 1) await sleep(retryAfter ?? delays[Math.min(i, delays.length - 1)] ?? 1000);
   }
+  return last;
 }
 
 export async function sendHeart(chatId, html) {

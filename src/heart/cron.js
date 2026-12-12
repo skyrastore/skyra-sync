@@ -1,9 +1,11 @@
 // ═══════════════════════════════════════════════════════════
 // Cron Heart (pengganti trigger Apps Script). Hanya jalan bila
 // HEART_ENABLED=true. Jadwal WIB (Asia/Jakarta):
-//   router 5 mnt · release pre-order 15 mnt · expire tiap jam ·
-//   konsistensi 12 jam · payroll bulanan tgl 1 08:00 · pengingat 15:05 ·
+//   router 5 mnt · release pre-order 5 mnt · expire tiap jam ·
+//   konsistensi 12 jam · payroll bulanan tgl 1 00:05 · pengingat 15:05 ·
 //   backup Minggu 03:00.
+// Notif gaji & pengingat harian dijaga heart_cron_runs (job, periode) →
+// tidak dobel walau restart / 2 instance.
 //
 // Trigger lama yang SENGAJA tidak di-port:
 //   autoCancelUnpaidOrders → expirer web utama (QRIS 60 mnt, PayPal/Wise 24 j)
@@ -32,10 +34,10 @@ export async function startHeartCron() {
       },
     );
   cron.schedule("*/5 * * * *", run("router", () => A.runRouter({ label: "cron" })), tz);
-  cron.schedule("*/15 * * * *", run("release", () => A.releasePreOrders({ label: "cron" })), tz);
+  cron.schedule("*/5 * * * *", run("release", () => A.releasePreOrders({ label: "cron" })), tz);
   cron.schedule("7 * * * *", run("expire", () => A.autoExpire({ label: "cron" })), tz);
   cron.schedule("13 */12 * * *", run("konsistensi", () => A.checkConsistency()), tz);
-  cron.schedule("0 8 1 * *", run("payroll", () => A.monthlyPayroll()), tz);
+  cron.schedule("5 0 1 * *", run("payroll", () => A.monthlyPayroll()), tz);
   cron.schedule("0 3 * * 0", run("backup", async () => (await import("./backup.js")).backupHeart()), tz);
   const st = await A.getSettings().catch(() => ({ resetHour: 15 }));
   cron.schedule(`5 ${st.resetHour ?? 15} * * *`, run("pengingat", () => A.dailyReminder()), tz);
