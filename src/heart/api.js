@@ -6,6 +6,18 @@
 //    + replay guard + cek worker aktif per request (role 'worker',
 //    heart_workers.status 'active').
 // Saat HEART_ENABLED != true semua endpoint Heart menjawab 503.
+//
+// KONTRAK KEAMANAN (wajib dipatuhi route marketplace Tahap B):
+//  - body.actor.user_id HANYA diisi oleh server marketplace dari sesi Supabase yang
+//    sudah diverifikasi (supabase.auth.getUser() di route /api/worker/* atau /api/admin/*),
+//    TIDAK PERNAH disalin dari body/query/header kiriman browser.
+//  - Bentuk body: { action: string, params: object, actor: { user_id: uuid, label?: string } }.
+//    Field actor lain diabaikan. Field tak dikenal di params dibuang (cleanParams).
+//  - Body ditandatangani HMAC bridge (GATEWAY_BRIDGE_SECRET) dengan Request-Path yang
+//    sesuai (/admin/action atau /worker/action) + Request-Id sekali pakai; tanda tangan untuk
+//    satu path ditolak di path lain.
+//  - VPS tetap memverifikasi ulang role & status worker tiap request (resolveWorker), jadi
+//    user_id milik worker nonaktif/resign selalu ditolak walau sesinya masih hidup.
 // ═══════════════════════════════════════════════════════════
 
 import { verifyBridgeSignature, rememberRequestId } from "../admin-api.js";
@@ -48,6 +60,17 @@ export async function handleHeartAdmin(action, body, actor, respond, res) {
 
 const WORKER_PATH = "/worker/action";
 
+// Validasi bentuk body /worker/action (lihat KONTRAK KEAMANAN di atas).
+export function checkWorkerBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, status: 400, message: "body tidak valid" };
+  if (typeof body.action !== "string" || !/^[a-z_]{1,40}$/.test(body.action)) return { ok: false, status: 400, message: "action tidak valid" };
+  if (body.params != null && (typeof body.params !== "object" || Array.isArray(body.params))) return { ok: false, status: 400, message: "params tidak valid" };
+  const a = body.actor;
+  if (!a || typeof a !== "object" || Array.isArray(a)) return { ok: false, status: 401, message: "unauthorized" };
+  if (typeof a.user_id !== "string" || !UUID_RE.test(a.user_id)) return { ok: false, status: 401, message: "unauthorized" };
+  return { ok: true, userId: a.user_id.toLowerCase() };
+}
+
 export async function handleWorkerAction(req, res, { readBody, respond }) {
   const bodyStr = await readBody(req);
   const auth = verifyBridgeSignature(req, bodyStr, WORKER_PATH);
@@ -63,8 +86,9 @@ export async function handleWorkerAction(req, res, { readBody, respond }) {
   } catch {
     return respond(res, 400, { ok: false, message: "invalid JSON" });
   }
-  const userId = String(body?.actor?.user_id || "");
-  if (!UUID_RE.test(userId)) return respond(res, 401, { ok: false, message: "unauthorized" });
+  const shape = checkWorkerBody(body);
+  if (!shape.ok) return respond(res, shape.status, { ok: false, message: shape.message });
+  const userId = shape.userId;
   const action = String(body?.action || "");
   const { HEART_WORKER_ACTIONS, resolveWorker } = await import("./actions.js");
   const fn = Object.prototype.hasOwnProperty.call(HEART_WORKER_ACTIONS, action) ? HEART_WORKER_ACTIONS[action] : null;

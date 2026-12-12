@@ -426,8 +426,15 @@ async function sendAll(worker, p, actor, source) {
   const kind = p.kind === "event" ? "event" : "reguler";
   const st = await getSettings();
   const day = L.skyDay(new Date(), st.resetHour);
-  const key = `last_sendall_${kind}_${worker.id}`;
-  if (!st.testing && st.raw[key] === day) return refuse(`Send All ${kind} sudah dipakai hari Sky ini.`);
+  // Klaim kuota atomik: PK (worker, kind, sky_day) — klik ganda / request paralel
+  // hanya satu yang lolos. Testing mode tanpa batas (seperti lama).
+  if (!st.testing) {
+    const { error: claimErr } = await supabase.from("heart_sendall_claims").insert({ worker_id: worker.id, kind, sky_day: day });
+    if (claimErr) {
+      if (claimErr.code === "23505") return refuse(`Send All ${kind} sudah dipakai hari Sky ini.`);
+      return refuse(`Gagal klaim Send All: ${String(claimErr.message).slice(0, 120)}`);
+    }
+  }
   const { data } = await supabase
     .from("heart_orders")
     .select("*")
@@ -446,7 +453,6 @@ async function sendAll(worker, p, actor, source) {
     results.push({ order_id: h.order_id, ok: r.ok, amount: r.amount || 0, message: r.ok ? undefined : r.message });
     if (r.ok) total += r.amount;
   }
-  await setSetting(key, day);
   return ok(`Send All ${kind}: ${results.filter((r) => r.ok).length} order, ${total} heart`, { results, total });
 }
 
@@ -640,7 +646,7 @@ async function refundPartial(p, actor) {
 
 // ═══ PAYROLL ═══════════════════════════════════════════════
 export async function computePayroll(workerId) {
-  const dels = await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, product_type, late").eq("worker_id", workerId).order("delivered_at"));
+  const dels = await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).order("delivered_at"));
   const ids = [...new Set(dels.map((d) => d.order_id))];
   const meta = {};
   for (let i = 0; i < ids.length; i += 200) {
@@ -672,12 +678,20 @@ async function markPaid(p, actor) {
   const months = await computePayroll(w.id);
   const m = months.find((x) => x.monthKey === p.month);
   if (!m) return refuse(`No payroll data for ${p.month}`, 404);
-  const rem = L.remainingToPay(m);
-  if (rem <= 0) return refuse("Sudah lunas (sisa Rp 0)");
-  await supabase.from("heart_payroll_adjustments").insert({ worker_id: w.id, month: `${p.month}-01`, kind: "payment", amount_idr: rem, note: `Auto-paid [${p.month}] by Owner panel`, created_by: isUuid(actor?.user_id) ? actor.user_id : null });
-  await supabase.from("heart_payroll_months").update({ paid_idr: m.paid + rem, paid_at: nowIso(), paid_by: isUuid(actor?.user_id) ? actor.user_id : null }).eq("worker_id", w.id).eq("month", `${p.month}-01`);
-  await audit(actor, "heart_admin", "heart_mark_paid", null, { worker: w.name, month: p.month, balance: m.balance }, { paid: rem });
-  return ok(`Paid Rp ${rem.toLocaleString("id-ID")} untuk ${p.month}`, { amount: rem });
+  if (L.remainingToPay(m) <= 0) return refuse("Sudah lunas (sisa Rp 0)");
+  // Atomik di DB: kunci worker + cek total dibayar belum berubah (klik ganda → 'stale').
+  const { data, error } = await supabase.rpc("heart_mark_paid", {
+    p_worker: w.id,
+    p_month: `${p.month}-01`,
+    p_total: m.total,
+    p_paid_seen: m.paid,
+    p_by: isUuid(actor?.user_id) ? actor.user_id : null,
+    p_note: `Auto-paid [${p.month}] by Owner panel`,
+  });
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  if (!data?.ok) return refuse(data?.code === "already_paid" ? "Sudah lunas (sisa Rp 0)" : "Data payroll berubah (mungkin sudah dibayar) — muat ulang.");
+  await audit(actor, "heart_admin", "heart_mark_paid", null, { worker: w.name, month: p.month, balance: m.balance }, { paid: data.amount });
+  return ok(`Paid Rp ${Number(data.amount).toLocaleString("id-ID")} untuk ${p.month}`, { amount: data.amount });
 }
 
 // sendMonthlyFinalPayrollHeart: rekap bulan lalu → heart_payroll_months + Telegram.
@@ -786,23 +800,24 @@ async function resignFinalize(p, actor) {
   const w = await loadWorker(p.worker_id);
   if (!w) return refuse("Worker tidak ditemukan", 404);
   if (w.status !== "resigning") return refuse("Mulai resign dulu.");
-  const { count } = await supabase.from("heart_orders").select("order_id", { count: "exact", head: true }).eq("worker_id", w.id).in("queue_status", ["waiting", "running", "paused", "expired"]);
-  if (count) return refuse(`Masih ada ${count} order aktif — pindahkan dulu.`);
   const months = await computePayroll(w.id);
-  const owed = L.totalOwed(months);
-  const curMonth = `${L.monthKeyWib(new Date())}-01`;
-  if (owed > 0) {
-    // Lama: satu baris Payment "Final resign settlement". Di sini per bulan yang bersaldo
-    // supaya saldo tiap bulan jadi 0 (total sama).
-    for (const m of months.filter((x) => x.balance > 0)) {
-      await supabase.from("heart_payroll_adjustments").insert({ worker_id: w.id, month: `${m.monthKey}-01`, kind: "payment", amount_idr: m.balance, note: "Final resign settlement", created_by: isUuid(actor?.user_id) ? actor.user_id : null });
-    }
+  const balances = months.filter((m) => m.balance > 0).map((m) => ({ month: `${m.monthKey}-01`, balance: m.balance }));
+  const paidSeen = months.reduce((s, m) => s + m.paid, 0);
+  // Atomik di DB: kunci worker, resigning→resigned dulu, cek tanpa order aktif & payroll
+  // tidak berubah, lalu payment akhir + cabut role/whitelist. Klik kedua → bad_status.
+  const { data, error } = await supabase.rpc("heart_resign_finalize", {
+    p_worker: w.id,
+    p_balances: balances,
+    p_paid_seen: paidSeen,
+    p_by: isUuid(actor?.user_id) ? actor.user_id : null,
+  });
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  if (!data?.ok) {
+    const msg = { bad_status: `Status ${data?.status || "?"} — sudah difinalisasi?`, active_orders: `Masih ada ${data?.count} order aktif — pindahkan dulu.`, stale: "Payroll berubah, muat ulang." }[data?.code];
+    return refuse(msg || "Ditolak");
   }
-  await supabase.from("heart_workers").update({ status: "resigned", resigned_at: nowIso() }).eq("id", w.id).eq("status", "resigning");
-  if (w.user_id) await supabase.from("user_roles").delete().eq("user_id", w.user_id).eq("role", "worker");
-  await supabase.from("heart_worker_whitelist").delete().eq("worker_id", w.id);
-  await audit(actor, "heart_admin", "heart_resign_finalize", null, { worker: w.name, status: "resigning" }, { status: "resigned", final_payment: owed, month: curMonth });
-  return ok(`${w.name} resigned. Pembayaran akhir Rp${owed.toLocaleString("id-ID")}.`, { final_payment: owed });
+  await audit(actor, "heart_admin", "heart_resign_finalize", null, { worker: w.name, status: "resigning" }, { status: "resigned", final_payment: data.final_payment });
+  return ok(`${w.name} resigned. Pembayaran akhir Rp${Number(data.final_payment).toLocaleString("id-ID")}.`, { final_payment: data.final_payment });
 }
 
 async function adminSetWorkStatus(p, actor) {

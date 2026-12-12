@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as L from "../src/heart/logic.js";
+import { load as loadOct } from "./fixtures/heart-oct2026.js";
 
 // WIB helper: "2026-12-12 12:45" → Date
 const wib = (s) => new Date(s.replace(" ", "T") + ":00+07:00");
@@ -181,9 +182,85 @@ test("bot reguler: countBots & maxRegulerBots persis lama", () => {
 test("konsistensi & util", () => {
   assert.deepEqual(L.consistencyIssues({ qty: 150, sent: 150, queue_status: "running", worker_id: "j" }, 150, "active"), ["sent = qty tapi belum done"]);
   assert.deepEqual(L.consistencyIssues({ qty: 150, sent: 100, queue_status: "running", worker_id: "j" }, 75, "resigned"), ["Σdeliveries 75 ≠ sent 100", "worker resigned"]);
-  assert.equal(L.normContact("0812-3456-7890"), "6281234567890");
-  assert.equal(L.normContact("@Skyra_Store"), "skyra_store");
+  // port persis normalizeContact lama: '@' dipertahankan, 62/0 di depan dibuang
+  assert.equal(L.normContact("0812-3456-7890"), "81234567890");
+  assert.equal(L.normContact("+62 812 3456 7890"), "81234567890");
+  assert.equal(L.normContact(" @Skyra_Store "), "@skyra_store");
   assert.equal(L.monthKeyWib(wib("2026-12-01 00:30")), "2026-12");
   assert.equal(L.isPreorderDue({ queue_status: "preorder", event_start: wib("2026-12-04 15:01") }, wib("2026-12-04 15:02")), true);
   assert.equal(L.isPreorderDue({ queue_status: "preorder", event_start: wib("2026-12-04 15:01") }, wib("2026-12-04 15:00")), false);
+});
+
+test("payroll Oktober 2026 sistem lama direproduksi persis (John/Sasa/Cyha)", () => {
+  const { recs, logs, rates, statusLog, finance } = loadOct();
+  const orders = Object.fromEntries(recs.map((r) => [r.record, r]));
+  const expected = { John: 2206393, Sasa: 593151, Cyha: 65187 };
+  for (const [w, want] of Object.entries(expected)) {
+    const rows = L.legacyWageRows(w, logs, { orders, rates, statusLog });
+    const p = L.legacyPayrollMonthly(rows, finance.filter((f) => f.worker === w))["2026-10"];
+    assert.equal(Math.round(p.total), want, w);
+    assert.equal(Math.round(p.balance), 0, `${w} lunas`);
+  }
+  // Rincian: John kirim 2.199.860 + bonus 6.533; Sasa 685.651 − potongan 92.500; Cyha tanpa WorkerRates
+  // → baris "Migrated - prev month" (rate 0) dibayar 0 tapi tetap memakan kuota qty.
+  const john = L.legacyPayrollMonthly(L.legacyWageRows("John", logs, { orders, rates, statusLog }))["2026-10"];
+  assert.equal(Math.round(john.delivery), 2199860);
+  // wage_idr per baris → payrollMonthly baru (source migrated) memberi angka yang sama
+  const rows = L.legacyWageRows("Sasa", logs, { orders, rates, statusLog }).map((r, i) => ({
+    id: i, order_id: r.record, delivered_at: logs[r.idx].time, amount: r.amount, wage_idr: r.wage, status: "sent", source: "migrated", product_type: r.product === "other" ? "reguler" : r.product,
+  }));
+  const fin = finance.filter((f) => f.worker === "Sasa").map((f) => ({ month: "2026-10-01", kind: f.kind, amount_idr: f.amount_idr }));
+  const oct = L.payrollMonthly(rows, fin).find((m) => m.monthKey === "2026-10");
+  assert.equal(oct.total, 593151);
+  assert.equal(oct.state, "full");
+});
+
+test("klasifikasi log lama: kiriman vs log mentah (Adjustment tidak dibayar)", () => {
+  const c = (record, product, status, amount = 25) => L.classifyLegacyLog({ record, product, status, amount });
+  assert.deepEqual(c("A", "Heart Reguler", "Delivered"), { table: "delivery", status: "sent", kind: "delivered" });
+  assert.deepEqual(c("A", "Heart Reguler", "Partial Received (was 25)", 10), { table: "delivery", status: "sent", kind: "partial_received" });
+  assert.deepEqual(c("A", "Heart Reguler", "Bonus - manual add"), { table: "delivery", status: "bonus", kind: "bonus" });
+  assert.deepEqual(c("A", "Heart Reguler", "Migrated - day 3"), { table: "delivery", status: "legacy", kind: "legacy" });
+  assert.equal(c("A", "Heart Reguler", "Adjustment - Partial Received", -15).kind, "adjustment");
+  assert.equal(c("A", "Heart Reguler", "Note: hi", 0).kind, "note");
+  assert.equal(c("A", "Pause Toggle", "Paused (banwave)", 0).kind, "pause_toggle");
+  assert.equal(c("A", "Heart Reguler", "Reassigned: John → Sasa", 0).kind, "reassign");
+  assert.equal(c("A", "Heart Event", "Bot Added", 0).kind, "bot_added");
+  assert.equal(c("A", "Heart Instant", "Full refund Rp 20.000", 0).kind, "refund");
+  assert.equal(c("SYSTEM", "Worker Status", "Banwave", 0).kind, "worker_status");
+  assert.equal(c("SYSTEM", "Banwave Auto-Pause", "Auto-paused 3 orders", 3).kind, "banwave");
+});
+
+test("notes lama → kolom (Pay, channel, RETURNING, REORDER, SPLIT, PRE/END)", () => {
+  const n = L.parseLegacyNotes("[Instagram] Pay:PayPal [RETURNING -2.5%] [REORDER:ABCD-011226-XY12] tolong cepat [SPLIT:John:300]");
+  assert.deepEqual(
+    [n.channel_tag, n.payment_method_legacy, n.returning_discount_pct, n.reorder_record, n.split_history, n.customer_note],
+    ["Instagram", "PayPal", 2.5, "ABCD-011226-XY12", [{ from: "John", my_done: 300 }], "tolong cepat"],
+  );
+  const e = L.parseLegacyNotes("Pay:QRIS Double Heart Event | Double 7-Days | [PRE:2026-12-04 15:01] | [END:2026-12-18T15:00]");
+  assert.deepEqual([e.payment_method_legacy, e.preorder_at, e.event_end], ["QRIS", "2026-12-04 15:01", "2026-12-18T15:00"]);
+  assert.equal(L.parseLegacyNotes("[Migrated]").customer_note, null);
+});
+
+test("worker lama → heart_workers (open_event dari Event Status)", () => {
+  const sasa = L.mapLegacyWorker({ name: "Sasa", instantLimit: "5", specialLimit: "0", regulerLimit: "75", instant: "Open", special: "Close", reguler: "Open", status: "Active", eventStatus: "Close" });
+  assert.deepEqual(sasa, { name: "Sasa", limit_instant: 5, limit_special: 0, limit_reguler: 75, open_instant: true, open_special: false, open_reguler: true, open_event: false, status: "active" });
+  assert.equal(L.mapLegacyWorker({ name: "John", eventStatus: "" }).open_event, true);
+});
+
+test("autoCancelUnpaid ditunda: HEART_UNPAID_CANCEL_MIN", () => {
+  assert.equal(L.unpaidCancelMinutes({}), null);
+  assert.equal(L.unpaidCancelMinutes({ HEART_UNPAID_CANCEL_MIN: "0" }), null);
+  assert.equal(L.unpaidCancelMinutes({ HEART_UNPAID_CANCEL_MIN: "1440" }), 1440);
+  assert.equal(L.LEGACY_UNPAID_CANCEL_MIN, 1440);
+});
+
+test("payroll baru: baris migrated tidak di-cap ulang, live tetap di-cap", () => {
+  const rows = [
+    { id: 1, order_id: "a", delivered_at: wib("2026-12-01 10:00"), amount: 150, wage_idr: 10500, status: "legacy", source: "migrated", product_type: "reguler" },
+    { id: 2, order_id: "a", delivered_at: wib("2026-12-02 10:00"), amount: 25, wage_idr: 1750, status: "sent", source: "live", product_type: "reguler", order_qty: 150 },
+    { id: 3, order_id: "b", delivered_at: wib("2026-12-02 10:00"), amount: 25, wage_idr: 1750, status: "sent", source: "live", product_type: "reguler", order_qty: 150, order_source: "migrated" },
+  ];
+  const [dec] = L.payrollMonthly(rows);
+  assert.equal(dec.delivery, 10500); // live di order a sudah lewat qty (cap) → 0; order b tipe Migrated → 0
 });
