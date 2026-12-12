@@ -20,9 +20,12 @@ export const OWNER_DECISIONS = {
   // 2) Order yang angka terkirimnya dikonfirmasi owner/worker.
   //    SOYA-121226-86C9: order 200 heart, benar-benar terkirim 100. Worker (Sasa)
   //    kepencet 2x lalu mengoreksi salah satunya jadi 0 (log: Delivered 100,
-  //    Partial Received (was 100) → 0, Adjustment −100). Hasil migrasi harus:
-  //    sent 100 dari 200, masih berjalan, Σkiriman 100 (upah 100 heart).
-  confirmedSent: [{ record: "SOYA-121226-86C9", qty: 200, sent: 100, queue_status: "running", deliveries_amount: 100 }],
+  //    Partial Received (was 100) → 0, Adjustment −100). Per 12/12: sent 100 dari
+  //    200, masih berjalan, Σkiriman 100 (upah 100 heart). Order ini MASIH berjalan
+  //    sampai cutover, jadi yang dikunci: qty 200, sent ≥ 100 (angka saat konfirmasi),
+  //    dan sent antrean = Σkiriman (tidak boleh ada selisih/offset → koreksi dobel
+  //    benar-benar netral). Kalau tidak cocok → gagal keras, cek ulang dengan Sasa.
+  confirmedSent: [{ record: "SOYA-121226-86C9", qty: 200, min_sent: 100, sent_equals_deliveries: true }],
 
   // 3) Order yatim (dihapus dari MASTER_ORDERS tapi punya kiriman bergaji) yang
   //    disetujui dijadikan placeholder batal (tidak masuk omzet / antrean worker).

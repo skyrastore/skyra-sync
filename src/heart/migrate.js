@@ -591,12 +591,18 @@ export function buildMigration(snap, opts = {}) {
     for (const c of decisions.confirmedSent || []) {
       const h = heartOrders.find((x) => x.legacy_record_id === c.record);
       if (!h) throw new Error(`Keputusan owner: order ${c.record} tidak ada di snapshot`);
-      const got = { qty: h.qty, sent: h.sent, queue_status: h.queue_status, deliveries_amount: delSum[h.order_id] || 0 };
-      for (const k of ["qty", "sent", "queue_status", "deliveries_amount"]) {
-        if (c[k] !== undefined && got[k] !== c[k]) throw new Error(`Keputusan owner ${c.record}: ${k} = ${got[k]}, dikonfirmasi ${c[k]} — data sumber berubah, cek ulang`);
-      }
-      h.legacy_raw.owner_decision = `Terkirim ${c.sent} dari ${c.qty} dikonfirmasi owner/worker ${decisions.confirmedAt} (log koreksi kepencet 2x tetap utuh di legacy log)`;
-      warnings.push(`${c.record}: keputusan owner — terkirim ${c.sent}/${c.qty}, Σkiriman ${got.deliveries_amount} (cocok)`);
+      const dsum = delSum[h.order_id] || 0;
+      const fail = (msg) => {
+        throw new Error(`Keputusan owner ${c.record}: ${msg} — data sumber tidak sesuai yang dikonfirmasi, cek ulang`);
+      };
+      if (c.qty !== undefined && h.qty !== c.qty) fail(`qty = ${h.qty}, dikonfirmasi ${c.qty}`);
+      if (c.sent !== undefined && h.sent !== c.sent) fail(`sent = ${h.sent}, dikonfirmasi ${c.sent}`);
+      if (c.min_sent !== undefined && h.sent < c.min_sent) fail(`sent = ${h.sent}, kurang dari ${c.min_sent} yang dikonfirmasi`);
+      if (c.queue_status !== undefined && h.queue_status !== c.queue_status) fail(`status = ${h.queue_status}, dikonfirmasi ${c.queue_status}`);
+      if (c.sent_equals_deliveries && h.sent !== dsum) fail(`sent ${h.sent} ≠ Σkiriman ${dsum}`);
+      h.legacy_raw.owner_decision = `Koreksi kepencet 2x netral; terkirim ${h.sent} dari ${h.qty} (≥${c.min_sent ?? c.sent} dikonfirmasi owner/worker ${decisions.confirmedAt}); log koreksi tetap utuh di legacy log`;
+      const got = { deliveries_amount: dsum };
+      warnings.push(`${c.record}: keputusan owner — terkirim ${h.sent}/${h.qty}, Σkiriman ${got.deliveries_amount} (cocok)`);
     }
     for (const a of decisions.approvedOrphans || []) {
       const id = legacyUuid(a.record);

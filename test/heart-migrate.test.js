@@ -304,7 +304,7 @@ function fixtureDecisions() {
     d: {
       confirmedAt: "2026-12-12",
       payrollPaid: [{ worker: "Sasa", month: "2026-10", amount_idr: oct.net_idr }],
-      confirmedSent: [{ record: "BBB-021026-0002", qty: 150, sent: 50, queue_status: "paused", deliveries_amount: 50 }],
+      confirmedSent: [{ record: "AAA-011026-0001", qty: 100, min_sent: 100, sent_equals_deliveries: true }],
       approvedOrphans: [{ record: "ZZZ-010926-9999", logs: 1 }],
     },
   };
@@ -315,7 +315,7 @@ test("keputusan owner: isi resmi 12/12 tercatat persis", () => {
     { worker: "John", month: "2026-11", amount_idr: 3162197 },
     { worker: "Sasa", month: "2026-11", amount_idr: 791016 },
   ]);
-  assert.deepEqual(OWNER_DECISIONS.confirmedSent, [{ record: "SOYA-121226-86C9", qty: 200, sent: 100, queue_status: "running", deliveries_amount: 100 }]);
+  assert.deepEqual(OWNER_DECISIONS.confirmedSent, [{ record: "SOYA-121226-86C9", qty: 200, min_sent: 100, sent_equals_deliveries: true }]);
   assert.deepEqual(OWNER_DECISIONS.approvedOrphans, [{ record: "HIRA-240326-P9JH", logs: 13 }]);
 });
 
@@ -337,7 +337,7 @@ test("keputusan owner: gaji ditandai lunas (paid_at null), sent dikonfirmasi, ya
   assert.equal(M.reconcile(snapshot(), p).filter((r) => r.diff !== 0).length, 0);
   assert.equal(p.deliveries.length, base.deliveries.length);
   const h = Object.fromEntries(p.heartOrders.map((x) => [x.legacy_record_id, x]));
-  assert.match(h["BBB-021026-0002"].legacy_raw.owner_decision, /Terkirim 50 dari 150/);
+  assert.match(h["AAA-011026-0001"].legacy_raw.owner_decision, /terkirim 100 dari 100/);
   assert.match(h["ZZZ-010926-9999"].legacy_raw.owner_decision, /Placeholder batal disetujui/);
   // deterministik (idempoten)
   assert.deepEqual(M.buildMigration(snapshot(), { decisions: d }).adjustments, p.adjustments);
@@ -347,7 +347,12 @@ test("keputusan owner: data sumber tidak sesuai → gagal keras", () => {
   const { d } = fixtureDecisions();
   assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, approvedOrphans: [] } }), /yatim belum disetujui owner/);
   assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, approvedOrphans: [{ record: "ZZZ-010926-9999", logs: 13 }] } }), /log tertaut/);
-  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, confirmedSent: [{ ...d.confirmedSent[0], sent: 100 }] } }), /sent = 50, dikonfirmasi 100/);
+  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, confirmedSent: [{ ...d.confirmedSent[0], min_sent: 150 }] } }), /kurang dari 150/);
+  assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, confirmedSent: [{ ...d.confirmedSent[0], qty: 200 }] } }), /qty = 100, dikonfirmasi 200/);
+  // sent antrean ≠ Σkiriman (selisih/offset) → gagal keras
+  const s9 = snapshot();
+  s9.InstantQueue[1][5] = "90";
+  assert.throws(() => M.buildMigration(s9, { decisions: { ...d, confirmedSent: [{ record: "AAA-011026-0001", sent_equals_deliveries: true }] } }), /sent 90 ≠ Σkiriman 100/);
   assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, confirmedSent: [{ record: "NOPE", sent: 1 }] } }), /tidak ada di snapshot/);
   assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, payrollPaid: [{ worker: "Sasa", month: "2026-10", amount_idr: 1 }] } }), /dikonfirmasi 1/);
   assert.throws(() => M.buildMigration(snapshot(), { decisions: { ...d, payrollPaid: [{ worker: "Sasa", month: "2026-01", amount_idr: 1 }] } }), /tidak ada/);
