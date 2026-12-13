@@ -10,7 +10,7 @@
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { pushPaidOnce } from "./admin-push.js";
-import { recordAlert } from "./admin-alerts.js";
+import { recordAlert, isPriceGuardReason } from "./admin-alerts.js";
 import { invoiceLinkFor } from "./wa-invoice.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { getSaldo } from "./uniplay.js";
@@ -703,7 +703,10 @@ export async function notifyFulfilled(order, cb = null) {
 export async function notifyFailed(order, reason, cb = null) {
   // Gagal otomatis (supplier/poller) → peringatan panel + notif HP. Gagal
   // yang ditandai admin sendiri tidak perlu diumumkan balik.
-  if (reason !== "Manual admin override" && reason !== "(refund cancelled)") {
+  // Gagal karena price guard sudah diumumkan oleh fulfill.js (notifyAdmin
+  // kind price_guard) → jangan dobel di panel.
+  const isPriceGuard = isPriceGuardReason(reason);
+  if (reason !== "Manual admin override" && reason !== "(refund cancelled)" && !isPriceGuard) {
     await recordAlert(
       `❌ <b>ORDER FAILED</b> ${esc(order?.order_code || "")}\n${esc(order?.product_name || "")}\n${esc(reason || "")}`,
       { kind: "order_failed", level: "important", orderCode: order?.order_code || null },

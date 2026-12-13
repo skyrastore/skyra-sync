@@ -453,8 +453,9 @@ export async function refundDoCore(id, extra, actor) {
 async function setProductHidden(id, extra, actor) {
   const want = String(extra || "");
   if (!["on", "off"].includes(want)) return refuse("extra harus on/off", 400);
-  const { data: cur } = await supabase.from("products").select("id, name, is_available, admin_hidden").eq("id", id).maybeSingle();
+  const { data: cur } = await supabase.from("products").select("id, name, is_available, admin_hidden, supplier").eq("id", id).maybeSingle();
   if (!cur) return refuse("Produk tidak ditemukan", 404);
+  if (cur.supplier === "heart") return refuse("Produk Heart diatur dari menu Heart", 409);
   const patch = want === "on" ? { admin_hidden: true, is_available: false } : { admin_hidden: false };
   const { data: prod, error } = await supabase.from("products").update(patch).eq("id", id).select("id, name, is_available, admin_hidden").single();
   if (error || !prod) return refuse(`Gagal menyimpan: ${error?.message || "?"}`);

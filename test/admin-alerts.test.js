@@ -35,3 +35,32 @@ test("tidak melempar error walau DB/push gagal", async () => {
   const r = await recordAlert("⚠️ test penting", {}, { supabase: bad, pushAlert: async () => { throw new Error("x"); } });
   assert.equal(r.level, "important");
 });
+
+test("price guard: panel & notif HP tanpa angka modal (panelText + scrub)", async () => {
+  const pushed = [];
+  const before = db.tables.admin_alerts.length;
+  const tgText = "💸 <b>Modal UniPlay > harga jual</b>\n\nOrder: <code>SKY-20261213-ABC123</code>\nModal UniPlay: <b>Rp 21.500</b>\nHarga jual: <b>Rp 20.000</b>";
+  await recordAlert(tgText, {
+    kind: "price_guard", level: "important", orderCode: "SKY-20261213-ABC123",
+    panelText: "💸 Modal UniPlay > harga jual\nOrder: SKY-20261213-ABC123\nHarga jual: Rp 20.000",
+  }, { supabase: db, pushAlert: async (p) => pushed.push(p) });
+  const row = db.tables.admin_alerts[before];
+  assert.equal(row.kind, "price_guard");
+  assert.doesNotMatch(row.title + row.body, /21\.500/);
+  assert.doesNotMatch(JSON.stringify(pushed), /21\.500/);
+});
+
+test("scrub: baris modal/laba/cost tanpa panelText tetap disamarkan", async () => {
+  const { scrubSensitive } = await import("../src/admin-alerts.js");
+  assert.equal(scrubSensitive("Modal UniPlay: Rp 21.500\nHarga jual: Rp 20.000"), "Modal UniPlay: (disembunyikan)\nHarga jual: Rp 20.000");
+  assert.equal(scrubSensitive("UniPlay cost Rp 21.500 > sell price Rp 20.000"), "UniPlay cost (disembunyikan) > sell price Rp 20.000");
+  assert.equal(scrubSensitive("Laba hari ini Rp1.000.000"), "Laba hari ini (disembunyikan)");
+});
+
+test("dedup: alasan price guard dikenali (notifyFailed tidak mencatat ulang)", async () => {
+  const { isPriceGuardReason } = await import("../src/admin-alerts.js");
+  assert.equal(isPriceGuardReason("UniPlay cost Rp 21.500 > sell price Rp 20.000"), true);
+  assert.equal(isPriceGuardReason("price guard: UniPlay cost Rp 1 > sell price Rp 0"), true);
+  assert.equal(isPriceGuardReason("UniPlay FAILED: no reason"), false);
+  assert.equal(isPriceGuardReason(null), false);
+});

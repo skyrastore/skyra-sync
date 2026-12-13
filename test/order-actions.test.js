@@ -110,3 +110,12 @@ test("audit row written for a real change", async () => {
   releaseSheet?.();
   await _drainSideEffects();
 });
+
+test("set_product_hidden menolak produk Heart (diatur dari menu Heart)", async () => {
+  const PID = "33333333-3333-4333-8333-333333333333";
+  (db.tables.products ||= []).push({ id: PID, name: "Instant 100 Heart", supplier: "heart", is_available: false, admin_hidden: false });
+  const r = await ORDER_ACTIONS.set_product_hidden(PID, "on", actor);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /menu Heart/);
+  assert.equal(db.tables.products.find((p) => p.id === PID).admin_hidden, false);
+});

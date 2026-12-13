@@ -24,6 +24,7 @@ export function makeDb(tables) {
         return q;
       },
       eq(c, v) { filters.push((r) => r[c] === v); return q; },
+      neq(c, v) { filters.push((r) => r[c] !== v); return q; },
       in(c, vs) { filters.push((r) => vs.includes(r[c])); return q; },
       is(c, v) { filters.push((r) => (v === null ? r[c] == null : r[c] === v)); return q; },
       order() { return q; },

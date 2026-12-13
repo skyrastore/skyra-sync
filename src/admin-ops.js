@@ -19,6 +19,10 @@ import { pullPricelist, fetchGifters } from "./sheet-sync.js";
 import { getSaldo } from "./uniplay.js";
 import { postBalanceUpdate } from "./nightly-balance.js";
 
+// Produk/game Heart diatur dari menu Heart (pricelist & cutover), bukan dari toggle umum.
+export const HEART_GAME_SLUG = "heart-sky-service";
+export const HEART_REFUSE_MSG = "Produk Heart diatur dari menu Heart";
+
 const fmtIDR = (n) => "Rp" + Math.round(Number(n || 0)).toLocaleString("id-ID");
 const ok = (message, data) => ({ status: 200, ok: true, message, data });
 const refuse = (message, status = 400) => ({ status, ok: false, message });
@@ -179,6 +183,7 @@ export async function handleOps(action, params, actor, deps = {}) {
       const slug = str(p.slug, 80);
       const on = p.on === true || p.on === "true";
       if (!slug) return refuse("Game wajib");
+      if (slug === HEART_GAME_SLUG) return refuse(HEART_REFUSE_MSG, 409);
       const { data, error } = await db.from("games").update({ is_active: on }).eq("slug", slug).select("name");
       if (error || !data?.length) return refuse("Game tidak ditemukan", 404);
       await audit(db, actor, "game_toggle", { slug, is_active: !on }, { slug, is_active: on });
@@ -189,7 +194,10 @@ export async function handleOps(action, params, actor, deps = {}) {
       const id = str(p.product_id, 40);
       const on = p.on === true || p.on === "true";
       if (!/^[0-9a-f-]{36}$/i.test(id)) return refuse("Produk tidak valid");
-      const { data, error } = await db.from("products").update({ is_available: on }).eq("id", id).select("name, supplier_sku");
+      const { data: cur, error: curErr } = await db.from("products").select("supplier").eq("id", id).maybeSingle();
+      if (curErr || !cur) return refuse("Produk tidak ditemukan", 404);
+      if (cur.supplier === "heart") return refuse(HEART_REFUSE_MSG, 409);
+      const { data, error } = await db.from("products").update({ is_available: on }).eq("id", id).neq("supplier", "heart").select("name, supplier_sku");
       if (error || !data?.length) return refuse("Produk tidak ditemukan", 404);
       await audit(db, actor, "stock_toggle", { product_id: id, is_available: !on }, { product_id: id, sku: data[0].supplier_sku, is_available: on });
       return ok(`${data[0].name} ${on ? "ada stok" : "stok habis"}`);

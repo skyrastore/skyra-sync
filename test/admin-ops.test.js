@@ -73,6 +73,19 @@ test("game & stock toggle", async () => {
   assert.equal(db.tables.products[0].is_available, false);
 });
 
+test("game & stock toggle: produk/game Heart ditolak", async () => {
+  db.tables.games.push({ slug: "heart-sky-service", name: "Heart", is_active: true });
+  db.tables.products.push({ id: "22222222-2222-4222-8222-222222222222", name: "Instant 100 Heart", supplier: "heart", supplier_sku: "heart-instant-100", is_available: false });
+  const g = await handleOps("ops_game_toggle", { slug: "heart-sky-service", on: false }, actor);
+  assert.equal(g.ok, false);
+  assert.match(g.message, /menu Heart/);
+  assert.equal(db.tables.games.find((x) => x.slug === "heart-sky-service").is_active, true);
+  const s = await handleOps("ops_stock_toggle", { product_id: "22222222-2222-4222-8222-222222222222", on: true }, actor);
+  assert.equal(s.ok, false);
+  assert.match(s.message, /menu Heart/);
+  assert.equal(db.tables.products.find((x) => x.supplier === "heart").is_available, false);
+});
+
 test("gifters: kolom rate/modal/akun dibuang", async () => {
   const r = await handleOps("ops_gifters", {}, actor);
   assert.equal(r.ok, true);

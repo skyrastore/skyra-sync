@@ -27,6 +27,7 @@ export function stripTgHtml(text) {
 export function guessKind(plain) {
   const t = plain.toLowerCase();
   if (t.includes("client error")) return "client_error";
+  if (t.includes("price guard") || t.includes("modal uniplay")) return "price_guard";
   if (t.includes("qris gopay") || t.includes("gopay")) return "gopay";
   if (t.includes("ipaymu")) return "ipaymu";
   if (t.includes("reconcile")) return "reconcile";
@@ -55,11 +56,28 @@ function extractOrderCode(plain) {
   return m ? m[1] : null;
 }
 
+// Panel & notif HP tidak boleh memuat angka modal/laba/biaya supplier
+// (admin tidak melihat modal). Angka Rp di baris modal/laba/cost disamarkan.
+const SENSITIVE_RP = /((?:modal|laba|profit|cost|biaya supplier)[^\n]*?)Rp\s?[\d.,]+/gi;
+export function scrubSensitive(plain) {
+  // Satu lintasan global: hanya angka Rp PERTAMA setelah kata modal/laba/cost
+  // pada tiap kemunculan yang disamarkan (harga jual tetap tampil).
+  return String(plain ?? "").replace(SENSITIVE_RP, "$1(disembunyikan)");
+}
+
+// Alasan gagal dari price guard (fulfill.js) — sudah diumumkan oleh
+// notifyAdmin kind price_guard, jadi notifyFailed tidak mencatat ulang.
+export function isPriceGuardReason(reason) {
+  return /^(price guard: )?UniPlay cost Rp /.test(String(reason || ""));
+}
+
 // Catat peringatan; tidak pernah melempar error (pemanggil tetap jalan).
+// meta.panelText (opsional): teks khusus panel/notif HP, menggantikan text
+// (dipakai bila pesan Telegram memuat data yang tidak boleh tampil di panel).
 export async function recordAlert(text, meta = {}, deps = {}) {
   const db = deps.supabase || supabase;
   const push = deps.pushAlert || pushAlert;
-  const plain = stripTgHtml(text);
+  const plain = scrubSensitive(stripTgHtml(meta.panelText ?? text));
   if (!plain) return { skipped: "empty" };
   const { kind, level } = classify(plain, meta);
   const lines = plain.split("\n").map((l) => l.trim()).filter(Boolean);
