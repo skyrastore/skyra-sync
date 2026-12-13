@@ -112,7 +112,7 @@ function pgAdapter(db) {
       try {
         const keys = Object.keys(args);
         const sql = `select public.${fn}(${keys.map((k, i) => `${k} => $${i + 1}`).join(", ")}) as r`;
-        const r = await db.query(sql, keys.map((k) => args[k]));
+        const r = await db.query(sql, keys.map((k) => (args[k] && typeof args[k] === "object" ? JSON.stringify(args[k]) : args[k])));
         return { data: r.rows[0]?.r ?? null, error: null };
       } catch (e) {
         return { data: null, error: { message: e.message } };

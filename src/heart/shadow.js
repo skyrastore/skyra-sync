@@ -11,13 +11,21 @@
 //   2. buildMigration + keputusan owner (migrate-decisions) + rekonsiliasi.
 //      Rekonsiliasi/paritas payroll tidak cocok → BERHENTI, Supabase tidak
 //      disentuh.
-//   3. Isi staging lalu heart_migrate_commit(p_quiet := true) — satu transaksi:
-//      verifikasi gagal = rollback total, data sinkron sebelumnya tetap.
+//   3. SINKRON INKREMENTAL (migrasi 2026121309): hash per baris disimpan di
+//      heart_sync_state; hanya baris yang berubah di-upsert (batch kecil, tiap
+//      RPC jauh di bawah statement_timeout 8 dtk), baris yang hilang dari
+//      sumber dihapus (HANYA baris legacy). Order yang tidak berubah tidak
+//      disentuh → reviews/order_cost_ledger tidak ter-cascade, wallet_tx/
+//      vouchers_claimed/admin_audit_log tidak ter-null, user_id tetap.
+//      Lalu heart_migrate_actual() dicocokkan dengan angka sumber; selisih →
+//      ulang sekali dengan hash dikosongkan (upsert semua, tetap tanpa hapus),
+//      masih selisih → gagal + peringatan.
 //   4. Catat status di heart_settings (shadow_*). Audit hanya bila angka
 //      berubah / dipicu admin; peringatan panel gagal maks. 1× per 6 jam.
 // Tidak pernah mengirim Telegram/WA/email (notify.call diam di mode bayangan).
 // ═══════════════════════════════════════════════════════════
 
+import crypto from "node:crypto";
 import * as M from "./migrate.js";
 import { OWNER_DECISIONS } from "./migrate-decisions.js";
 import { heartShadow } from "./enabled.js";
@@ -79,6 +87,141 @@ export async function stageAndCommitShadow(db, plan, { currentMonth } = {}) {
   return data;
 }
 
+// ── Sinkron inkremental ──────────────────────────────────────────────
+// Jenis per-baris: kunci stabil → upsert hanya yang hash-nya berubah.
+export const ROW_KEYS = {
+  workers: (r) => r.name,
+  orders: (r) => r.id,
+  heart_orders: (r) => r.order_id,
+  deliveries: (r) => r.legacy_key,
+  legacy_logs: (r) => r.legacy_key,
+  adjustments: (r) => r.legacy_key,
+};
+// Jenis kecil: diganti utuh bila hash jenisnya berubah.
+export const SMALL_KINDS = ["status_log", "payroll_months", "settings", "blacklist"];
+// Ukuran batch per RPC (diukur dengan snapshot asli: ≤ ±1 dtk per batch).
+export const BATCH = { workers: 100, orders: 150, heart_orders: 150, deliveries: 400, legacy_logs: 400, adjustments: 300, delete: 500 };
+
+export function stableStringify(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v === undefined ? null : v);
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
+  return `{${Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(",")}}`;
+}
+export function rowHash(row) {
+  return crypto.createHash("sha1").update(stableStringify(row)).digest("hex");
+}
+
+async function rpc(db, fn, args) {
+  const { data, error } = await db.rpc(fn, args);
+  if (error) throw new Error(`${fn}: ${error.message}`);
+  return data;
+}
+
+const EXACT_KEYS = ["orders", "heart_orders", "deliveries", "deliveries_amount", "legacy_logs", "adjustments", "sum_sent", "running"];
+const MONEY_KEYS = ["deliveries_wage", "adjustments_idr", "omzet_idr"];
+/** Bandingkan heart_migrate_actual() dengan angka sumber (sama seperti cek di SQL commit). */
+export function compareActual(act, exp) {
+  const bad = [];
+  for (const k of EXACT_KEYS) if (Number(act?.[k]) !== Number(exp?.[k])) bad.push(`${k}: harap ${exp?.[k]}, DB ${act?.[k]}`);
+  for (const k of MONEY_KEYS) if (Math.abs(Number(act?.[k]) - Number(exp?.[k])) > 1) bad.push(`${k}: harap ${exp?.[k]}, DB ${act?.[k]}`);
+  for (const [k, v] of Object.entries(exp?.wage_by_worker_month || {})) {
+    const got = Number(act?.wage_by_worker_month?.[k] || 0);
+    if (Math.abs(got - Number(v)) > 1) bad.push(`upah ${k}: harap ${v}, DB ${got}`);
+  }
+  return bad;
+}
+
+/** Hitung rencana tulis (murni): baris berubah + kunci hilang per jenis. */
+export function diffPlan(payload, state) {
+  const out = { upsert: {}, remove: {}, replace: {} };
+  for (const [kind, keyOf] of Object.entries(ROW_KEYS)) {
+    const old = state[kind] || {};
+    const seen = new Set();
+    const rows = [];
+    for (const r of payload[kind] || []) {
+      const key = keyOf(r);
+      if (key == null || key === "") throw new Error(`sinkron: baris ${kind} tanpa kunci`);
+      if (seen.has(String(key))) throw new Error(`sinkron: kunci ${kind} dobel (${key})`);
+      seen.add(String(key));
+      const h = rowHash(r);
+      // Worker (beberapa baris) selalu ditulis: sheet lama = sumber kebenaran limit/status/upah.
+      if (kind === "workers" || old[key] !== h) rows.push({ ...r, _key: String(key), _hash: h });
+    }
+    out.upsert[kind] = rows;
+    out.remove[kind] = Object.keys(old).filter((k) => !seen.has(k));
+  }
+  for (const kind of SMALL_KINDS) {
+    const h = rowHash(payload[kind] || []);
+    if ((state[kind] || {})["*"] !== h) out.replace[kind] = { rows: payload[kind] || [], hash: h };
+  }
+  return out;
+}
+
+async function applyDiff(db, d, batch, stats) {
+  const up = async (kind) => {
+    for (const part of M.chunk(d.upsert[kind] || [], batch[kind] || 200)) {
+      await rpc(db, "heart_sync_upsert", { p_kind: kind, p_rows: part });
+      stats.upserted[kind] = (stats.upserted[kind] || 0) + part.length;
+      stats.rpc++;
+    }
+  };
+  const del = async (kind) => {
+    for (const part of M.chunk(d.remove[kind] || [], batch.delete)) {
+      await rpc(db, "heart_sync_delete", { p_kind: kind, p_keys: part });
+      stats.deleted[kind] = (stats.deleted[kind] || 0) + part.length;
+      stats.rpc++;
+    }
+  };
+  // Urutan menjaga FK: worker → order → heart_orders → (hapus dulu, lalu upsert) kiriman/log/penyesuaian
+  // → jenis kecil → order lama yang hilang dari sumber (setelah kiriman & lognya terhapus/terlepas).
+  await up("workers");
+  await up("orders");
+  await up("heart_orders");
+  for (const kind of ["deliveries", "legacy_logs", "adjustments"]) {
+    await del(kind);
+    await up(kind);
+  }
+  for (const [kind, v] of Object.entries(d.replace)) {
+    await rpc(db, "heart_sync_replace", { p_kind: kind, p_rows: v.rows, p_hash: v.hash });
+    stats.replaced.push(kind);
+    stats.rpc++;
+  }
+  await del("heart_orders");
+}
+
+/**
+ * Sinkron inkremental satu kali. Kembalikan { ok, actual, expected, writes }.
+ * Selisih rekonsiliasi → ulang sekali dengan hash dikosongkan; masih selisih → throw.
+ */
+export async function incrementalSync(db, plan, { currentMonth, batch = BATCH } = {}) {
+  const payload = M.stagePayload(plan, currentMonth ? { currentMonth } : {});
+  const expected = payload.expected[0];
+  await rpc(db, "heart_sync_guard", {});
+  const run = async () => {
+    const state = {};
+    for (const kind of [...Object.keys(ROW_KEYS), ...SMALL_KINDS]) state[kind] = (await rpc(db, "heart_sync_state_get", { p_kind: kind })) || {};
+    const d = diffPlan(payload, state);
+    const stats = { upserted: {}, deleted: {}, replaced: [], rpc: 0 };
+    await applyDiff(db, d, batch, stats);
+    const actual = await rpc(db, "heart_migrate_actual", {});
+    return { actual, stats, bad: compareActual(actual, expected) };
+  };
+  let r = await run();
+  let retried = false;
+  if (r.bad.length) {
+    retried = true;
+    await rpc(db, "heart_sync_reset_state", {});
+    r = await run();
+  }
+  if (r.bad.length) {
+    const err = new Error(`verifikasi GAGAL → ${r.bad.slice(0, 5).join("; ")}`);
+    err.code = "verify";
+    throw err;
+  }
+  const writes = Object.entries(r.stats.upserted).filter(([k]) => k !== "workers").reduce((a, [, b]) => a + b, 0) + Object.values(r.stats.deleted).reduce((a, b) => a + b, 0) + r.stats.replaced.length;
+  return { ok: true, actual: r.actual, expected, writes, stats: r.stats, retried };
+}
+
 let running = null;
 
 async function readShadowSettings(db) {
@@ -109,7 +252,7 @@ export async function runShadowSync({ label = "manual", actor = null, deps = {} 
     try {
       const snap = deps.snapshot || (await fetchHeartSnapshot({ fetchImpl: deps.fetchImpl, env }));
       const plan = planFromSnapshot(snap, "decisions" in deps ? { decisions: deps.decisions } : {});
-      const res = await stageAndCommitShadow(db, plan);
+      const res = await incrementalSync(db, plan);
       const actual = shortActual(res?.actual);
       const changed = prev.shadow_last_actual !== JSON.stringify(actual);
       await writeShadowSettings(db, {
@@ -124,10 +267,10 @@ export async function runShadowSync({ label = "manual", actor = null, deps = {} 
           admin_label: actor?.label || "mode bayangan",
           source: "heart_shadow",
           action: "heart_shadow_sync",
-          after: { label, actual, ms: Date.now() - t0 },
+          after: { label, actual, writes: res.writes, retried: res.retried, ms: Date.now() - t0 },
         });
       }
-      return { ok: true, message: `Sinkron OK (${actual.heart_orders} order, ${actual.running} berjalan, ${((Date.now() - t0) / 1000).toFixed(1)} dtk)`, data: { actual, changed, at: now.toISOString() } };
+      return { ok: true, message: `Sinkron OK (${actual.heart_orders} order, ${actual.running} berjalan, ${res.writes} baris berubah, ${((Date.now() - t0) / 1000).toFixed(1)} dtk)`, data: { actual, changed, writes: res.writes, stats: res.stats, at: now.toISOString() } };
     } catch (e) {
       const msg = String(e?.message || e).slice(0, 300);
       await writeShadowSettings(db, { shadow_last_sync_at: now.toISOString(), shadow_last_error: msg }).catch(() => {});

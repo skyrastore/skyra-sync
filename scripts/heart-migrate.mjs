@@ -106,7 +106,7 @@ export async function pgliteDb(migDir) {
   const { PGlite } = await import("@electric-sql/pglite");
   const db = new PGlite();
   await db.exec(PGLITE_STUB);
-  for (const f of fs.readdirSync(path.join(migDir, "migrations")).filter((x) => /^202612130[1-68]_/.test(x)).sort()) {
+  for (const f of fs.readdirSync(path.join(migDir, "migrations")).filter((x) => /^202612130[1-689]_/.test(x)).sort()) {
     await db.exec(fs.readFileSync(path.join(migDir, "migrations", f), "utf8"));
   }
   return db;
