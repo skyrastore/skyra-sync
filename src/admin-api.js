@@ -14,6 +14,7 @@ import { ORDER_ACTIONS } from "./order-actions.js";
 import { fetchGifters } from "./sheet-sync.js";
 import { handleHeartAdmin } from "./heart/api.js";
 import { sendTestPush } from "./admin-push.js";
+import { handleOps } from "./admin-ops.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REPLAY_TTL_MS = 10 * 60 * 1000;
@@ -79,6 +80,20 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
 
   // Heart (Sky): action heart_* → modul src/heart (503 bila HEART_ENABLED != true).
   if (action.startsWith("heart_")) return handleHeartAdmin(action, body, actor, respond, res);
+
+  // Pengganti perintah Telegram non-order (src/admin-ops.js). PIN untuk
+  // ops_wallet_adjust sudah dicek di web sebelum bridge dipanggil.
+  if (action.startsWith("ops_")) {
+    try {
+      const r = await handleOps(action, body?.params, actor);
+      const { status = 200, ...rest } = r || {};
+      console.log(`[admin/action] ${action} by ${actor.label || "?"} → ${status} ${rest.message || ""}`);
+      return respond(res, status, rest);
+    } catch (e) {
+      console.error(`[admin/action] ${action} error:`, e?.message || e);
+      return respond(res, 500, { ok: false, message: "server error" });
+    }
+  }
 
   // Read-only helper: gifter names + remaining $ for the pick/change UI.
   if (action === "list_gifters") {

@@ -333,6 +333,8 @@ async function changeGifter(id, extra, actor) {
       `🔁 <b>GIFTER DIGANTI</b> (panel)\n\n<code>${order.order_code}</code>\n` +
         `<b>${oldGifter}</b> → <b>${name}</b>\n` +
         `<i>72h di-reset. Tekan Friend Added lagi kalau pembeli sudah temenan.</i>`,
+      {},
+      { kind: "gifter_changed", level: "info", orderCode: order.order_code },
     ));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
   sideEffect(id, "notifyPaid", () => notifyPaid(order));

@@ -13,6 +13,16 @@ export function makeDb(tables) {
       update(p) { op = "update"; patch = p; return q; },
       delete() { op = "delete"; return q; },
       insert(r) { op = "insert"; insertRows = Array.isArray(r) ? r : [r]; return q; },
+      upsert(r, opts = {}) {
+        const key = opts.onConflict || "id";
+        for (const row of Array.isArray(r) ? r : [r]) {
+          const hit = rows.find((x) => x[key] === row[key]);
+          if (hit) Object.assign(hit, structuredClone(row));
+          else rows.push(structuredClone(row));
+        }
+        op = "noop";
+        return q;
+      },
       eq(c, v) { filters.push((r) => r[c] === v); return q; },
       in(c, vs) { filters.push((r) => vs.includes(r[c])); return q; },
       is(c, v) { filters.push((r) => (v === null ? r[c] == null : r[c] === v)); return q; },
@@ -20,6 +30,7 @@ export function makeDb(tables) {
       limit() { return q; },
       run() {
         calls.push({ table: name, op });
+        if (op === "noop") return { data: [], error: null };
         if (op === "insert") { rows.push(...insertRows.map((r) => ({ id: crypto.randomUUID(), ...r }))); return { data: insertRows, error: null }; }
         const hit = rows.filter((r) => filters.every((f) => f(r)));
         if (op === "update") hit.forEach((r) => Object.assign(r, structuredClone(patch)));

@@ -507,7 +507,7 @@ async function handleClientError(req, res) {
     (ua ? `🧭 <code>${ua}</code>\n` : "") +
     (stackLine ? `<pre>${stackLine}</pre>` : "");
 
-  notifyAdmin(text).catch((e) => console.error("[client-error] notifyAdmin failed:", e?.message || e));
+  notifyAdmin(text, {}, { kind: "client_error", level: "info" }).catch((e) => console.error("[client-error] notifyAdmin failed:", e?.message || e));
 
   return respond(res, 200, { ok: true });
 }

@@ -10,6 +10,7 @@
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { pushPaidOnce } from "./admin-push.js";
+import { recordAlert } from "./admin-alerts.js";
 import { invoiceLinkFor } from "./wa-invoice.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { getSaldo } from "./uniplay.js";
@@ -27,6 +28,12 @@ const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const SITE_URL = process.env.PUBLIC_SITE_URL || "https://skyra.id";
 
+// Owner 13/12/2026: semua urusan pindah ke admin panel. TG_BOT_ENABLED=false
+// → bot tidak polling, tidak menerima perintah, dan tidak mengirim pesan apa
+// pun. notifyAdmin tetap tercatat di panel (admin_alerts) + notif HP.
+// Kode bot tidak dihapus supaya bisa dinyalakan lagi saat darurat.
+export const TG_BOT_ENABLED = String(process.env.TG_BOT_ENABLED ?? "true").toLowerCase() !== "false";
+
 const API = `https://api.telegram.org/bot${TOKEN}`;
 
 // Track message_id per order for editing after state changes
@@ -36,6 +43,7 @@ const orderMessageMap = new Map(); // orderId → telegram message_id
 // Low-level: send / edit / answer callback
 // ─────────────────────────────────────────────
 async function tg(method, body) {
+  if (!TG_BOT_ENABLED) return { ok: false, description: "telegram disabled (TG_BOT_ENABLED=false)" };
   if (!TOKEN) {
     console.warn("⚠️  TELEGRAM_BOT_TOKEN not set, skipping", method);
     return null;
@@ -98,7 +106,11 @@ async function send(text, extra = {}) {
 // Owner-facing alert used by handlers that hit a condition the model
 // can't resolve (unmapped gateway status, surprising webhook payload).
 // Thin export over `send` so the HTML + chat-id convention stays here.
-export async function notifyAdmin(text, extra = {}) {
+// meta (opsional): { kind, level: "info"|"important", orderCode, title }
+// → selalu dicatat di panel (Peringatan); Telegram hanya kalau bot menyala.
+export async function notifyAdmin(text, extra = {}, meta = {}) {
+  await recordAlert(text, meta);
+  if (!TG_BOT_ENABLED) return { ok: true, skipped: "telegram disabled" };
   return await send(text, extra);
 }
 
@@ -505,7 +517,7 @@ export async function notifyPaid(order) {
   if (order && !order.tg_paid_notified_at) {
     pushPaidOnce(order).catch((e) => console.warn("[push] paid gagal:", e?.message || e));
   }
-  if (!TG_NOTIFY_PAID) {
+  if (!TG_NOTIFY_PAID || !TG_BOT_ENABLED) {
     if (order?.id && !order.tg_paid_notified_at) {
       await supabase.from("orders").update({ tg_paid_notified_at: new Date().toISOString() }).eq("id", order.id);
     }
@@ -689,6 +701,14 @@ export async function notifyFulfilled(order, cb = null) {
 }
 
 export async function notifyFailed(order, reason, cb = null) {
+  // Gagal otomatis (supplier/poller) → peringatan panel + notif HP. Gagal
+  // yang ditandai admin sendiri tidak perlu diumumkan balik.
+  if (reason !== "Manual admin override" && reason !== "(refund cancelled)") {
+    await recordAlert(
+      `❌ <b>ORDER FAILED</b> ${esc(order?.order_code || "")}\n${esc(order?.product_name || "")}\n${esc(reason || "")}`,
+      { kind: "order_failed", level: "important", orderCode: order?.order_code || null },
+    );
+  }
   const keyboard = isHeartOrder(order) ? { inline_keyboard: [] } : {
     inline_keyboard: [
       [
@@ -2237,6 +2257,22 @@ async function pollUpdates() {
 }
 
 export async function startBot() {
+  if (!TG_BOT_ENABLED) {
+    console.log("🔕 Telegram bot dimatikan (TG_BOT_ENABLED=false) — semua lewat admin panel");
+    // Pengingat saldo real 22:00 WIB pindah ke panel (Peringatan + notif HP).
+    try {
+      startNightlyBalance(() =>
+        recordAlert("🌙 Waktunya input saldo real malam ini\nBuka Saldo → Input saldo real (gifter, login, roblox).", {
+          kind: "saldo_real",
+          level: "important",
+          title: "🌙 Waktunya input saldo real",
+        }),
+      );
+    } catch (e) {
+      console.error("startNightlyBalance failed, continuing:", e?.message || e);
+    }
+    return;
+  }
   if (!TOKEN || !CHAT_ID) {
     console.warn("⚠️  Telegram bot NOT started — TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID missing");
     return;
