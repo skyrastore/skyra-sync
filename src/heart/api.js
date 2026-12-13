@@ -21,10 +21,21 @@
 // ═══════════════════════════════════════════════════════════
 
 import { verifyBridgeSignature, rememberRequestId } from "../admin-api.js";
-import { heartEnabled } from "./enabled.js";
+import { heartEnabled, heartShadow, SHADOW_REFUSE_MSG } from "./enabled.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DISABLED = { ok: false, message: "Heart belum aktif" };
+
+// Mode bayangan: aksi admin yang tetap boleh (baca / sinkron / whitelist login).
+// Semua aksi lain (kirim, split, assign, refund, payroll, resign, limit, status,
+// setting, pricelist, blacklist, tambah/hapus worker, cancel/edit) DITOLAK.
+export const SHADOW_ADMIN_ALLOWED = new Set(["heart_payroll", "heart_shadow_sync", "heart_shadow_status", "heart_whitelist_set"]);
+export function shadowRefusesAdmin(action, shadow = heartShadow()) {
+  return shadow && !SHADOW_ADMIN_ALLOWED.has(action);
+}
+export function shadowRefusesWorker(action, readSet, shadow = heartShadow()) {
+  return shadow && !readSet.has(action);
+}
 
 function cleanParams(p) {
   if (!p || typeof p !== "object" || Array.isArray(p)) return {};
@@ -46,6 +57,7 @@ export async function handleHeartAdmin(action, body, actor, respond, res) {
   const { HEART_ADMIN_ACTIONS } = await import("./actions.js");
   const fn = Object.prototype.hasOwnProperty.call(HEART_ADMIN_ACTIONS, action) ? HEART_ADMIN_ACTIONS[action] : null;
   if (!fn) return respond(res, 400, { ok: false, message: "action tidak dikenal" });
+  if (shadowRefusesAdmin(action)) return respond(res, 403, { ok: false, message: SHADOW_REFUSE_MSG, shadow: true });
   const params = cleanParams(body?.params);
   if (params.order_id && !UUID_RE.test(params.order_id)) return respond(res, 400, { ok: false, message: "order_id tidak valid" });
   try {
@@ -106,6 +118,7 @@ export async function handleWorkerAction(req, res, { readBody, respond }) {
   if (!fn) return respond(res, 400, { ok: false, message: "action tidak dikenal" });
   const params = cleanParams(body?.params);
   if (params.order_id && !UUID_RE.test(params.order_id)) return respond(res, 400, { ok: false, message: "order_id tidak valid" });
+  if (shadowRefusesWorker(action, HEART_WORKER_READ_ACTIONS)) return respond(res, 403, { ok: false, message: SHADOW_REFUSE_MSG, shadow: true });
   if (shape.viewAsWorkerId && !HEART_WORKER_READ_ACTIONS.has(action)) {
     return respond(res, 403, { ok: false, message: "Mode lihat: aksi ini tidak diizinkan." });
   }

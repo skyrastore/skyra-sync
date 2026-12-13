@@ -626,6 +626,7 @@ async function workerMe(worker) {
     next_reset_at: L.nextResetAt(now, st.resetHour).toISOString(),
     testing: st.testing,
     server_time: now.toISOString(),
+    shadow: await (await import("./shadow.js")).shadowStatus(supabase),
   });
 }
 async function workerQueue(worker) {
@@ -1497,4 +1498,50 @@ export const HEART_ADMIN_ACTIONS = {
   heart_price_set: (p, a) => priceSet(p, a),
   heart_bulk_set_received: (p, a) => bulkSetReceived(p, a),
   heart_worker_delete: (p, a) => workerDelete(p, a),
+  // Mode bayangan / login worker
+  heart_shadow_sync: async (_p, a) => {
+    const S = await import("./shadow.js");
+    const r = await S.runShadowSync({ label: "admin", actor: a });
+    return r.ok ? ok(r.message, r.data) : refuse(r.message, 502);
+  },
+  heart_shadow_status: async () => ok("shadow", await (await import("./shadow.js")).shadowStatus(supabase)),
+  heart_whitelist_set: (p, a) => whitelistSet(p, a),
 };
+
+// Pasang/ganti email Google login untuk worker yang SUDAH ada (mis. hasil
+// sinkron mode bayangan). Tidak mengubah limit/status/upah. Email kosong =
+// cabut whitelist (role worker yang sudah diklaim tetap dicabut juga).
+async function whitelistSet(p, actor) {
+  const w = await loadWorker(p.worker_id);
+  if (!w) return refuse("Worker tidak ditemukan", 404);
+  if (w.status !== "active") return refuse("Hanya worker aktif yang bisa diberi akses login.");
+  const email = normEmail(p.email);
+  const { data: cur } = await supabase.from("heart_worker_whitelist").select("email, claimed_user_id").eq("worker_id", w.id).maybeSingle();
+  if (!email) {
+    if (!cur) return refuse("Belum ada email login.", 400);
+    await supabase.from("heart_worker_whitelist").delete().eq("worker_id", w.id);
+    if (w.user_id) {
+      await supabase.from("user_roles").delete().eq("user_id", w.user_id).eq("role", "worker");
+      await supabase.from("heart_workers").update({ user_id: null }).eq("id", w.id);
+    }
+    await audit(actor, "heart_admin", "heart_whitelist_set", null, { worker: w.name, email: cur.email }, { worker: w.name, email: null });
+    return ok(`Akses login ${w.name} dicabut.`);
+  }
+  if (!EMAIL_RE.test(email)) return refuse("Email Google tidak valid", 400);
+  if (cur?.email === email) return ok("Tidak ada perubahan");
+  const { data: taken } = await supabase.from("heart_worker_whitelist").select("worker_id").eq("email", email).maybeSingle();
+  if (taken && taken.worker_id !== w.id) return refuse("Email sudah dipakai worker lain.");
+  if (cur) {
+    // Ganti email: ikatan akun lama dilepas supaya hanya email baru yang bisa klaim.
+    await supabase.from("heart_worker_whitelist").delete().eq("worker_id", w.id);
+    if (w.user_id) {
+      await supabase.from("user_roles").delete().eq("user_id", w.user_id).eq("role", "worker");
+      await supabase.from("heart_workers").update({ user_id: null }).eq("id", w.id);
+    }
+  }
+  const { error } = await supabase.from("heart_worker_whitelist").insert({ email, worker_id: w.id, created_by: isUuid(actor?.user_id) ? actor.user_id : null });
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  await supabase.from("heart_workers").update({ email }).eq("id", w.id);
+  await audit(actor, "heart_admin", "heart_whitelist_set", null, { worker: w.name, email: cur?.email || null }, { worker: w.name, email });
+  return ok(`${w.name} bisa login panel worker dengan ${email}.`);
+}

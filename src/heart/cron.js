@@ -17,15 +17,29 @@
 // ═══════════════════════════════════════════════════════════
 
 import cron from "node-cron";
-import { heartEnabled } from "./enabled.js";
+import { heartEnabled, heartShadow } from "./enabled.js";
 
 export async function startHeartCron() {
   if (!heartEnabled()) {
     console.log("💗 Heart: nonaktif (HEART_ENABLED != true)");
     return false;
   }
-  const A = await import("./actions.js");
   const tz = { timezone: "Asia/Jakarta" };
+  if (heartShadow()) {
+    // Mode bayangan: TIDAK ada router/release/expire/payroll/pengingat/backup/
+    // sheet HEART WEB. Hanya sinkron data dari sheet Heart lama tiap 30 menit.
+    const S = await import("./shadow.js");
+    const sync = (label) => () =>
+      S.runShadowSync({ label }).then(
+        (r) => console.log(`[heart-shadow] ${label}: ${r?.message || "-"}`),
+        (e) => console.error(`[heart-shadow] ${label} error:`, e?.message || e),
+      );
+    cron.schedule("*/30 * * * *", sync("cron"), tz);
+    console.log("💗 Heart: MODE BAYANGAN (sinkron tiap 30 menit, aksi tulis ditolak)");
+    sync("startup")();
+    return true;
+  }
+  const A = await import("./actions.js");
   const run = (label, fn) => () =>
     fn().then(
       (r) => r?.message && console.log(`[heart-cron] ${label}: ${r.message}`),

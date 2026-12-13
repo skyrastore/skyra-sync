@@ -7,13 +7,13 @@
 // tetap jadi cadangan. Tanpa HEART_ENABLED=true tidak melakukan apa pun.
 // ═══════════════════════════════════════════════════════════
 
-import { heartEnabled } from "./enabled.js";
+import { heartEnabled, heartShadow } from "./enabled.js";
 
 export const HEART_SLUG = "heart-sky-service";
 export const isHeartOrder = (o) => !!o && (o.supplier === "heart" || o.game_slug === HEART_SLUG);
 
 export async function kickHeartRouter(order, label = "paid", { retryMs = 4000 } = {}) {
-  if (!heartEnabled() || !isHeartOrder(order)) return null;
+  if (!heartEnabled() || heartShadow() || !isHeartOrder(order)) return null;
   try {
     const A = await import("./actions.js");
     const r = await A.runRouter({ label: `router:${label}` });

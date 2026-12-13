@@ -80,6 +80,8 @@ export async function syncHeartSheet({ windowDays = 45, supabase, fetchImpl = fe
   const url = env.APPS_SCRIPT_URL;
   const key = env.APPS_SCRIPT_SECRET;
   if (!url || !key) return { message: "APPS_SCRIPT belum di-set", pushed: 0 };
+  // Mode bayangan: data Heart masih milik sistem lama (tab HEART di LPH) → jangan dobel.
+  if (String(env.HEART_SHADOW || "").trim().toLowerCase() === "true") return { message: "mode bayangan — dilewati", pushed: 0 };
   if (!gatewayIsProduction(env) && env.HEART_SHEET_FORCE !== "true") return { message: "sandbox — dilewati", pushed: 0 };
   if (!supabase) ({ supabase } = await import("../supabase.js"));
   const since = new Date(Date.now() - windowDays * 864e5).toISOString();
