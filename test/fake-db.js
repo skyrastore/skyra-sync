@@ -1,0 +1,36 @@
+// Tiny in-memory stand-in for the supabase-js query builder (only what
+// order-actions.js / admin-push.js use).
+export function makeDb(tables) {
+  const calls = [];
+  function from(name) {
+    const rows = (tables[name] ||= []);
+    let op = "select";
+    let patch = null;
+    let insertRows = null;
+    const filters = [];
+    const q = {
+      select() { return q; },
+      update(p) { op = "update"; patch = p; return q; },
+      delete() { op = "delete"; return q; },
+      insert(r) { op = "insert"; insertRows = Array.isArray(r) ? r : [r]; return q; },
+      eq(c, v) { filters.push((r) => r[c] === v); return q; },
+      in(c, vs) { filters.push((r) => vs.includes(r[c])); return q; },
+      is(c, v) { filters.push((r) => (v === null ? r[c] == null : r[c] === v)); return q; },
+      order() { return q; },
+      limit() { return q; },
+      run() {
+        calls.push({ table: name, op });
+        if (op === "insert") { rows.push(...insertRows.map((r) => ({ id: crypto.randomUUID(), ...r }))); return { data: insertRows, error: null }; }
+        const hit = rows.filter((r) => filters.every((f) => f(r)));
+        if (op === "update") hit.forEach((r) => Object.assign(r, structuredClone(patch)));
+        if (op === "delete") hit.forEach((r) => rows.splice(rows.indexOf(r), 1));
+        return { data: hit.map((r) => structuredClone(r)), error: null };
+      },
+      maybeSingle() { const r = q.run(); return Promise.resolve({ data: r.data[0] || null, error: null }); },
+      single() { const r = q.run(); return Promise.resolve({ data: r.data[0] || null, error: r.data[0] ? null : { message: "no rows" } }); },
+      then(res, rej) { return Promise.resolve(q.run()).then(res, rej); },
+    };
+    return q;
+  }
+  return { from, rpc: async () => ({ data: null, error: null }), calls, tables };
+}
