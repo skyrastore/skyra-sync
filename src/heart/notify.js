@@ -5,6 +5,8 @@
 // Addendum #2: kontak pembeli (WA wajib, email bila ada) ikut di notif worker.
 // ═══════════════════════════════════════════════════════════
 
+import { heartShadow } from "./enabled.js";
+
 const API = "https://api.telegram.org";
 
 export function heartTgConfigured() {
@@ -21,6 +23,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Hanya diulang untuk error jaringan / 429 / 5xx — 4xx lain (chat salah,
 // HTML rusak) tidak akan berhasil walau diulang. Token tidak pernah di-log.
 export async function call(method, body, { attempts = 3, fetchImpl = fetch, delays = [500, 1500] } = {}) {
+  // Mode bayangan: bot Heart lama masih dipakai sistem lama → sistem baru diam.
+  if (heartShadow()) return { ok: false, skipped: true, shadow: true };
   const token = process.env.HEART_TG_TOKEN;
   if (!token) return { ok: false, skipped: true };
   let last = { ok: false };
