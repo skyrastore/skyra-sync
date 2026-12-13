@@ -19,7 +19,7 @@ import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
-import { isManualOrder, isLegacyManual } from "./manual-order.js";
+import { isManualOrder, isLegacyManual, isLegacyNoRef, isLegacyWithRef } from "./manual-order.js";
 import {
   notifyPaid as tgNotifyPaid,
   notifyFulfilled as tgNotifyFulfilled,
@@ -45,12 +45,21 @@ const notifyRefunded = skipManual(tgNotifyRefunded);
 const renderCancelledCard = skipManual(tgRenderCancelledCard);
 const renderProcessingCard = skipManual(tgRenderProcessingCard);
 
-// Order manual lama hasil impor Sheet (origin 'sheet') = hanya tampilan.
-export const LEGACY_MSG = "Order lama dari Sheet — hanya tampilan";
+// Order manual lama hasil impor Sheet (origin 'sheet'):
+//   - tanpa ID ORDER (LEGACY-…) → hanya tampilan;
+//   - dengan ID ORDER → boleh diproses; aksi pertama menandai
+//     manual_meta.adopted_at supaya impor 30 menit tidak menimpanya lagi.
+export const LEGACY_MSG = "Order lama tanpa ID ORDER — hanya tampilan";
 export async function legacyGuard(action, id) {
   if (action === "set_product_hidden") return null;
   const cur = await load(id);
-  return cur && isLegacyManual(cur) ? refuse(LEGACY_MSG) : null;
+  if (!cur || !isLegacyManual(cur)) return null;
+  if (isLegacyNoRef(cur)) return refuse(LEGACY_MSG);
+  if (isLegacyWithRef(cur) && !cur.manual_meta?.adopted_at) {
+    const meta = { ...(cur.manual_meta || {}), adopted_at: new Date().toISOString() };
+    await supabase.from("orders").update({ manual_meta: meta }).eq("id", id).eq("order_source", "manual");
+  }
+  return null;
 }
 
 // Order Heart diselesaikan lewat menu Heart (modul src/heart), bukan aksi

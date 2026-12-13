@@ -32,6 +32,12 @@ export const LEGACY_SINCE = "2026-12-03";
 
 export const isManualOrder = (o) => o?.order_source === "manual";
 export const isLegacyManual = (o) => isManualOrder(o) && o?.manual_meta?.origin === "sheet";
+// Order lama TANPA ID ORDER (kolom N kosong → kunci LEGACY-…): tidak bisa
+// dicocokkan ke baris sheet → hanya tampilan.
+export const isLegacyNoRef = (o) => isLegacyManual(o) && String(o?.manual_ref || "").startsWith("LEGACY-");
+// Order lama DENGAN ID ORDER: dikelola penuh di panel (keputusan owner
+// "semua lewat panel"); status ditulis balik ke baris N yang sama.
+export const isLegacyWithRef = (o) => isLegacyManual(o) && !isLegacyNoRef(o) && !!String(o?.manual_ref || "").trim();
 
 // ── Metode bayar & potongan (aturan kolom BAYAR) ──
 //   QRIS > Rp100rb → ×0,993 · GOPAY POT 1K → −1.000 · PAYPAL → $ × 17.000
@@ -95,8 +101,9 @@ export function legacyKey(row, seq = 1) {
   for (const ch of base) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }
   return `LEGACY-${String(row.tanggal || "").slice(0, 10).replace(/-/g, "")}-${h.toString(36).toUpperCase()}-${seq}`;
 }
-// Prefix "MS-" (Manual Sheet): panel memakai ini untuk mengeluarkan order lama
-// (hanya tampilan) dari "Butuh proses" / "Macet" — order_code NOT NULL, aman difilter.
+// Prefix "MS-" (Manual Sheet) untuk order lama. Yang tanpa ID ORDER menjadi
+// "MS-LEGACY-…" (hanya tampilan) — panel mengeluarkan HANYA itu dari
+// "Butuh proses" / "Macet"; yang ber-ID ORDER ikut dihitung (bisa diproses).
 export const LEGACY_CODE_PREFIX = "MS-";
 const codeFromRef = (ref) => `${LEGACY_CODE_PREFIX}${String(ref).replace(/[^A-Za-z0-9-]/g, "")}`.slice(0, 40);
 
@@ -165,12 +172,27 @@ export function toSheetPayload(o) {
   };
 }
 
+// Order lama dengan ID ORDER: hanya kolom status yang ditulis balik
+// (D STATUS, F GIFTER, O FRIEND) ke baris N yang sama — tidak pernah
+// membuat baris baru, kolom lain (nama/produk/diterima/harga) tetap milik sheet.
+export function toSheetStatusPayload(o) {
+  const cd = o.custom_data || {};
+  return {
+    id_order: o.manual_ref,
+    only_status: true,
+    status: sheetStatus(o),
+    gifter: cd.gifter_code || "",
+    friend: cd.friend_preselected ? "SUDAH BERTEMAN" : o.friend_added_at || "",
+  };
+}
+
 // Dipanggil dari pushOrderToSheet untuk order_source 'manual'. Order lama
-// hasil impor (origin 'sheet') TIDAK pernah ditulis balik.
+// tanpa ID ORDER (LEGACY-…) TIDAK pernah ditulis balik.
 export async function pushManualOrderToSheet(order, opts = {}) {
   if (!isManualOrder(order)) return { success: false, message: "bukan order manual" };
-  if (isLegacyManual(order)) return { success: true, skipped: "legacy" };
-  const r = await callScript({ action: "manual_order_upsert", order: toSheetPayload(order) }, opts);
+  if (isLegacyNoRef(order)) return { success: true, skipped: "legacy" };
+  const payload = isLegacyWithRef(order) ? toSheetStatusPayload(order) : toSheetPayload(order);
+  const r = await callScript({ action: "manual_order_upsert", order: payload }, opts);
   if (r.success) console.log(`📒 ORDER BY MANUAL ${order.order_code}: ${r.action || "ok"} row ${r.row ?? "?"}`);
   else console.warn(`📒 ORDER BY MANUAL ${order.order_code} gagal: ${r.message}`);
   return r;
@@ -311,7 +333,7 @@ export async function handleManual(action, params, actor, deps = {}) {
     const id = String(params?.id || "");
     const { data: order } = await db.from("orders").select("*").eq("id", id).maybeSingle();
     if (!order || !isManualOrder(order)) return { status: 404, ok: false, message: "Order manual tidak ditemukan" };
-    if (isLegacyManual(order)) return { status: 409, ok: false, message: "Order lama dari Sheet — hanya tampilan" };
+    if (isLegacyNoRef(order)) return { status: 409, ok: false, message: "Order lama tanpa ID ORDER — hanya tampilan" };
     const r = await push(order);
     return r.success ? { status: 200, ok: true, message: "Terkirim ke Sheet" } : { status: 502, ok: false, message: `Sheet gagal: ${r.message}` };
   }
@@ -387,7 +409,7 @@ export async function importLegacyManual(deps = {}) {
   if (!r.success) return { ok: false, message: `Gagal baca ORDER BY MANUAL: ${r.message}` };
   const since = Date.parse(`${LEGACY_SINCE}T00:00:00+07:00`);
   const seen = new Map();
-  let inserted = 0, updated = 0, skippedPanel = 0, skippedOld = 0, unchanged = 0;
+  let inserted = 0, updated = 0, skippedPanel = 0, skippedOld = 0, unchanged = 0, adopted = 0;
   for (const row of r.rows) {
     if (!row || !row.nama || !row.produk) continue;
     const t = Date.parse(row.tanggal || row.tgl_input || "");
@@ -403,6 +425,9 @@ export async function importLegacyManual(deps = {}) {
     // Kolom manual_ref belum ada (migrasi belum dijalankan) → berhenti, jangan spam.
     if (lookErr) return { ok: false, message: `Impor berhenti: ${lookErr.message}` };
     if (cur && cur.manual_meta?.origin !== "sheet") { skippedPanel++; continue; }
+    // Sudah dikelola dari panel (aksi pertama menandai adopted_at): panel =
+    // sumber kebenaran, impor tidak menimpanya lagi.
+    if (cur && cur.manual_meta?.adopted_at) { adopted++; continue; }
     const next = legacyRowToOrder(row, ref);
     if (!cur) {
       const { error } = await db.from("orders").insert(next);
@@ -418,9 +443,9 @@ export async function importLegacyManual(deps = {}) {
     await db.from("orders").update(patch).eq("id", cur.id).eq("order_source", "manual");
     updated++;
   }
-  const message = `Impor order manual lama: ${inserted} baru, ${updated} diperbarui, ${unchanged} sama, ${skippedPanel} order panel dilewati`;
+  const message = `Impor order manual lama: ${inserted} baru, ${updated} diperbarui, ${unchanged} sama, ${skippedPanel} order panel dilewati, ${adopted} dikelola panel`;
   console.log(`📒 ${message}`);
-  return { ok: true, message, inserted, updated, unchanged, skippedPanel, skippedOld };
+  return { ok: true, message, inserted, updated, unchanged, skippedPanel, skippedOld, adopted };
 }
 
 const IMPORT_INTERVAL_MS = Number(process.env.MANUAL_IMPORT_INTERVAL_MS || 30 * 60 * 1000);

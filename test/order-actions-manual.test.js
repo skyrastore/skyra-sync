@@ -57,12 +57,23 @@ test("order web tetap dapat Telegram seperti biasa", async () => {
   assert.ok(calls.includes("tgDone"));
 });
 
-test("order lama dari sheet: semua aksi ditolak", async () => {
-  reset({ manual_meta: { origin: "sheet" } });
+test("order lama dari sheet TANPA ID ORDER (LEGACY-…): aksi ditolak", async () => {
+  reset({ manual_ref: "LEGACY-20261205-ABC-1", order_code: "MS-LEGACY-20261205-ABC-1", manual_meta: { origin: "sheet" } });
   const r = await legacyGuard("mark_done", ID);
   assert.equal(r.ok, false);
   assert.match(r.message, /hanya tampilan/);
   reset();
   assert.equal(await legacyGuard("mark_done", ID), null);
   assert.equal(await legacyGuard("set_product_hidden", ID), null);
+});
+
+test("order lama DENGAN ID ORDER: boleh diproses, ditandai adopted, sheet ditulis", async () => {
+  reset({ manual_ref: "OM-1205-0042", order_code: "MS-OM-1205-0042", manual_meta: { origin: "sheet", sheet_row: 57 } });
+  assert.equal(await legacyGuard("mark_done", ID), null);
+  assert.ok(db.tables.orders[0].manual_meta.adopted_at, "adopted_at terisi");
+  assert.equal(db.tables.orders[0].manual_meta.sheet_row, 57, "meta lama dipertahankan");
+  assert.equal((await ORDER_ACTIONS.mark_done(ID, "", actor)).ok, true);
+  await _drainSideEffects();
+  assert.ok(calls.includes("sheet:done"));
+  assert.deepEqual(calls.filter((c) => c.startsWith("tg")), []);
 });

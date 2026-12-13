@@ -148,11 +148,34 @@ test("impor lama: sejak 03/12, dedup N, order panel tidak terduplikasi, idempote
   assert.equal(db.tables.orders.length, 4);
 });
 
-test("order lama dari sheet tidak pernah ditulis balik", async () => {
+test("order lama tanpa ID ORDER (LEGACY-…) tidak pernah ditulis balik", async () => {
   fetchCalls.length = 0;
-  const r = await M.pushManualOrderToSheet({ order_source: "manual", manual_meta: { origin: "sheet" }, order_code: "M-X" });
+  const r = await M.pushManualOrderToSheet({ order_source: "manual", manual_ref: "LEGACY-20261205-X-1", manual_meta: { origin: "sheet" }, order_code: "MS-LEGACY-20261205-X-1" });
   assert.equal(r.skipped, "legacy");
   assert.equal(fetchCalls.length, 0);
+});
+
+test("order lama DENGAN ID ORDER: tulis balik hanya kolom status ke baris N yang sama", async () => {
+  const o = { order_source: "manual", manual_ref: "GF-261210-1", order_code: "MS-GF-261210-1", status: "done", custom_data: { buyer_name: "Carl lowercase", gifter_code: "VOLTA" }, friend_added_at: "2026-12-11T07:00:00.000Z", manual_meta: { origin: "sheet", adopted_at: "x" } };
+  const p = M.toSheetStatusPayload(o);
+  assert.deepEqual(Object.keys(p).sort(), ["friend", "gifter", "id_order", "only_status", "status"]);
+  assert.equal(p.id_order, "GF-261210-1");
+  assert.equal(p.only_status, true);
+  assert.equal(p.status, "DONE");
+  assert.equal(p.gifter, "VOLTA");
+  assert.equal(M.isLegacyWithRef(o), true);
+  assert.equal(M.isLegacyNoRef(o), false);
+});
+
+test("impor tidak menimpa order lama yang sudah dikelola panel (adopted)", async () => {
+  db.tables.orders.length = 0;
+  db.tables.orders.push({ id: "a1", order_code: "MS-GF-1", manual_ref: "GF-1", order_source: "manual", status: "done", total_idr: 1000, custom_data: { buyer_name: "A" }, manual_meta: { origin: "sheet", adopted_at: "2026-12-13T10:00:00Z" } });
+  const rows = [{ row: 60, tanggal: "2026-12-06T00:00:00+07:00", nama: "A", produk: "SKY GIFT | X", status: "PENDING", id_order: "GF-1", harga: 1000, qty: 1 }];
+  const r = await M.importLegacyManual({ fetchManualSheet: async () => ({ success: true, rows, catalog: [], gifters: [] }) });
+  assert.equal(r.adopted, 1);
+  assert.equal(r.updated, 0);
+  assert.equal(db.tables.orders[0].status, "done", "status panel dipertahankan");
+  assert.equal(db.tables.orders.length, 1);
 });
 
 test("migrasi: kolom, kontak opsional hanya untuk manual, dedup manual_ref", async (t) => {
