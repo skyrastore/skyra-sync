@@ -7,6 +7,7 @@
 
 import { isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
+import { isManualOrder, pushManualOrderToSheet } from "./manual-order.js";
 
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
@@ -299,8 +300,10 @@ export async function pokeStockRecompute(source) {
 // ─────────────────────────────────────────────
 // Order Heart TIDAK ditulis ke ORDER WEB (modalnya = upah worker, dibukukan
 // lewat tab HEART WEB — Tahap D). Tanpa ini laba Heart terhitung = total.
+// Order manual (order_source 'manual') juga TIDAK ke ORDER WEB: ditulis ke
+// INTERNAL › ORDER BY MANUAL lewat pushManualOrderToSheet (src/manual-order.js).
 export function shouldPushOrderToSheet(order) {
-  return !isHeartOrder(order);
+  return !isHeartOrder(order) && !isManualOrder(order);
 }
 
 export async function pushOrderToSheet(orderInput) {
@@ -330,6 +333,7 @@ export async function pushOrderToSheet(orderInput) {
     order = orderInput || {};
   }
 
+  if (isManualOrder(order)) return pushManualOrderToSheet(order);
   if (!shouldPushOrderToSheet(order)) return { success: true, skipped: "heart" };
 
   if (!ANY_GATEWAY_IS_PRODUCTION) {

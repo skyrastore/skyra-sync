@@ -89,6 +89,8 @@ export async function sendToAll(payload, deps = {}) {
 // Klaim atomik lalu kirim. Aman dipanggil berkali-kali.
 export async function pushPaidOnce(order, deps = {}) {
   if (!order?.id) return { skipped: "no-order" };
+  // Order manual (panel) tidak pernah memicu notif HP (keputusan owner 13/12).
+  if (order.order_source === "manual") return { skipped: "manual" };
   if (!deps.force && !ready()) return { skipped: "no-vapid" };
   const db = deps.supabase || supabase;
   const { data: claimed, error } = await db

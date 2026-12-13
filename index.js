@@ -14,6 +14,7 @@ import { startSheetPoller } from "./src/sheet-sync.js";
 import { startHttpServer } from "./src/http-server.js";
 import { startReconcile } from "./src/reconcile.js";
 import { startExpirer } from "./src/expirer.js";
+import { startManualImportPoller } from "./src/manual-order.js";
 import { startHeartCron } from "./src/heart/cron.js";
 
 const CRON_SCHEDULE = process.env.CRON_SCHEDULE || "*/15 * * * *";
@@ -69,6 +70,8 @@ startReconcile(23);
 // 7. Order expirer — flip pending_payment orders older than 24h to expired,
 //    release their voucher reservations, push the row update to ORDER WEB.
 startExpirer();
+// Impor order manual lama (ORDER BY MANUAL sejak 03/12) tiap 30 menit, read-only.
+startManualImportPoller();
 
 // 8. Heart (Sky) — cron router/pre-order/expire/payroll. Mati kecuali HEART_ENABLED=true.
 await startHeartCron();

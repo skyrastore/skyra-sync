@@ -10,7 +10,8 @@
 // ═══════════════════════════════════════════════════════════
 
 import crypto from "node:crypto";
-import { ORDER_ACTIONS } from "./order-actions.js";
+import { ORDER_ACTIONS, legacyGuard } from "./order-actions.js";
+import { handleManual } from "./manual-order.js";
 import { fetchGifters } from "./sheet-sync.js";
 import { handleHeartAdmin } from "./heart/api.js";
 import { sendTestPush } from "./admin-push.js";
@@ -95,6 +96,19 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
     }
   }
 
+  // Order manual (panel): manual_catalog / manual_create / manual_resync / manual_import.
+  if (action.startsWith("manual_")) {
+    try {
+      const r = await handleManual(action, body?.params, actor);
+      const { status = 200, ...rest } = r || {};
+      console.log(`[admin/action] ${action} by ${actor.label || "?"} → ${status} ${rest.message || ""}`);
+      return respond(res, status, rest);
+    } catch (e) {
+      console.error(`[admin/action] ${action} error:`, e?.message || e);
+      return respond(res, 500, { ok: false, message: "server error" });
+    }
+  }
+
   // Read-only helper: gifter names + remaining $ for the pick/change UI.
   if (action === "list_gifters") {
     try {
@@ -125,6 +139,11 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
   const extra = body?.extra == null ? "" : String(body.extra).slice(0, 80);
 
   try {
+    const legacy = await legacyGuard(action, id);
+    if (legacy) {
+      const { status = 409, ...rest } = legacy;
+      return respond(res, status, rest);
+    }
     const result = await fn(id, extra, actor);
     const { status = 200, ...rest } = result || {};
     console.log(`[admin/action] ${action} ${id} by ${actor.label || "?"} → ${status} ${rest.message || ""}`);
