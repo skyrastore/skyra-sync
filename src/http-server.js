@@ -26,6 +26,7 @@ import { resolveUniplayItem } from "./uniplay-resolver.js";
 import { notifyAdmin } from "./telegram.js";
 import { handleWaInvoice } from "./wa-invoice.js";
 import { handleAdminAction } from "./admin-api.js";
+import { handleWorkerAction } from "./heart/api.js";
 import { makeGopayNotifyHandler } from "./gopay-notify.js";
 import { ORDER_ACTIONS } from "./order-actions.js";
 
@@ -506,7 +507,7 @@ async function handleClientError(req, res) {
     (ua ? `🧭 <code>${ua}</code>\n` : "") +
     (stackLine ? `<pre>${stackLine}</pre>` : "");
 
-  notifyAdmin(text).catch((e) => console.error("[client-error] notifyAdmin failed:", e?.message || e));
+  notifyAdmin(text, {}, { kind: "client_error", level: "info" }).catch((e) => console.error("[client-error] notifyAdmin failed:", e?.message || e));
 
   return respond(res, 200, { ok: true });
 }
@@ -542,6 +543,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/admin/action") {
       return handleAdminAction(req, res, { readBody, respond });
+    }
+    if (req.method === "POST" && url.pathname === "/worker/action") {
+      return handleWorkerAction(req, res, { readBody, respond });
     }
     if (req.method === "POST" && url.pathname === "/gopay/notify") {
       return handleGopayNotify(req, res);

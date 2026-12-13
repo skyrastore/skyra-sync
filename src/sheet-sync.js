@@ -5,6 +5,7 @@
 // pushOrderToSheet(): POST Apps Script → upsert row in ORDER WEB tab
 // ═══════════════════════════════════════════════════════════
 
+import { isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
@@ -112,7 +113,8 @@ export async function pullPricelist() {
 
   for (const item of items) {
     const game_id = gameBySlug.get(item.game_slug);
-    if (!game_id) {
+    // Pricelist Heart dikelola di admin panel (heart_price_set), bukan dari sheet.
+    if (!game_id || item.game_slug === "heart-sky-service") {
       skipped++;
       continue;
     }
@@ -295,7 +297,14 @@ export async function pokeStockRecompute(source) {
 // di sheet via ARRAYFORMULA matching game_slug + product_name ke PRODUK /
 // KATALOG WEB.
 // ─────────────────────────────────────────────
+// Order Heart TIDAK ditulis ke ORDER WEB (modalnya = upah worker, dibukukan
+// lewat tab HEART WEB — Tahap D). Tanpa ini laba Heart terhitung = total.
+export function shouldPushOrderToSheet(order) {
+  return !isHeartOrder(order);
+}
+
 export async function pushOrderToSheet(orderInput) {
+  if (orderInput && isHeartOrder(orderInput)) return { success: true, skipped: "heart" };
   if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) return { success: false };
 
   // Authoritative re-fetch of the row — fixes #33. Callers used to pass
@@ -320,6 +329,8 @@ export async function pushOrderToSheet(orderInput) {
     console.warn(`[sheet-sync] pushOrderToSheet: could not re-fetch order, falling back to passed-in object (code=${orderInput?.order_code || "?"})`);
     order = orderInput || {};
   }
+
+  if (!shouldPushOrderToSheet(order)) return { success: true, skipped: "heart" };
 
   if (!ANY_GATEWAY_IS_PRODUCTION) {
     console.log(`📊 Sheet push SKIPPED for ${order.order_code} (both gateways sandbox — not a real order)`);

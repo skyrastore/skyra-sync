@@ -120,7 +120,7 @@ export async function fulfillOrder(orderId) {
 
   // Manual supplier: DON'T auto-transition to fulfilling. Keep status='paid'
   // so Telegram notifyPaid shows DONE/PROCESSING buttons for admin to action.
-  if (order.supplier === "manual" || order.supplier === "lapakgaming") {
+  if (order.supplier === "manual" || order.supplier === "lapakgaming" || order.supplier === "heart") {
     await appendLog(orderId, {
       action: "manual_queue",
       note: "Manual supplier — waiting for admin Telegram action",
@@ -219,6 +219,19 @@ async function fulfillUniPlay(order) {
           `Modal UniPlay: <b>Rp ${denomPrice.toLocaleString("id-ID")}</b>\n` +
           `Harga jual: <b>Rp ${sellPrice.toLocaleString("id-ID")}</b>\n\n` +
           `Order di-set failed. Naikin markup di sheet atau cek harga UniPlay.`,
+        {},
+        {
+          kind: "price_guard",
+          level: "important",
+          orderCode: order.order_code || null,
+          // Panel/notif HP: tanpa angka modal (admin tidak melihat modal).
+          panelText:
+            `💸 Modal UniPlay > harga jual\n` +
+            `Order: ${order.order_code}\n` +
+            `Produk: ${order.product_name || denomName}\n` +
+            `Harga jual: Rp ${sellPrice.toLocaleString("id-ID")}\n` +
+            `Order di-set failed. Naikin markup di sheet atau cek harga UniPlay.`,
+        },
       );
     } catch (e) {
       console.error("notifyAdmin price-guard failed:", e?.message || e);

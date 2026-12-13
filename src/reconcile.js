@@ -62,7 +62,7 @@ async function runReconcile() {
     .lt("created_at", endIso);
 
   if (error) {
-    await notifyAdmin(`⚠️ Reconcile failed — Supabase query: ${error.message}`);
+    await notifyAdmin(`⚠️ Reconcile failed — Supabase query: ${error.message}`, {}, { kind: "reconcile", level: "important" });
     return;
   }
 
@@ -112,7 +112,7 @@ async function runReconcile() {
       ? `\n<b>Anomalies (${anomalies.length}):</b>\n` + anomalies.slice(0, 10).map((a) => `• ${a}`).join("\n")
       : `\n<i>No anomalies detected.</i>`);
 
-  await notifyAdmin(summary);
+  await notifyAdmin(summary, {}, { kind: "reconcile", level: anomalies.length ? "important" : "info" });
   console.log(`🧾 Reconcile sent`);
 }
 

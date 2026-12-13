@@ -7,8 +7,10 @@
 // Get chat id: @userinfobot → paste TELEGRAM_CHAT_ID env
 // ═══════════════════════════════════════════════════════════
 
+import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { pushPaidOnce } from "./admin-push.js";
+import { recordAlert, isPriceGuardReason } from "./admin-alerts.js";
 import { invoiceLinkFor } from "./wa-invoice.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { getSaldo } from "./uniplay.js";
@@ -26,6 +28,12 @@ const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const SITE_URL = process.env.PUBLIC_SITE_URL || "https://skyra.id";
 
+// Owner 13/12/2026: semua urusan pindah ke admin panel. TG_BOT_ENABLED=false
+// → bot tidak polling, tidak menerima perintah, dan tidak mengirim pesan apa
+// pun. notifyAdmin tetap tercatat di panel (admin_alerts) + notif HP.
+// Kode bot tidak dihapus supaya bisa dinyalakan lagi saat darurat.
+export const TG_BOT_ENABLED = String(process.env.TG_BOT_ENABLED ?? "true").toLowerCase() !== "false";
+
 const API = `https://api.telegram.org/bot${TOKEN}`;
 
 // Track message_id per order for editing after state changes
@@ -35,6 +43,7 @@ const orderMessageMap = new Map(); // orderId → telegram message_id
 // Low-level: send / edit / answer callback
 // ─────────────────────────────────────────────
 async function tg(method, body) {
+  if (!TG_BOT_ENABLED) return { ok: false, description: "telegram disabled (TG_BOT_ENABLED=false)" };
   if (!TOKEN) {
     console.warn("⚠️  TELEGRAM_BOT_TOKEN not set, skipping", method);
     return null;
@@ -97,7 +106,11 @@ async function send(text, extra = {}) {
 // Owner-facing alert used by handlers that hit a condition the model
 // can't resolve (unmapped gateway status, surprising webhook payload).
 // Thin export over `send` so the HTML + chat-id convention stays here.
-export async function notifyAdmin(text, extra = {}) {
+// meta (opsional): { kind, level: "info"|"important", orderCode, title }
+// → selalu dicatat di panel (Peringatan); Telegram hanya kalau bot menyala.
+export async function notifyAdmin(text, extra = {}, meta = {}) {
+  await recordAlert(text, meta);
+  if (!TG_BOT_ENABLED) return { ok: true, skipped: "telegram disabled" };
   return await send(text, extra);
 }
 
@@ -504,7 +517,7 @@ export async function notifyPaid(order) {
   if (order && !order.tg_paid_notified_at) {
     pushPaidOnce(order).catch((e) => console.warn("[push] paid gagal:", e?.message || e));
   }
-  if (!TG_NOTIFY_PAID) {
+  if (!TG_NOTIFY_PAID || !TG_BOT_ENABLED) {
     if (order?.id && !order.tg_paid_notified_at) {
       await supabase.from("orders").update({ tg_paid_notified_at: new Date().toISOString() }).eq("id", order.id);
     }
@@ -539,7 +552,11 @@ export async function notifyPaid(order) {
   //   other manual order            → [Set Processing] [Mark DONE] [Mark FAILED]
   //   auto-fulfilled (uniplay)      → no keyboard (handled by poller)
   let keyboard;
-  if (isSkyGift && needsAdminPick) {
+  if (isHeartOrder(order)) {
+    // Heart: worker dipilih otomatis; aksi lewat menu Heart di admin panel.
+    msg = `💰 <b>PAYMENT RECEIVED</b> — Heart (worker dipilih otomatis, kelola di menu Heart)\n\n${fmtOrder(order)}`;
+    keyboard = undefined;
+  } else if (isSkyGift && needsAdminPick) {
     keyboard = {
       inline_keyboard: [
         [{ text: "🎁 Pilih Gifter", callback_data: `assign_gifter:${order.id}` }],
@@ -684,7 +701,18 @@ export async function notifyFulfilled(order, cb = null) {
 }
 
 export async function notifyFailed(order, reason, cb = null) {
-  const keyboard = {
+  // Gagal otomatis (supplier/poller) → peringatan panel + notif HP. Gagal
+  // yang ditandai admin sendiri tidak perlu diumumkan balik.
+  // Gagal karena price guard sudah diumumkan oleh fulfill.js (notifyAdmin
+  // kind price_guard) → jangan dobel di panel.
+  const isPriceGuard = isPriceGuardReason(reason);
+  if (reason !== "Manual admin override" && reason !== "(refund cancelled)" && !isPriceGuard) {
+    await recordAlert(
+      `❌ <b>ORDER FAILED</b> ${esc(order?.order_code || "")}\n${esc(order?.product_name || "")}\n${esc(reason || "")}`,
+      { kind: "order_failed", level: "important", orderCode: order?.order_code || null },
+    );
+  }
+  const keyboard = isHeartOrder(order) ? { inline_keyboard: [] } : {
     inline_keyboard: [
       [
         { text: "🔁 Retry", callback_data: `retry:${order.id}` },
@@ -888,6 +916,16 @@ async function handleCallback(cb) {
   // Cache message id
   if (cb.message?.message_id && !fromList) orderMessageMap.set(orderId, cb.message.message_id);
 
+  // Order Heart diselesaikan lewat menu Heart (admin panel). Tombol umum
+  // DONE/FAILED/Retry/Proses/Refund dari kartu lama ditolak di sini.
+  if (["mark_done", "mark_failed", "retry", "set_processing", "refund_start", "refund_confirm", "refund_do", "recheck", "assign_gifter", "pick_gifter", "change_gifter", "change_gifter_do"].includes(action)) {
+    const { data: hcheck } = await supabase.from("orders").select("supplier, game_slug").eq("id", orderId).maybeSingle();
+    if (isHeartOrder(hcheck)) {
+      await answerCallback(cb.id, "Selesaikan lewat menu Heart");
+      return;
+    }
+  }
+
   if (action === "confirm_paid") {
     // Check current state first so we can give a better error
     const { data: existing } = await supabase
@@ -937,6 +975,7 @@ async function handleCallback(cb) {
       }
       await notifyPaid(order);
       await pushOrderToSheet(order); // insert ke ORDER WEB
+      kickHeartRouter(order, "tg_confirm").catch(() => {});
     } else {
       await answerCallback(cb.id, `Can't confirm (current: ${existing.status})`);
     }
@@ -2019,6 +2058,10 @@ async function handleCommand(msg) {
       .from("orders")
       .select("*")
       .in("status", ["pending_payment", "paid", "fulfilling", "failed"])
+      // Heart yang sudah dibayar (kiriman harian berminggu-minggu, termasuk 28 order lama
+      // hasil migrasi) dikelola di menu Heart / bot Heart — tidak memenuhi /pending.
+      // Heart yang belum dibayar tetap tampil (tombol "Udah Bayar").
+      .or("supplier.neq.heart,status.eq.pending_payment")
       .order("created_at", { ascending: false })
       .limit(10);
     if (!data?.length) {
@@ -2031,7 +2074,7 @@ async function handleCommand(msg) {
             { text: "✅ Udah Bayar", callback_data: `confirm_paid:${o.id}` },
             { text: "🚫 Cancel", callback_data: `cancel:${o.id}` },
           ]]}
-        : o.status === "failed"
+        : o.status === "failed" && !isHeartOrder(o)
         ? { inline_keyboard: [[{ text: "🔁 Retry", callback_data: `retry:${o.id}` }]] }
         : undefined;
       const res = await send(fmtOrder(o), keyboard ? { reply_markup: keyboard } : {});
@@ -2217,6 +2260,22 @@ async function pollUpdates() {
 }
 
 export async function startBot() {
+  if (!TG_BOT_ENABLED) {
+    console.log("🔕 Telegram bot dimatikan (TG_BOT_ENABLED=false) — semua lewat admin panel");
+    // Pengingat saldo real 22:00 WIB pindah ke panel (Peringatan + notif HP).
+    try {
+      startNightlyBalance(() =>
+        recordAlert("🌙 Waktunya input saldo real malam ini\nBuka Saldo → Input saldo real (gifter, login, roblox).", {
+          kind: "saldo_real",
+          level: "important",
+          title: "🌙 Waktunya input saldo real",
+        }),
+      );
+    } catch (e) {
+      console.error("startNightlyBalance failed, continuing:", e?.message || e);
+    }
+    return;
+  }
   if (!TOKEN || !CHAT_ID) {
     console.warn("⚠️  Telegram bot NOT started — TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID missing");
     return;

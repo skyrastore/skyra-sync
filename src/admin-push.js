@@ -114,6 +114,12 @@ export async function sendTestPush(deps = {}) {
   );
 }
 
+// Notif HP untuk peringatan penting (src/admin-alerts.js).
+export async function pushAlert(payload, deps = {}) {
+  if (!deps.force && !ready()) return { skipped: "no-vapid", sent: 0, removed: 0 };
+  return sendToAll(payload, deps);
+}
+
 export function _resetForTests() {
   configured = null;
 }

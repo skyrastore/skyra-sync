@@ -15,6 +15,7 @@
 // Every successful mutation writes one admin_audit_log row (source 'panel').
 // ═══════════════════════════════════════════════════════════
 
+import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
@@ -31,6 +32,12 @@ import {
   keepsPaymentMethodOnConfirm,
   refundBreakdown,
 } from "./telegram.js";
+
+// Order Heart diselesaikan lewat menu Heart (modul src/heart), bukan aksi
+// umum DONE/FAILED/Retry/Proses/Refund — supaya heart_orders, payroll, dan
+// pembukuan tidak tidak sinkron.
+export const HEART_ONLY_MSG = "Selesaikan lewat menu Heart";
+const refuseHeart = () => ({ status: 409, ok: false, message: HEART_ONLY_MSG });
 
 const ok = (message, order, data) => ({ status: 200, ok: true, message, order: slim(order), data });
 const refuse = (message, status = 409) => ({ status, ok: false, message });
@@ -137,6 +144,7 @@ async function confirmPaid(id, _extra, actor) {
   await audit(actor, "confirm_paid", id, snap(cur), snap(order));
   sideEffect(id, "notifyPaid", () => notifyPaid(order));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
+  sideEffect(id, "heartRouter", () => kickHeartRouter(order, "confirm_paid"));
   return ok("Ditandai sudah bayar", order);
 }
 
@@ -166,6 +174,7 @@ async function cancelPending(id, _extra, actor) {
 async function retry(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (isHeartOrder(cur)) return refuseHeart();
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "paid" })
@@ -188,6 +197,7 @@ async function retry(id, _extra, actor) {
 async function setProcessing(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (isHeartOrder(cur)) return refuseHeart();
   if (cur.status === "fulfilling") return ok("Sudah diproses", cur);
   if (cur.status !== "paid") return refuse(`Status ${cur.status}, tidak bisa diproses`);
   const { data: order } = await supabase
@@ -212,6 +222,7 @@ async function setProcessing(id, _extra, actor) {
 async function markDone(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (isHeartOrder(cur)) return refuseHeart();
   if (cur.game_slug === "sky-via-gift" && !cur.custom_data?.gifter_code) {
     return refuse("Pilih gifter dulu sebelum DONE");
   }
@@ -238,6 +249,7 @@ async function markDone(id, _extra, actor) {
 async function markFailed(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (isHeartOrder(cur)) return refuseHeart();
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "failed" })
@@ -321,6 +333,8 @@ async function changeGifter(id, extra, actor) {
       `🔁 <b>GIFTER DIGANTI</b> (panel)\n\n<code>${order.order_code}</code>\n` +
         `<b>${oldGifter}</b> → <b>${name}</b>\n` +
         `<i>72h di-reset. Tekan Friend Added lagi kalau pembeli sudah temenan.</i>`,
+      {},
+      { kind: "gifter_changed", level: "info", orderCode: order.order_code },
     ));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
   sideEffect(id, "notifyPaid", () => notifyPaid(order));
@@ -403,7 +417,14 @@ async function refundPreview(id, extra) {
 }
 
 // ── refund_do (refund_order RPC enforces the real guards) ──
+// Refund umum: order Heart wajib lewat menu Heart (yang memanggil refundDoCore).
 async function refundDo(id, extra, actor) {
+  const cur = await load(id);
+  if (cur && isHeartOrder(cur)) return refuseHeart();
+  return refundDoCore(id, extra, actor);
+}
+
+export async function refundDoCore(id, extra, actor) {
   const mode = String(extra || "");
   if (!["wallet", "manual"].includes(mode)) return refuse("Mode refund tidak valid", 400);
   const cur = await load(id);
@@ -432,8 +453,9 @@ async function refundDo(id, extra, actor) {
 async function setProductHidden(id, extra, actor) {
   const want = String(extra || "");
   if (!["on", "off"].includes(want)) return refuse("extra harus on/off", 400);
-  const { data: cur } = await supabase.from("products").select("id, name, is_available, admin_hidden").eq("id", id).maybeSingle();
+  const { data: cur } = await supabase.from("products").select("id, name, is_available, admin_hidden, supplier").eq("id", id).maybeSingle();
   if (!cur) return refuse("Produk tidak ditemukan", 404);
+  if (cur.supplier === "heart") return refuse("Produk Heart diatur dari menu Heart", 409);
   const patch = want === "on" ? { admin_hidden: true, is_available: false } : { admin_hidden: false };
   const { data: prod, error } = await supabase.from("products").update(patch).eq("id", id).select("id, name, is_available, admin_hidden").single();
   if (error || !prod) return refuse(`Gagal menyimpan: ${error?.message || "?"}`);
