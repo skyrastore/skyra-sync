@@ -203,3 +203,32 @@ test("migrasi: kolom, kontak opsional hanya untuk manual, dedup manual_ref", asy
   const c = await pg.query(`select count(*)::int n from information_schema.columns where table_name='orders' and column_name in ('order_source','manual_ref','manual_meta')`);
   assert.equal(c.rows[0].n, 0);
 });
+
+test("kolom N tidak ditimpa: ID ORDER hasil rumus sheet (id_ref) disimpan jadi manual_ref", async () => {
+  db.tables.orders.length = 0;
+  const o = { id: "pn1", order_source: "manual", order_code: "MN-261213-130000-BBBB", manual_ref: "MN-261213-130000-BBBB", manual_meta: { origin: "panel", label: "Netflix | Monthly Semi Private" }, status: "paid", custom_data: { buyer_name: "ZIZI" }, qty: 1, product_price_idr: 40000 };
+  db.tables.orders.push({ ...o });
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body.order.id_order);
+    return { ok: true, status: 200, json: async () => ({ success: true, action: calls.length === 1 ? "inserted" : "updated", row: 141, id_ref: "NE-261213-130001-141" }) };
+  };
+  const r = await M.pushManualOrderToSheet(o, { fetchImpl });
+  assert.equal(r.id_ref, "NE-261213-130001-141");
+  assert.equal(calls[0], "MN-261213-130000-BBBB", "kiriman pertama pakai ID panel (Apps Script memetakannya)");
+  assert.equal(db.tables.orders[0].manual_ref, "NE-261213-130001-141", "manual_ref = ID sheet");
+  await M.pushManualOrderToSheet(db.tables.orders[0], { fetchImpl });
+  assert.equal(calls[1], "NE-261213-130001-141", "kiriman berikutnya mencocokkan lewat ID sheet");
+});
+
+test("impor: baris tulisan panel (panel_id) tidak diimpor & manual_ref diperbaiki", async () => {
+  db.tables.orders.length = 0;
+  db.tables.orders.push({ id: "pn2", order_code: "MN-261213-140000-CCCC", manual_ref: "MN-261213-140000-CCCC", order_source: "manual", manual_meta: { origin: "panel" }, status: "paid", total_idr: 40000, custom_data: {} });
+  const rows = [{ row: 142, tanggal: "2026-12-13T00:00:00+07:00", nama: "ZIZI", produk: "Netflix | Monthly Semi Private", status: "PENDING", id_order: "NE-261213-140001-142", panel_id: "MN-261213-140000-CCCC", harga: 40000, qty: 1 }];
+  const a = await M.importLegacyManual({ fetchManualSheet: async () => ({ success: true, rows, catalog: [], gifters: [] }) });
+  assert.equal(a.inserted, 0);
+  assert.equal(a.skippedPanel, 1);
+  assert.equal(db.tables.orders.length, 1);
+  assert.equal(db.tables.orders[0].manual_ref, "NE-261213-140001-142");
+});

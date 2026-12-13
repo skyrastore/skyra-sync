@@ -195,6 +195,18 @@ export async function pushManualOrderToSheet(order, opts = {}) {
   const r = await callScript({ action: "manual_order_upsert", order: payload }, opts);
   if (r.success) console.log(`📒 ORDER BY MANUAL ${order.order_code}: ${r.action || "ok"} row ${r.row ?? "?"}`);
   else console.warn(`📒 ORDER BY MANUAL ${order.order_code} gagal: ${r.message}`);
+  // Kolom N sheet berisi rumus yang membuat ID ORDER sendiri (GF-/LI-/xx-…).
+  // Apps Script mengembalikan ID itu (id_ref) → jadi kunci pencocokan berikutnya.
+  if (r.success && r.id_ref && !isLegacyManual(order) && String(r.id_ref) !== String(order.manual_ref || "")) {
+    const db = opts.supabase || defaultDb;
+    try {
+      const { error } = await db.from("orders").update({ manual_ref: String(r.id_ref) }).eq("id", order.id);
+      if (error) console.warn(`📒 ${order.order_code}: gagal simpan ID ORDER ${r.id_ref}: ${error.message}`);
+      else order.manual_ref = String(r.id_ref);
+    } catch (e) {
+      console.warn(`📒 ${order.order_code}: gagal simpan ID ORDER: ${e?.message || e}`);
+    }
+  }
   return r;
 }
 
@@ -415,6 +427,16 @@ export async function importLegacyManual(deps = {}) {
     const t = Date.parse(row.tanggal || row.tgl_input || "");
     if (!Number.isFinite(t) || t < since) { skippedOld++; continue; }
     let ref = String(row.id_order || "").trim();
+    // Baris yang ditulis panel (Apps Script menyimpan ID panel ↔ ID sheet):
+    // jangan diimpor ulang; pastikan order panel memakai ID sheet sebagai manual_ref.
+    if (row.panel_id) {
+      const { data: own } = await db.from("orders").select("id, manual_ref").eq("order_code", String(row.panel_id)).maybeSingle();
+      if (own) {
+        if (ref && own.manual_ref !== ref) await db.from("orders").update({ manual_ref: ref }).eq("id", own.id);
+        skippedPanel++;
+        continue;
+      }
+    }
     if (!ref) {
       const k = legacyKey(row, 1);
       const n = (seen.get(k) || 0) + 1;
