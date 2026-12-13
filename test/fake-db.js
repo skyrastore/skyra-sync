@@ -32,7 +32,7 @@ export function makeDb(tables) {
       run() {
         calls.push({ table: name, op });
         if (op === "noop") return { data: [], error: null };
-        if (op === "insert") { rows.push(...insertRows.map((r) => ({ id: crypto.randomUUID(), ...r }))); return { data: insertRows, error: null }; }
+        if (op === "insert") { const added = insertRows.map((r) => ({ id: crypto.randomUUID(), ...structuredClone(r) })); rows.push(...added); return { data: added.map((r) => structuredClone(r)), error: null }; }
         const hit = rows.filter((r) => filters.every((f) => f(r)));
         if (op === "update") hit.forEach((r) => Object.assign(r, structuredClone(patch)));
         if (op === "delete") hit.forEach((r) => rows.splice(rows.indexOf(r), 1));

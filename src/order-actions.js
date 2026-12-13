@@ -19,19 +19,39 @@ import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
+import { isManualOrder, isLegacyManual } from "./manual-order.js";
 import {
-  notifyPaid,
-  notifyFulfilled,
-  notifyFailed,
-  notifyRefunded,
+  notifyPaid as tgNotifyPaid,
+  notifyFulfilled as tgNotifyFulfilled,
+  notifyFailed as tgNotifyFailed,
+  notifyRefunded as tgNotifyRefunded,
   notifyAdmin,
-  renderCancelledCard,
-  renderProcessingCard,
+  renderCancelledCard as tgRenderCancelledCard,
+  renderProcessingCard as tgRenderProcessingCard,
   buildInvoiceWaUrl,
   isInternationalPayment,
   keepsPaymentMethodOnConfirm,
   refundBreakdown,
 } from "./telegram.js";
+
+// Order manual (panel): tanpa kartu/notif Telegram dan tanpa notif HP
+// (keputusan owner 13/12). pushOrderToSheet tetap dipanggil — ia
+// mengalihkan order manual ke ORDER BY MANUAL, bukan ORDER WEB.
+const skipManual = (fn) => (o, ...rest) => (isManualOrder(o) ? Promise.resolve({ skipped: "manual" }) : fn(o, ...rest));
+const notifyPaid = skipManual(tgNotifyPaid);
+const notifyFulfilled = skipManual(tgNotifyFulfilled);
+const notifyFailed = skipManual(tgNotifyFailed);
+const notifyRefunded = skipManual(tgNotifyRefunded);
+const renderCancelledCard = skipManual(tgRenderCancelledCard);
+const renderProcessingCard = skipManual(tgRenderProcessingCard);
+
+// Order manual lama hasil impor Sheet (origin 'sheet') = hanya tampilan.
+export const LEGACY_MSG = "Order lama dari Sheet — hanya tampilan";
+export async function legacyGuard(action, id) {
+  if (action === "set_product_hidden") return null;
+  const cur = await load(id);
+  return cur && isLegacyManual(cur) ? refuse(LEGACY_MSG) : null;
+}
 
 // Order Heart diselesaikan lewat menu Heart (modul src/heart), bukan aksi
 // umum DONE/FAILED/Retry/Proses/Refund — supaya heart_orders, payroll, dan
@@ -329,7 +349,7 @@ async function changeGifter(id, extra, actor) {
     .single();
   if (!order) return refuse(`Gagal (status: ${cur.status})`);
   await audit(actor, "change_gifter", id, snap(cur), snap(order));
-  sideEffect(id, "notifyAdmin", () => notifyAdmin(
+  if (!isManualOrder(order)) sideEffect(id, "notifyAdmin", () => notifyAdmin(
       `🔁 <b>GIFTER DIGANTI</b> (panel)\n\n<code>${order.order_code}</code>\n` +
         `<b>${oldGifter}</b> → <b>${name}</b>\n` +
         `<i>72h di-reset. Tekan Friend Added lagi kalau pembeli sudah temenan.</i>`,
