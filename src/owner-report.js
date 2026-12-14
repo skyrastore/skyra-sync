@@ -83,3 +83,29 @@ export async function fetchOwnerReport({ fresh = false, deps = {} } = {}) {
     inflight = null;
   }
 }
+
+// Tambah baris PENGELUARAN di LPH (KHUSUS OWNER). Validasi di sini; Apps Script menulis
+// baris kosong pertama di A:C (TANGGAL, KETERANGAN, JUMLAH) lewat aksi owner_expense_add.
+export function validateExpense(p) {
+  const date = String(p?.date || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00+07:00`))) return { error: "Tanggal tidak valid" };
+  const today = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);
+  if (date > today) return { error: "Tanggal tidak boleh di masa depan" };
+  const note = String(p?.note || "").replace(/\s+/g, " ").trim().slice(0, 120);
+  if (!note) return { error: "Keterangan wajib diisi" };
+  if (/^[=+\-@]/.test(note)) return { error: "Keterangan tidak boleh diawali = + - @" };
+  const amount = Math.round(Number(p?.amount));
+  if (!Number.isFinite(amount) || amount <= 0) return { error: "Jumlah harus lebih dari 0" };
+  if (amount > 100_000_000) return { error: "Jumlah terlalu besar (maks Rp100 jt)" };
+  const reqId = String(p?.request_id || "").slice(0, 64);
+  return { value: { date, note, amount, request_id: reqId } };
+}
+
+export async function addExpense(p, { deps = {} } = {}) {
+  const v = validateExpense(p);
+  if (v.error) return { ok: false, message: v.error, status: 400 };
+  const r = await callScript({ action: "owner_expense_add", ...v.value }, deps);
+  if (!r.success) return { ok: false, message: `Gagal menulis ke LPH: ${r.message}`, status: 502 };
+  cache = null; // laporan berikutnya baca ulang
+  return { ok: true, data: { row: r.row ?? null, duplicate: !!r.duplicate, ...v.value } };
+}

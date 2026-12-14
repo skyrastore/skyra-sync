@@ -39,7 +39,7 @@ mock.module("../src/telegram.js", {
   },
 });
 
-const { ORDER_ACTIONS, _drainSideEffects } = await import("../src/order-actions.js");
+const { ORDER_ACTIONS, _drainSideEffects, retryNeedsCheck } = await import("../src/order-actions.js");
 const actor = { user_id: null, label: "test" };
 
 function reset(status) {
@@ -141,4 +141,11 @@ test("confirm_paid Sky Gift tanpa preselect → jadwal tetap kosong (tunggu Frie
   await new Promise((r) => setTimeout(r, 10));
   if (releaseSheet) releaseSheet();
   await _drainSideEffects();
+});
+
+test("retry UniPlay: wajib 'sudah dicek' bila pernah inquiry / confirm gagal", () => {
+  assert.equal(retryNeedsCheck({ supplier: "uniplay", uniplay_inquiry_id: "INQ1" }), true);
+  assert.equal(retryNeedsCheck({ supplier: "uniplay", fulfill_log: [{ action: "confirm_failed" }] }), true);
+  assert.equal(retryNeedsCheck({ supplier: "uniplay", fulfill_log: [{ action: "inquiry_failed" }] }), false);
+  assert.equal(retryNeedsCheck({ supplier: "manual", uniplay_inquiry_id: "x" }), false);
 });

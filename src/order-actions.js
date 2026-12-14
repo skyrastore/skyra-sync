@@ -18,6 +18,7 @@
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG, JOKI_PRODUCT_MSG, JOKI_SUPPLIER } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
+import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
 import { isManualOrder, isLegacyManual, isLegacyNoRef, isLegacyWithRef } from "./manual-order.js";
@@ -179,6 +180,7 @@ async function confirmPaid(id, _extra, actor) {
     const { error } = await supabase.rpc("increment_voucher_usage", { p_code: order.voucher_code });
     if (error) console.error(`[admin:confirm_paid] increment_voucher_usage failed for ${order.voucher_code}:`, error.message);
   }
+  if (cur.status === "expired") sideEffect(id, "reclaimVoucher", () => reclaimVoucherOnRevive(order));
   await audit(actor, "confirm_paid", id, snap(cur), snap(order));
   sideEffect(id, "notifyPaid", () => notifyPaid(order));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
@@ -204,18 +206,31 @@ async function cancelPending(id, _extra, actor) {
     if (fresh?.status === "cancelled") return ok("Sudah dibatalkan", fresh);
     return refuse(`Tidak bisa dibatalkan (status: ${fresh?.status || cur.status}). Hanya order yang belum dibayar.`);
   }
+  sideEffect(id, "releaseVoucher", () => releaseVoucherClaim(order));
   await audit(actor, "cancel_pending", id, snap(cur), snap(order));
   sideEffect(id, "renderCancelledCard", () => renderCancelledCard(order));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
   return ok("Order dibatalkan", order);
 }
 
+export function retryNeedsCheck(o) {
+  if (!o || o.supplier !== "uniplay") return false;
+  if (o.uniplay_inquiry_id || o.uniplay_order_id) return true;
+  const log = Array.isArray(o.fulfill_log) ? o.fulfill_log : [];
+  return log.some((e) => e && /confirm_failed|confirm_timeout/.test(String(e.action || "")));
+}
+
 // ── retry ──
-async function retry(id, _extra, actor) {
+async function retry(id, extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (isHeartOrder(cur)) return refuseHeart();
   if (isJokiOrder(cur)) return refuseJoki();
+  // Bisa sudah ter-charge di UniPlay (confirm timeout / pernah inquiry) → wajib dikonfirmasi
+  // admin "sudah cek dashboard" supaya tidak beli dua kali ke supplier.
+  if (retryNeedsCheck(cur) && extra !== "checked") {
+    return refuse("Order ini mungkin sudah ter-charge di UniPlay. Cek dashboard UniPlay dulu, lalu Retry dari panel dan pilih \"sudah dicek\".", 409);
+  }
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "paid" })
@@ -261,13 +276,17 @@ async function setProcessing(id, _extra, actor) {
 }
 
 // ── mark_done ──
-async function markDone(id, _extra, actor) {
+async function markDone(id, extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (isHeartOrder(cur)) return refuseHeart();
   if (isJokiOrder(cur)) return refuseJoki();
   if (cur.game_slug === "sky-via-gift" && !cur.custom_data?.gifter_code) {
     return refuse("Pilih gifter dulu sebelum DONE");
+  }
+  // Jadwal kirim (pre-order / 72 jam) belum lewat → hanya kalau dikonfirmasi eksplisit.
+  if (cur.scheduled_send_at && Date.parse(cur.scheduled_send_at) > Date.now() && extra !== "force" && ["paid", "fulfilling"].includes(cur.status)) {
+    return refuse(`Jadwal kirim order ini belum lewat (${cur.scheduled_send_at}). Tandai DONE dari panel dan konfirmasi kalau item memang sudah dikirim.`, 409);
   }
   const { data: order } = await supabase
     .from("orders")

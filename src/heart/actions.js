@@ -859,6 +859,34 @@ async function reassign(p, actor, { split = false } = {}) {
   return ok(split ? `Split: ${old?.name} ${plan.myDone} → ${nw.name} sisa ${plan.remaining}` : `Reassigned: ${old?.name || "-"} → ${nw.name}`);
 }
 
+// refund_do umum hanya menerima order DONE/gagal; order Heart yang dibatalkan sebelum dikerjakan
+// masih "paid"/"fulfilling" → ubah dulu ke "failed" (pola Joki), kembalikan bila refund gagal
+// dan uang belum pindah (refund_order atomik → refunded_at terisi = sudah sukses).
+export async function refundHeartOrder(orderId, mode, actor) {
+  const { data: o } = await supabase.from("orders").select("id, status, refunded_at").eq("id", orderId).maybeSingle();
+  if (!o) return { ok: false, message: "Order tidak ditemukan" };
+  const prev = o.status;
+  let flipped = false;
+  if (["paid", "fulfilling"].includes(prev)) {
+    const { data: f } = await supabase.from("orders").update({ status: "failed" }).eq("id", orderId).eq("status", prev).is("refunded_at", null).select("id").maybeSingle();
+    if (!f) return { ok: false, message: "Status order berubah, muat ulang." };
+    flipped = true;
+  }
+  let r = null;
+  try {
+    const { refundDoCore } = await import("../order-actions.js");
+    r = await refundDoCore(orderId, mode, actor);
+  } catch (e) {
+    r = { ok: false, message: String(e?.message || e).slice(0, 200) };
+  }
+  if (!r?.ok && flipped) {
+    const { data: chk } = await supabase.from("orders").select("refunded_at").eq("id", orderId).maybeSingle();
+    if (chk?.refunded_at) return { ok: true, message: "Refund tercatat", data: null };
+    await supabase.from("orders").update({ status: prev }).eq("id", orderId).eq("status", "failed").is("refunded_at", null);
+  }
+  return r;
+}
+
 async function refundFull(p, actor) {
   const h = await loadHeart(p.order_id);
   if (!h) return refuse("Order tidak ditemukan", 404);
@@ -876,8 +904,7 @@ async function refundFull(p, actor) {
     .select("order_id")
     .maybeSingle();
   if (!upd) return refuse("Status berubah, muat ulang.");
-  const { refundDoCore } = await import("../order-actions.js");
-  const r = await refundDoCore(h.order_id, mode, actor);
+  const r = await refundHeartOrder(h.order_id, mode, actor);
   if (!r?.ok) {
     await supabase.from("heart_orders").update({ queue_status: h.queue_status, complaint: h.complaint, worker_id: h.worker_id }).eq("order_id", h.order_id);
     return refuse(r?.message || "Refund gagal");
@@ -1159,8 +1186,7 @@ async function cancelOrder(p, actor) {
     .select("order_id")
     .maybeSingle();
   if (!upd) return refuse("Status berubah, muat ulang.");
-  const { refundDoCore } = await import("../order-actions.js");
-  const r = await refundDoCore(h.order_id, mode, actor);
+  const r = await refundHeartOrder(h.order_id, mode, actor);
   if (!r?.ok) {
     await supabase.from("heart_orders").update({ queue_status: h.queue_status, complaint: h.complaint, worker_id: h.worker_id }).eq("order_id", h.order_id);
     return refuse(r?.message || "Refund gagal");

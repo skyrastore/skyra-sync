@@ -46,3 +46,36 @@ test("order dibatalkan ditolak, mutasi tetap terbuka", async () => {
   assert.equal(r.ok, false);
   assert.equal(db.tables.gopay_mutations[0].resolved_at, null);
 });
+
+test("nominal beda ≥ Rp1.000 ditolak kecuali dipaksa; mutasi tetap terbuka", async () => {
+  const db = fresh();
+  db.tables.gopay_mutations[0].amount_idr = 10000;
+  let called = 0;
+  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, confirmPaid: async () => { called++; return { ok: true }; } });
+  assert.equal(r.ok, false);
+  assert.equal(called, 0);
+  assert.equal(db.tables.gopay_mutations[0].resolved_at, null);
+  const r2 = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6", force: true }, actor, { supabase: db, confirmPaid: async () => { called++; return { ok: true }; } });
+  assert.equal(r2.ok, true, r2.message);
+  assert.equal(called, 1);
+});
+
+test("mutasi yang sudah ditangani / auto-cocok ditolak, tidak konfirmasi lagi", async () => {
+  const db = fresh();
+  let called = 0;
+  const cp = async () => { called++; return { ok: true }; };
+  assert.equal((await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, confirmPaid: cp })).ok, true);
+  const again = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, confirmPaid: cp });
+  assert.equal(again.ok, false);
+  assert.equal(called, 1);
+  const db2 = fresh();
+  db2.tables.gopay_mutations[0].result = "matched";
+  assert.equal((await handleOps("ops_gopay_resolve", { id: 7, note: "x" }, actor, { supabase: db2, confirmPaid: cp })).ok, false);
+});
+
+test("konfirmasi gagal → klaim mutasi dilepas lagi", async () => {
+  const db = fresh();
+  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, confirmPaid: async () => ({ ok: false, message: "x" }) });
+  assert.equal(r.ok, false);
+  assert.equal(db.tables.gopay_mutations[0].resolved_at, null);
+});

@@ -62,3 +62,26 @@ test("fetchOwnerReport: cache 60 dtk, fresh membaca ulang", async () => {
   assert.equal(c.data.n, 2);
   assert.equal(n, 2);
 });
+
+test("validateExpense: tanggal, keterangan, jumlah", async () => {
+  const { validateExpense } = await import("../src/owner-report.js");
+  assert.ok(validateExpense({ date: "2026-12-14", note: "Bayar wifi", amount: 263625 }).value);
+  assert.match(validateExpense({ date: "2099-01-01", note: "x", amount: 1 }).error, /masa depan/);
+  assert.match(validateExpense({ date: "14/12/2026", note: "x", amount: 1 }).error, /Tanggal/);
+  assert.match(validateExpense({ date: "2026-12-14", note: "  ", amount: 1 }).error, /Keterangan/);
+  assert.match(validateExpense({ date: "2026-12-14", note: "=IMPORTXML()", amount: 1 }).error, /diawali/);
+  assert.match(validateExpense({ date: "2026-12-14", note: "x", amount: -5 }).error, /lebih dari 0/);
+  assert.match(validateExpense({ date: "2026-12-14", note: "x", amount: 2e8 }).error, /maks/);
+});
+
+test("ops_expense_add: bukan owner → 403; owner → tulis + audit", async () => {
+  let called = 0;
+  const no = await handleOps("ops_expense_add", { date: "2026-12-14", note: "x", amount: 1000 }, { user_id: OWNER_ID }, { supabase: {}, isOwner: async () => false, addExpense: async () => { called++; return { ok: true, data: {} }; } });
+  assert.equal(no.ok, false);
+  assert.equal(called, 0);
+  const audits = [];
+  const db = { from: () => ({ insert: async (row) => { audits.push(row); return { error: null }; } }) };
+  const yes = await handleOps("ops_expense_add", { date: "2026-12-14", note: "Wifi", amount: 263625 }, { user_id: OWNER_ID }, { supabase: db, isOwner: async () => true, addExpense: async (p) => ({ ok: true, data: { ...p, duplicate: false } }) });
+  assert.equal(yes.ok, true, yes.message);
+  assert.equal(audits.length, 1);
+});

@@ -7,6 +7,7 @@
 // Get chat id: @userinfobot → paste TELEGRAM_CHAT_ID env
 // ═══════════════════════════════════════════════════════════
 
+import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
@@ -370,7 +371,6 @@ function fmtOrder(o) {
   if (o.game_slug === "sky-via-gift") {
     const bits = [];
     if (cd.gifter_usd_needed != null) bits.push(`USD $${Number(cd.gifter_usd_needed).toFixed(2)}`);
-    if (cd.gifter_rate_idr_at_pick != null) bits.push(`rate ${fmtIDR(cd.gifter_rate_idr_at_pick)}`);
     if (cd.gifter_sisa_usd_at_pick != null) bits.push(`sisa $${Number(cd.gifter_sisa_usd_at_pick).toFixed(2)}`);
     if (bits.length) internal.push(bits.join(" · "));
     if (cd.friend_preselected) internal.push("buyer pilih gifter sendiri (sudah berteman)");
@@ -976,6 +976,7 @@ async function handleCallback(cb) {
 
     if (order) {
       await answerCallback(cb.id, "Marked paid ✅");
+      if (existing.status === "expired") await reclaimVoucherOnRevive(order).catch((e) => console.warn("[telegram:set_paid] reclaim voucher:", e?.message || e));
       // Bump vouchers.used_count on manual paid confirmation (fixes
       // skyrastore/skyra-marketplace#13). VIP vouchers (vip_mode=true)
       // land with voucher_discount_idr=0 — gate on >0 to skip them.
@@ -1064,6 +1065,7 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Cancelled");
       const mid = pickMessageId(cb, orderId);
       if (mid) await editMessage(mid, `🚫 <b>CANCELLED</b>\n\n${fmtOrder(order)}`, {});
+      await releaseVoucherClaim(order).catch((e) => console.warn("[telegram:cancel] release voucher:", e?.message || e));
       await pushOrderToSheet(order); // cancelled → sheet (biar laba = 0)
     }
     return;
