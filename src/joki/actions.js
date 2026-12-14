@@ -31,7 +31,7 @@ const isUuid = (s) => UUID_RE.test(String(s || ""));
 const side = (p, label) => Promise.resolve(p).catch((e) => console.warn(`[joki] ${label} gagal:`, e?.message || e));
 
 // ── Dependensi (tes menyuntik PGlite + storage tiruan + jam + notif) ──
-let D = { db: null, storage: null, now: null, notify: null, env: null, recordAlert: null, orderActions: null };
+let D = { db: null, storage: null, now: null, notify: null, env: null, recordAlert: null, orderActions: null, isOwner: null };
 export function _setDeps(d = {}) {
   D = { ...D, ...d };
   settingsCache = null;
@@ -709,6 +709,15 @@ async function split(p, actor) {
   return ok(`Split: ${nw.name} takes ${plan.remaining}/${plan.total} slot. ${old?.name || "-"} deduction Rp ${plan.amount.toLocaleString("id-ID")}`);
 }
 
+/** _restoreVoucherFromOrder lama: kurangi used_count voucher (tidak minus) untuk order dibayar yang dibatalkan. */
+async function restoreVoucher(order, orderId, actor) {
+  const code = order.voucher_code;
+  if (!code || !order.paid_at || !(Number(order.voucher_discount_idr || 0) > 0)) return;
+  const { data, error } = await sb().rpc("decrement_voucher_usage", { p_code: code });
+  if (error) return logJokiError("admin", "voucher_restore", orderId, error.message);
+  await audit(actor, "jsky_admin", "jsky_voucher_restore", orderId, null, { voucher: code, used_count: data ?? null });
+}
+
 // Refund penuh (adminForceRefund / approveRefund / cancel order paid). Uang lewat refund_do
 // (refund_order: potongan 0,7%, wallet/manual). PayPal/Wise ditolak (aturan toko).
 async function refundFull(p, actor, { action = "jsky_refund_full", requireRequest = false } = {}) {
@@ -727,14 +736,37 @@ async function refundFull(p, actor, { action = "jsky_refund_full", requireReques
   if (!upd) return refuse("Status berubah, muat ulang.");
   const prevStatus = order.status;
   // refund_do umum hanya untuk order DONE/gagal → order yang dibatalkan sebelum dikerjakan = gagal.
-  if (["paid", "fulfilling"].includes(prevStatus)) await sb().from("orders").update({ status: "failed" }).eq("id", order.id).eq("status", prevStatus);
-  const { refundDoCore } = await orderActions();
-  const r = await refundDoCore(order.id, mode, actor);
-  if (!r?.ok) {
-    await sb().from("orders").update({ status: prevStatus }).eq("id", order.id).eq("status", "failed");
-    await sb().from("jsky_orders").update({ queue_status: j.queue_status, complaint: j.complaint }).eq("order_id", j.order_id);
-    return refuse(r?.message || "Refund gagal");
+  const flipped = ["paid", "fulfilling"].includes(prevStatus);
+  let r = null;
+  let thrown = null;
+  try {
+    if (flipped) {
+      const { data: f } = await sb().from("orders").update({ status: "failed" }).eq("id", order.id).eq("status", prevStatus).select("id").maybeSingle();
+      if (!f) throw new Error("status order berubah");
+    }
+    const { refundDoCore } = await orderActions();
+    r = await refundDoCore(order.id, mode, actor);
+  } catch (e) {
+    thrown = e;
   }
+  if (!r?.ok) {
+    // Uang sudah pindah walau respons gagal/melempar? (refund_order atomik → refunded_at terisi) → anggap sukses.
+    const { data: chk } = await sb().from("orders").select("refunded_at, status").eq("id", order.id).maybeSingle();
+    if (!chk?.refunded_at) {
+      // Kembalikan ke kondisi semula dengan guard nilai sementara, supaya refund bisa dicoba ulang.
+      const rev1 = flipped ? await sb().from("orders").update({ status: prevStatus }).eq("id", order.id).eq("status", "failed").is("refunded_at", null).select("id").maybeSingle() : { data: true };
+      const rev2 = await sb().from("jsky_orders").update({ queue_status: j.queue_status, complaint: j.complaint }).eq("order_id", j.order_id).eq("queue_status", "cancelled").eq("complaint", "refund").select("order_id").maybeSingle();
+      const reverted = !!rev1?.data && !!rev2?.data;
+      const why = String(thrown?.message || r?.message || "Refund gagal").slice(0, 200);
+      await logJokiError("admin", action, order.id, why);
+      await audit(actor, "jsky_admin", `${action}_failed`, j.order_id, { status: prevStatus, queue_status: j.queue_status }, { reverted, error: why });
+      await side(alertOwner(`⚠️ <b>Refund Joki gagal</b>\nOrder <code>${N.esc(order.order_code)}</code>: ${N.esc(why)}\n${reverted ? "Status dikembalikan — refund bisa dicoba lagi." : "Status TIDAK bisa dikembalikan otomatis — cek order ini."}`, { title: "Refund Joki gagal", orderCode: order.order_code }), "alert refund gagal");
+      return refuse(`${why}${reverted ? " — status dikembalikan, silakan coba lagi." : " — cek order (status belum kembali)."}`, thrown ? 500 : 409);
+    }
+    r = { ok: true, data: { recovered: true } };
+  }
+  // Voucher dipakai saat order dibayar → dikembalikan (port _restoreVoucherFromOrder lama).
+  await restoreVoucher(order, j.order_id, actor);
   await sb().from("jsky_credentials").update({ purge_after: C.purgeAfter(nowDate()) }).eq("order_id", j.order_id).is("purged_at", null);
   payCache = null;
   await audit(actor, "jsky_admin", action, j.order_id, { queue_status: j.queue_status, complaint: j.complaint, status: prevStatus }, { queue_status: "cancelled", complaint: "refund", mode });
@@ -805,6 +837,9 @@ async function editOrder(p, actor) {
     let cur = { platform: patch.login_platform ?? j.login_platform ?? "", login: "", password: "" };
     const { data: cred } = await sb().from("jsky_credentials").select("ciphertext").eq("order_id", j.order_id).maybeSingle();
     if (cred?.ciphertext) {
+      // Membuka kredensial lama untuk diedit = akses → dicatat dulu.
+      const { error: le } = await sb().from("jsky_credential_access").insert({ order_id: j.order_id, user_id: by(actor), role: "owner_edit", accessed_at: nowIso() });
+      if (le) return refuse("Gagal mencatat akses — coba lagi.", 500);
       try {
         cur = { ...C.decryptCred(cred.ciphertext, { orderId: j.order_id, env: envOf() }), platform: patch.login_platform ?? j.login_platform ?? "" };
       } catch {
@@ -1404,8 +1439,11 @@ async function adminReveal(p, actor) {
   const { j, error } = await loadOJ(p.order_id);
   if (error) return error;
   if (j.login_method !== "login") return refuse("Order ini Via Carry (tanpa login).", 400);
-  const r = await revealFor(j.order_id, actor, "owner");
-  if (r.ok) await audit(actor, "jsky_admin", "jsky_reveal_credentials", j.order_id, null, { role: "owner" });
+  // 'owner' hanya bila email akun (diambil ulang dari Auth, bukan label) ∈ OWNER_EMAILS; selain itu 'admin'.
+  const ownerCheck = D.isOwner || (await import("../owner-report.js")).isOwner;
+  const role = (await ownerCheck(actor, { env: envOf() }).catch(() => false)) ? "owner" : "admin";
+  const r = await revealFor(j.order_id, actor, role);
+  if (r.ok) await audit(actor, "jsky_admin", "jsky_reveal_credentials", j.order_id, null, { role });
   return r;
 }
 

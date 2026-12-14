@@ -166,13 +166,16 @@ const ALERT_EVERY_MS = 6 * 3600 * 1000;
 const CI = { CRED: 7, LOGIN: 5, PLATFORM: 6, STATUS: 10, RECORD: 0 };
 
 export async function fetchJokiSnapshot({ fetchImpl = fetch, env = process.env } = {}) {
+  // joki_export membawa kredensial order Running → kunci KHUSUS (Script Property JOKI_EXPORT_KEY di
+  // Apps Script, env JOKI_EXPORT_KEY hanya di .env VPS). SECRET umum (juga ada di Cloudflare) ditolak.
   const url = env.APPS_SCRIPT_URL;
-  const key = env.APPS_SCRIPT_SECRET;
-  if (!url || !key) throw new Error("APPS_SCRIPT_URL / APPS_SCRIPT_SECRET belum di-set");
+  const exportKey = env.JOKI_EXPORT_KEY;
+  if (!url || !exportKey) throw new Error("APPS_SCRIPT_URL / JOKI_EXPORT_KEY belum di-set");
+  if (env.APPS_SCRIPT_SECRET && exportKey === env.APPS_SCRIPT_SECRET) throw new Error("JOKI_EXPORT_KEY tidak boleh sama dengan APPS_SCRIPT_SECRET");
   const res = await fetchImpl(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "joki_export", key, tabs: SHADOW_TABS, settings: SAFE_SETTING_KEYS }),
+    body: JSON.stringify({ action: "joki_export", export_key: exportKey, tabs: SHADOW_TABS, settings: SAFE_SETTING_KEYS }),
     redirect: "follow",
   });
   const data = await res.json();

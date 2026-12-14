@@ -11,7 +11,7 @@ let PGlite = null;
 try {
   ({ PGlite } = await import("@electric-sql/pglite"));
 } catch {}
-const skip = !PGlite || !fs.existsSync(path.join(DIR, "migrations/2026121503_jsky_sync_incremental.sql")) ? "PGlite/migrasi jsky tidak tersedia" : false;
+const skip = await (await import("./helpers/joki-db-guard.js")).jokiDbSkip("2026121503_jsky_sync_incremental.sql");
 const Shm = await import("../src/joki/shadow.js");
 const build = (s = snapshot()) => Shm.planFromSnapshot(s, { decisions: FIXTURE_DECISIONS });
 const n = async (db, sql, p = []) => (await db.query(sql, p)).rows[0].n;

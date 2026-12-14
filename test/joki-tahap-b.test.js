@@ -27,7 +27,7 @@ let PGlite = null;
 try {
   ({ PGlite } = await import("@electric-sql/pglite"));
 } catch {}
-const skip = !PGlite || !fs.existsSync(path.join(DIR, "migrations/2026121504_jsky_tahap_b.sql")) ? "PGlite/migrasi jsky 1504 tidak tersedia" : false;
+const skip = await (await import("./helpers/joki-db-guard.js")).jokiDbSkip("2026121504_jsky_tahap_b.sql");
 
 const KEYS = C.generateKeyPair();
 const ENV = { JOKI_CRED_PRIVKEY: KEYS.privateKeyB64, JOKI_ENABLED: "true", PUBLIC_SITE_URL: "https://skyra.id" };
@@ -50,6 +50,16 @@ test("kredensial: hybrid RSA-OAEP-256 + AES-256-GCM, oid terikat, rusak → erro
   assert.throws(() => C.decryptCred(ct, { env: { JOKI_CRED_PRIVKEY: other.privateKeyB64 } }), /tidak bisa dibuka/);
   assert.throws(() => C.decryptCred("email|||pw", { env: ENV }), /format/);
   assert.throws(() => C.decryptCred(ct, { env: {} }), /belum di-set/);
+  // ikatan order WAJIB: orderId diminta tapi oid kosong → ditolak
+  const noOid = C.encryptCred({ platform: "Steam", login: "a", password: "b" }, KEYS.publicKeyB64);
+  assert.throws(() => C.decryptCred(noOid, { orderId: "o-1", env: ENV }), /tidak bisa dibuka/);
+  assert.equal(C.decryptCred(noOid, { env: ENV }).password, "b");
+  // rotasi kunci: kunci aktif baru + cadangan JOKI_CRED_PRIVKEY_OLD_* tetap bisa membuka ciphertext lama
+  const fresh = C.generateKeyPair();
+  const rot = { JOKI_CRED_PRIVKEY: fresh.privateKeyB64, JOKI_CRED_PRIVKEY_OLD_20261215T101530: KEYS.privateKeyB64 };
+  assert.equal(C.decryptCred(ct, { orderId: "o-1", env: rot }).password, "s3cr3t!");
+  assert.equal(C.decryptCred(C.encryptCred({ login: "n", password: "baru", oid: "o-9" }, null, rot), { orderId: "o-9", env: rot }).password, "baru");
+  assert.throws(() => C.decryptCred(ct, { orderId: "o-1", env: { JOKI_CRED_PRIVKEY: fresh.privateKeyB64 } }), /tidak bisa dibuka/);
 });
 
 test("kredensial: parse kolom lama, fingerprint HMAC berkunci, purge +7 hari", () => {
@@ -72,6 +82,9 @@ test("script kunci: .env ditulis tanpa menampilkan kunci privat; kunci publik co
   t = S.upsertEnv("A=1", "B", "2");
   assert.equal(t, "A=1\nB=2\n");
   assert.equal(S.publicFromPrivB64(KEYS.privateKeyB64), KEYS.publicKeyB64);
+  const at = new Date("2026-12-15T10:15:30Z");
+  assert.equal(S.backupKeyName("", at), "JOKI_CRED_PRIVKEY_OLD_20261215T101530");
+  assert.equal(S.backupKeyName("JOKI_CRED_PRIVKEY_OLD_20261215T101530=x\n", at), "JOKI_CRED_PRIVKEY_OLD_20261215T101530_2");
   const src = fs.readFileSync(new URL("../scripts/joki-cred-keys.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(src, /console\.log\([^)]*privateKeyB64/);
 });
@@ -306,6 +319,20 @@ test("redaksi bayangan: kredensial order Running diambil, kolom Credentials diko
   assert.deepEqual(x.blacklist, ["62811", "812"]);
 });
 
+test("joki_export memakai JOKI_EXPORT_KEY khusus (bukan SECRET umum)", async () => {
+  let sentBody = null;
+  const fetchImpl = async (_u, o) => {
+    sentBody = JSON.parse(o.body);
+    return { json: async () => ({ ok: true, tabs: snapshot(), settings: { "Worker Bayu PIN": "1", "Store Open": "TRUE" } }) };
+  };
+  await assert.rejects(SH.fetchJokiSnapshot({ fetchImpl, env: { APPS_SCRIPT_URL: "https://x", APPS_SCRIPT_SECRET: "umum" } }), /JOKI_EXPORT_KEY/);
+  await assert.rejects(SH.fetchJokiSnapshot({ fetchImpl, env: { APPS_SCRIPT_URL: "https://x", APPS_SCRIPT_SECRET: "sama", JOKI_EXPORT_KEY: "sama" } }), /tidak boleh sama/);
+  const snap = await SH.fetchJokiSnapshot({ fetchImpl, env: { APPS_SCRIPT_URL: "https://x", APPS_SCRIPT_SECRET: "umum", JOKI_EXPORT_KEY: "khusus-ekspor" } });
+  assert.equal(sentBody.export_key, "khusus-ekspor");
+  assert.equal("key" in sentBody, false); // SECRET umum tidak pernah dikirim ke joki_export
+  assert.deepEqual(snap.Settings_safe, { "Store Open": "TRUE" });
+});
+
 // ═══ Integrasi DB (PGlite) ══════════════════════════════════
 async function freshDb() {
   const S = await import("../scripts/joki-migrate.mjs");
@@ -313,7 +340,8 @@ async function freshDb() {
   await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121504_jsky_tahap_b.sql"), "utf8"));
   await db.exec(`alter table auth.users add column email_confirmed_at timestamptz, add column raw_app_meta_data jsonb;
     create table public.heart_workers (id uuid primary key default gen_random_uuid(), user_id uuid, name text);
-    create table public.heart_worker_whitelist (email text primary key, worker_id uuid);`);
+    create table public.heart_worker_whitelist (email text primary key, worker_id uuid);
+    create table public.vouchers (code text primary key, used_count int);`);
   return { S, db };
 }
 const uid = () => crypto.randomUUID();
@@ -344,6 +372,7 @@ async function addOrder(db, { services, status = "paid", method = "qris_gopay", 
   return { id, draft: d };
 }
 function fakes(db, client) {
+  const ctl = { throwNext: false, failNext: false };
   const sent = [];
   const alerts = [];
   const notify = {
@@ -371,6 +400,14 @@ function fakes(db, client) {
     },
     // Sama dengan refundGuard umum: hanya done/failed, PayPal/Wise ditolak.
     refundDoCore: async (id, mode) => {
+      if (ctl.throwNext) {
+        ctl.throwNext = false;
+        throw new Error("koneksi putus");
+      }
+      if (ctl.failNext) {
+        ctl.failNext = false;
+        return { ok: false, message: "Refund gagal: RPC error" };
+      }
       const { rows } = await db.query(`select status::text, payment_method from public.orders where id=$1`, [id]);
       if (["paypal", "wise"].includes(rows[0].payment_method)) return { ok: false, message: "Order PayPal/Wise tidak bisa di-refund" };
       if (!["done", "failed"].includes(rows[0].status)) return { ok: false, message: `Status ${rows[0].status}, refund hanya untuk DONE/gagal` };
@@ -378,7 +415,7 @@ function fakes(db, client) {
       return { ok: true, data: { net_idr: 1 } };
     },
   };
-  return { sent, alerts, notify, orderActions };
+  return { sent, alerts, notify, orderActions, ctl };
 }
 async function setupAll() {
   const { S, db } = await freshDb();
@@ -523,10 +560,20 @@ test("kredensial DB: hanya worker efektif + order running, setiap buka tercatat,
   assert.equal((await W_.reveal_credentials(elia, { order_id: o.id }, actorOf(elia))).status, 404);
   const r = await W_.reveal_credentials(bayu, { order_id: o.id }, actorOf(bayu));
   assert.deepEqual(r.data, { platform: "Steam", login: "buyer@x.com", password: "PwBuyer#1" });
-  const a = await A.JOKI_ADMIN_ACTIONS.jsky_reveal_credentials({ order_id: o.id }, { user_id: bayu.user_id, label: "owner" });
+  // role 'owner' hanya bila email ∈ OWNER_EMAILS (dicek ulang dari Auth), selain itu 'admin'
+  A._setDeps({ isOwner: async () => true });
+  const a = await A.JOKI_ADMIN_ACTIONS.jsky_reveal_credentials({ order_id: o.id }, { user_id: bayu.user_id, label: "seinaaru@gmail.com" });
   assert.equal(a.ok, true);
+  A._setDeps({ isOwner: async () => false });
+  assert.equal((await A.JOKI_ADMIN_ACTIONS.jsky_reveal_credentials({ order_id: o.id }, { user_id: elia.user_id, label: "seinaaru@gmail.com" })).ok, true);
+  A._setDeps({ isOwner: null });
   const log = (await t.db.query(`select role, user_id from public.jsky_credential_access where order_id=$1 order by id`, [o.id])).rows;
-  assert.deepEqual(log.map((x) => x.role), ["worker", "owner"]);
+  assert.deepEqual(log.map((x) => x.role), ["worker", "owner", "admin"]);
+  // edit kredensial oleh admin: dekripsi lama tercatat 'owner_edit', hasil terenkripsi ulang terikat order
+  const ed = await A.JOKI_ADMIN_ACTIONS.jsky_edit({ order_id: o.id, cred_password: "PwBaru#2" }, adminActor);
+  assert.equal(ed.ok, true, ed.message);
+  assert.equal((await q1(t.db, `select role from public.jsky_credential_access where order_id=$1 order by id desc limit 1`, [o.id])).role, "owner_edit");
+  assert.deepEqual((await W_.reveal_credentials(bayu, { order_id: o.id }, actorOf(bayu))).data, { platform: "Steam", login: "buyer@x.com", password: "PwBaru#2" });
   // tidak ada teks biasa di audit
   const audit = JSON.stringify((await t.db.query(`select before, after from public.admin_audit_log`)).rows);
   assert.doesNotMatch(audit, /PwBuyer|buyer@x\.com/);
@@ -548,6 +595,14 @@ test("kredensial DB: hanya worker efektif + order running, setiap buka tercatat,
   await t.db.query(`update public.jsky_orders set queue_status='done', completed_at=now() where order_id=$1`, [o2.id]);
   const p2 = await A.purgeCredentials();
   assert.deepEqual([p2.data.scheduled, p2.data.purged], [1, 0]);
+  // order lama (migrasi) yang selesai setelah cutover: tetap +7 hari dari selesai, bukan langsung
+  const o3 = await addOrder(t.db, { services: [{ name: "Eden Run" }] });
+  await t.db.query(`update public.jsky_orders set legacy_record_id='JK-LAMA-1', queue_status='done', completed_at=now() - interval '2 days' where order_id=$1`, [o3.id]);
+  const p3 = await A.purgeCredentials();
+  assert.deepEqual([p3.data.scheduled, p3.data.purged], [1, 0]);
+  const c3 = await q1(t.db, `select ciphertext, purge_after from public.jsky_credentials where order_id=$1`, [o3.id]);
+  assert.ok(c3.ciphertext);
+  assert.ok(new Date(c3.purge_after) > new Date(Date.now() + 4 * 864e5));
 });
 
 test("reassign / split + payroll proporsional slot (logic.js = getPayrollMonthlyJoki lama)", { skip }, async () => {
@@ -666,6 +721,29 @@ test("refund penuh / approve / reject / cancel + permintaan refund pembeli + rat
   const pp = await addOrder(t.db, { services: [{ name: "Eden Run" }], method: "paypal" });
   assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: pp.id, mode: "manual" }, adminActor)).message, /PayPal\/Wise/);
   assert.match((await B.buyer_refund_request({ order_id: pp.id, verified: true, reason: "x y z" })).message, /non-refundable/);
+  // refund gagal (melempar / ditolak) → status order & antrean dikembalikan, peringatan, bisa dicoba ulang;
+  // sukses → voucher dikembalikan (used_count −1, tidak minus)
+  await t.db.query(`insert into public.vouchers (code, used_count) values ('HEMAT', 3)`);
+  const vo = await addOrder(t.db, { services: [{ name: "Eden Run" }] });
+  await t.db.query(`update public.orders set voucher_code='HEMAT', voucher_discount_idr=500 where id=$1`, [vo.id]);
+  await route();
+  const before = await q1(t.db, `select o.status::text st, j.queue_status q, j.complaint from public.orders o join public.jsky_orders j on j.order_id=o.id where o.id=$1`, [vo.id]);
+  t.ctl.throwNext = true;
+  const f1 = await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: vo.id, mode: "manual" }, adminActor);
+  assert.equal(f1.ok, false);
+  assert.match(f1.message, /koneksi putus — status dikembalikan/);
+  assert.match(t.alerts.at(-1), /Refund Joki gagal/);
+  assert.deepEqual(await q1(t.db, `select o.status::text st, j.queue_status q, j.complaint from public.orders o join public.jsky_orders j on j.order_id=o.id where o.id=$1`, [vo.id]), before);
+  t.ctl.failNext = true;
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: vo.id, mode: "manual" }, adminActor)).message, /RPC error — status dikembalikan/);
+  assert.deepEqual(await q1(t.db, `select o.status::text st, j.queue_status q, j.complaint from public.orders o join public.jsky_orders j on j.order_id=o.id where o.id=$1`, [vo.id]), before);
+  assert.equal((await q1(t.db, `select used_count from public.vouchers where code='HEMAT'`)).used_count, 3);
+  const f3 = await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: vo.id, mode: "manual" }, adminActor);
+  assert.equal(f3.ok, true, f3.message);
+  assert.equal((await q1(t.db, `select used_count from public.vouchers where code='HEMAT'`)).used_count, 2);
+  await t.db.query(`update public.vouchers set used_count=0`);
+  assert.equal((await t.db.query(`select public.decrement_voucher_usage('HEMAT') r`)).rows[0].r, null); // tidak minus
+  assert.equal((await q1(t.db, `select used_count from public.vouchers where code='HEMAT'`)).used_count, 0);
   // tolak permintaan → order lanjut
   await t.db.query(`update public.jsky_orders set complaint='refund_request', refund_meta='{"reason":"x"}' where order_id=$1`, [pp.id]);
   const rj = await A.JOKI_ADMIN_ACTIONS.jsky_refund_reject({ order_id: pp.id, note: "sudah jalan" }, adminActor);

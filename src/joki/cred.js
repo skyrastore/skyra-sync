@@ -40,6 +40,18 @@ export function privateKeyFromEnv(env = process.env) {
 export function publicKeyFromB64(b64) {
   return crypto.createPublicKey({ key: derFromB64(b64), format: "der", type: "spki" });
 }
+/** Kunci privat aktif + semua cadangan rotasi (JOKI_CRED_PRIVKEY_OLD_*), aktif dulu. */
+export function privateKeysFromEnv(env = process.env) {
+  const out = [];
+  const cur = privateKeyFromEnv(env);
+  if (cur) out.push(cur);
+  for (const k of Object.keys(env).filter((x) => /^JOKI_CRED_PRIVKEY_OLD_/.test(x)).sort().reverse()) {
+    try {
+      if (env[k]) out.push(crypto.createPrivateKey({ key: derFromB64(env[k]), format: "der", type: "pkcs8" }));
+    } catch {}
+  }
+  return out;
+}
 export function credConfigured(env = process.env) {
   return !!env.JOKI_CRED_PRIVKEY;
 }
@@ -98,23 +110,37 @@ export function isCipherText(s) {
  * Pesan error tidak pernah memuat isi kredensial.
  */
 export function decryptCred(text, { orderId = null, privateKey = null, env = process.env } = {}) {
-  const priv = privateKey ? (typeof privateKey === "string" ? crypto.createPrivateKey({ key: derFromB64(privateKey), format: "der", type: "pkcs8" }) : privateKey) : privateKeyFromEnv(env);
-  if (!priv) throw new Error("JOKI_CRED_PRIVKEY belum di-set");
+  const keys = privateKey ? [typeof privateKey === "string" ? crypto.createPrivateKey({ key: derFromB64(privateKey), format: "der", type: "pkcs8" }) : privateKey] : privateKeysFromEnv(env);
+  if (!keys.length) throw new Error("JOKI_CRED_PRIVKEY belum di-set");
   if (!isCipherText(text)) throw new Error("format kredensial tidak dikenal");
+  let j;
   try {
-    const j = JSON.parse(Buffer.from(text.slice(CRED_PREFIX.length), "base64").toString("utf8"));
-    const key = crypto.privateDecrypt({ key: priv, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, Buffer.from(j.k, "base64"));
-    const all = Buffer.from(j.ct, "base64");
-    if (key.length !== 32 || all.length < 17) throw new Error("x");
-    const d = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(j.iv, "base64"));
-    d.setAuthTag(all.subarray(all.length - 16));
-    const plain = Buffer.concat([d.update(all.subarray(0, all.length - 16)), d.final()]).toString("utf8");
-    const c = JSON.parse(plain);
-    if (orderId && c.oid && String(c.oid) !== String(orderId)) throw new Error("x");
-    return { platform: String(c.platform || ""), login: String(c.login || ""), password: String(c.password || "") };
+    j = JSON.parse(Buffer.from(text.slice(CRED_PREFIX.length), "base64").toString("utf8"));
   } catch {
     throw new Error("kredensial tidak bisa dibuka");
   }
+  // Rotasi kunci: coba kunci aktif dulu, lalu cadangan JOKI_CRED_PRIVKEY_OLD_*.
+  for (const priv of keys) {
+    let key;
+    try {
+      key = crypto.privateDecrypt({ key: priv, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, Buffer.from(j.k, "base64"));
+    } catch {
+      continue;
+    }
+    try {
+      const all = Buffer.from(j.ct, "base64");
+      if (key.length !== 32 || all.length < 17) throw new Error("x");
+      const d = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(j.iv, "base64"));
+      d.setAuthTag(all.subarray(all.length - 16));
+      const c = JSON.parse(Buffer.concat([d.update(all.subarray(0, all.length - 16)), d.final()]).toString("utf8"));
+      // Ikatan order wajib: bila orderId diminta, oid HARUS ada dan sama.
+      if (orderId && (!c.oid || String(c.oid) !== String(orderId))) throw new Error("x");
+      return { platform: String(c.platform || ""), login: String(c.login || ""), password: String(c.password || "") };
+    } catch {
+      continue;
+    }
+  }
+  throw new Error("kredensial tidak bisa dibuka");
 }
 
 /**

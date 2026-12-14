@@ -4,7 +4,8 @@
 //  - Yang dicetak hanya kunci PUBLIK → salin ke Cloudflare Pages (NEXT_PUBLIC_JOKI_CRED_PUBKEY).
 // Menolak menimpa kunci yang sudah ada (kredensial lama tidak akan bisa dibuka lagi).
 // Ganti kunci dengan sengaja: node scripts/joki-cred-keys.mjs --rotate (kunci lama dicadangkan
-// ke .env sebagai JOKI_CRED_PRIVKEY_OLD_<tanggal>, tetap tidak ditampilkan).
+// ke .env sebagai JOKI_CRED_PRIVKEY_OLD_<yyyymmddThhmmss>, tetap tidak ditampilkan; VPS tetap bisa
+// membuka kredensial lama dengan kunci cadangan itu).
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -25,6 +26,14 @@ export function publicFromPrivB64(privB64) {
   return crypto.createPublicKey(priv).export({ format: "der", type: "spki" }).toString("base64");
 }
 
+/** Nama cadangan unik sampai detik (UTC), tidak pernah menimpa cadangan lain. */
+export function backupKeyName(text, now = new Date()) {
+  const base = `JOKI_CRED_PRIVKEY_OLD_${now.toISOString().slice(0, 19).replace(/[-:]/g, "")}`;
+  let name = base;
+  for (let i = 2; new RegExp(`^${name}=`, "m").test(text); i++) name = `${base}_${i}`;
+  return name;
+}
+
 function main() {
   let text = fs.existsSync(envPath) ? fs.readFileSync(envPath, "utf8") : "";
   const cur = text.match(/^JOKI_CRED_PRIVKEY=(.+)$/m)?.[1]?.trim();
@@ -35,7 +44,7 @@ function main() {
     return;
   }
   const { publicKeyB64, privateKeyB64 } = generateKeyPair();
-  if (cur && rotate) text = upsertEnv(text, `JOKI_CRED_PRIVKEY_OLD_${new Date().toISOString().slice(0, 10).replace(/-/g, "")}`, cur);
+  if (cur && rotate) text = upsertEnv(text, backupKeyName(text), cur);
   text = upsertEnv(text, "JOKI_CRED_PRIVKEY", privateKeyB64);
   fs.writeFileSync(envPath, text, { mode: 0o600 });
   try {
