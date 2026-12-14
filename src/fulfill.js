@@ -119,6 +119,9 @@ export async function fulfillOrder(orderId) {
   }
   // Sudah pernah direfund → jangan pernah beli ke supplier lagi (callback replay / revive).
   if (order.refunded_at) {
+    // Keluarkan dari antrean poller (kalau tidak, dicoba terus tiap siklus).
+    await supabase.from("orders").update({ status: "failed" }).eq("id", orderId).eq("status", "paid");
+    await appendLog(orderId, { action: "skip_refunded", note: "Order sudah direfund — tidak dibeli ke supplier" });
     return { success: false, message: "Order already refunded — not fulfilling" };
   }
 

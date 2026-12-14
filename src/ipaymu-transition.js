@@ -15,5 +15,8 @@ export function ipaymuTransition(order, newStatus) {
   }
   // expired / cancelled / failed dari iPaymu hanya boleh menutup order yang belum dibayar.
   if (cur === "pending_payment" && !refunded) return { apply: true, info: newStatus };
-  return { apply: false, info: `ignored ${newStatus} (${cur})` };
+  // iPaymu bilang refund/gagal padahal order sudah dibayar → jangan ubah status, tapi beri tahu admin
+  // (bisa refund/chargeback dari sisi iPaymu).
+  const paidLike = ["paid", "fulfilling", "done"].includes(cur);
+  return { apply: false, info: `ignored ${newStatus} (${cur})`, alert: paidLike && ["refunded", "failed"].includes(newStatus) };
 }

@@ -20,3 +20,10 @@ test("status gagal/expired tidak menurunkan order yang sudah dibayar", () => {
   }
   assert.equal(t({ status: "pending_payment" }, "expired").apply, true);
 });
+
+test("refund/gagal dari iPaymu untuk order dibayar → tidak diubah tapi admin diberi tahu", () => {
+  const r = t({ status: "done" }, "refunded");
+  assert.equal(r.apply, false);
+  assert.equal(r.alert, true);
+  assert.equal(t({ status: "expired" }, "failed").alert, false);
+});

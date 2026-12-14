@@ -254,7 +254,7 @@ async function handleIpaymuNotify(req, res) {
     if (decision.alert) {
       try {
         await notifyAdmin(
-          `⚠️ <b>iPaymu: callback paid untuk order ${order.status}${order.refunded_at ? " (sudah refund)" : ""}</b>\n\n` +
+          `⚠️ <b>iPaymu: callback ${newStatus} untuk order ${order.status}${order.refunded_at ? " (sudah refund)" : ""}</b>\n\n` +
             `Order: <code>${orderCode}</code>\nTrx id: <code>${trxId}</code>\n\n` +
             `Order TIDAK diubah. Kalau ini pembayaran baru yang asli, cek dashboard iPaymu lalu tangani manual.`,
         );

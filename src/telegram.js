@@ -7,6 +7,7 @@
 // Get chat id: @userinfobot → paste TELEGRAM_CHAT_ID env
 // ═══════════════════════════════════════════════════════════
 
+import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
@@ -975,6 +976,7 @@ async function handleCallback(cb) {
 
     if (order) {
       await answerCallback(cb.id, "Marked paid ✅");
+      if (existing.status === "expired") await reclaimVoucherOnRevive(order).catch((e) => console.warn("[telegram:set_paid] reclaim voucher:", e?.message || e));
       // Bump vouchers.used_count on manual paid confirmation (fixes
       // skyrastore/skyra-marketplace#13). VIP vouchers (vip_mode=true)
       // land with voucher_discount_idr=0 — gate on >0 to skip them.
@@ -1063,6 +1065,7 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Cancelled");
       const mid = pickMessageId(cb, orderId);
       if (mid) await editMessage(mid, `🚫 <b>CANCELLED</b>\n\n${fmtOrder(order)}`, {});
+      await releaseVoucherClaim(order).catch((e) => console.warn("[telegram:cancel] release voucher:", e?.message || e));
       await pushOrderToSheet(order); // cancelled → sheet (biar laba = 0)
     }
     return;
