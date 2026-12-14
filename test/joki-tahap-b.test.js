@@ -1015,6 +1015,8 @@ const jRow = (extra = {}) => ({ items: [{ service: "Eden Run", category: "other"
 
 test("SQL 1505: jsky_create_checkout atomik (orders + jsky_orders + jsky_credentials), kredensial wajib/terlarang sesuai metode", { skip }, async () => {
   const { db } = await freshDb();
+  // anti-spam diuji terpisah; di sini dua checkout kontak sama memang disengaja
+  await db.exec(`update public.jsky_settings set value='0' where key='dup_block_seconds'; update public.jsky_settings set value='10' where key='max_unpaid_per_contact';`);
   const id = uid();
   const ct = C.encryptCred({ platform: "Steam", login: "b@x.com", password: "Rahasia#1", oid: id }, KEYS.publicKeyB64);
   const r = await q1(db, `select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3) r`, [JSON.stringify(ordRow(id)), JSON.stringify(jRow()), ct]);
@@ -1039,11 +1041,11 @@ test("SQL 1505: jsky_create_checkout atomik (orders + jsky_orders + jsky_credent
   await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2, { game_slug: "heart-sky-service" })), JSON.stringify(jRow({ login_method: "gandeng" })), null]), /bukan order joki-sky/);
   await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2, { status: "paid" })), JSON.stringify(jRow({ login_method: "gandeng" })), null]), /pending_payment/);
   // bentrok unik orders (23505) → batal utuh (jsky_orders tidak tersisa)
-  await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2, { order_code: ordRow(id).order_code })), JSON.stringify(jRow({ login_method: "gandeng", friend_code: "ABCD" })), null]), (e) => e.code === "23505");
+  await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2, { order_code: ordRow(id).order_code })), JSON.stringify(jRow({ login_method: "gandeng", friend_code: "ABCD", product_label: "Shard Run" })), null]), (e) => e.code === "23505");
   assert.equal((await q1(db, `select count(*)::int n from public.orders where id=$1`, [id2])).n, 0);
   assert.equal((await q1(db, `select count(*)::int n from public.jsky_orders where order_id=$1`, [id2])).n, 0);
   // Via Gandeng tanpa kredensial → ok, friend code tersimpan, platform dibuang
-  const g = await q1(db, `select public.jsky_create_checkout($1::jsonb, $2::jsonb, null) r`, [JSON.stringify(ordRow(id2)), JSON.stringify(jRow({ login_method: "gandeng", friend_code: "ABCD-EFGH", login_platform: "Steam" }))]);
+  const g = await q1(db, `select public.jsky_create_checkout($1::jsonb, $2::jsonb, null) r`, [JSON.stringify(ordRow(id2)), JSON.stringify(jRow({ login_method: "gandeng", friend_code: "ABCD-EFGH", login_platform: "Steam", product_label: "Shard Run" }))]);
   assert.equal(g.r.ok, true);
   assert.deepEqual(await q1(db, `select friend_code, login_platform from public.jsky_orders where order_id=$1`, [id2]), { friend_code: "ABCD-EFGH", login_platform: null });
   assert.equal((await q1(db, `select count(*)::int n from public.jsky_credentials where order_id=$1`, [id2])).n, 0);
@@ -1063,7 +1065,7 @@ test("SQL 1505: jsky_create_checkout atomik (orders + jsky_orders + jsky_credent
   }
   // rollback bersih
   await db.exec(fs.readFileSync(path.join(DIR, "rollback/2026121505_jsky_tahap_c_rollback.sql"), "utf8"));
-  assert.equal((await q1(db, `select count(*)::int n from pg_proc where proname in ('jsky_create_checkout','jsky_verify_result','jsky_verify_locked')`)).n, 0);
+  assert.equal((await q1(db, `select count(*)::int n from pg_proc where proname in ('jsky_create_checkout','jsky_verify_result','jsky_verify_locked','jsky_contact_key')`)).n, 0);
 });
 
 test("Tahap C (QC B): refund — flip status gagal → pesan 'status berubah' (bukan 'tidak bisa dikembalikan'); jatah voucher per pembeli dilepas", { skip }, async () => {
@@ -1131,4 +1133,33 @@ test("Tahap C: dueToday — perlu upload hari ini (belum ada foto sejak reset, s
   assert.equal(L.dueToday({ j: { ...j, schedule: "after", assigned_at: "2026-12-15T09:00:00Z" }, slots, proofs: [], lastResetMs: last }).due_today, false);
   assert.equal(L.dueToday({ j: { ...j, schedule: "after", assigned_at: "2026-12-15T02:00:00Z" }, slots, proofs: [], lastResetMs: last }).due_today, true);
   assert.equal(L.dueToday({ j, slots: { services: [{ service: "CR", total: 1, uploaded: 1, slots: [] }], bonusServices: [], bonus: [] }, proofs: [], lastResetMs: last }).due_today, false);
+});
+
+test("SQL 1505: anti-spam ATOMIK di jsky_create_checkout (kunci per kontak ternormalisasi): checkout paralel kontak sama → satu lolos; maks unpaid & per jam", { skip }, async () => {
+  const { db } = await freshDb();
+  const gand = (contact, label = "Eden Run") => jRow({ login_method: "gandeng", friend_code: "ABCD", contact, product_label: label });
+  const call = (id, contact, label) => db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, null) r`, [JSON.stringify(ordRow(id, { phone: contact })), JSON.stringify(gand(contact, label))]);
+  // normalisasi kontak sama dengan lama: +62 / 0 / spasi / strip dianggap sama
+  assert.equal((await q1(db, `select public.jsky_contact_key('+62 812-0000-0009') a, public.jsky_contact_key('0812 0000 0009') b, public.jsky_contact_key('Ana@Mail.com') c`)).a, "81200000009");
+  assert.equal((await q1(db, `select public.jsky_contact_key('0812 0000 0009') b`)).b, "81200000009");
+  // paralel: dua checkout kontak sama (tulisan beda) → satu sukses, satu ditolak 'duplicate'
+  const ids = [uid(), uid(), uid()];
+  const res = await Promise.allSettled([call(ids[0], "081200000009"), call(ids[1], "+6281200000009", "Shard Run"), call(ids[2], "0812-0000-0009", "WL Collection")]);
+  assert.equal(res.filter((r) => r.status === "fulfilled").length, 1);
+  for (const r of res.filter((x) => x.status === "rejected")) assert.match(r.reason.message, /jsky_spam:duplicate:JK-/);
+  assert.equal((await q1(db, `select count(*)::int n from public.orders`)).n, 1);
+  assert.equal((await q1(db, `select count(*)::int n from public.jsky_orders`)).n, 1);
+  // tanpa blok 60 dtk: unpaid produk sama ditolak, lalu maks 2 unpaid per kontak
+  await db.exec(`update public.jsky_settings set value='0' where key='dup_block_seconds'`);
+  const ok1 = res.findIndex((r) => r.status === "fulfilled");
+  await assert.rejects(call(uid(), "081200000009", "Eden Run"), /jsky_spam:same_unpaid/);
+  assert.equal((await call(uid(), "081200000009", ok1 === 0 ? "Shard Run" : "Eden Run")).rows[0].r.ok, true);
+  await assert.rejects(call(uid(), "081200000009", "Open Shrine"), /jsky_spam:max_unpaid:2/);
+  // kontak lain tidak terpengaruh; maks per jam
+  await db.exec(`update public.jsky_settings set value='100' where key='max_unpaid_per_contact'; update public.jsky_settings set value='3' where key='max_orders_per_hour'`);
+  assert.equal((await call(uid(), "089900000001", "Eden Run")).rows[0].r.ok, true);
+  assert.equal((await call(uid(), "081200000009", "Open Shrine")).rows[0].r.ok, true);
+  await assert.rejects(call(uid(), "081200000009", "Dye Run"), /jsky_spam:per_hour:3/);
+  // order yang dibatalkan tidak dihitung sebagai unpaid/dobel
+  assert.equal((await q1(db, `select count(*)::int n from public.jsky_orders where public.jsky_contact_key(contact)='81200000009'`)).n, 3);
 });
