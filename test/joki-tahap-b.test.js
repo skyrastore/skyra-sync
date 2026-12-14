@@ -27,7 +27,7 @@ let PGlite = null;
 try {
   ({ PGlite } = await import("@electric-sql/pglite"));
 } catch {}
-const skip = await (await import("./helpers/joki-db-guard.js")).jokiDbSkip("2026121504_jsky_tahap_b.sql");
+const skip = await (await import("./helpers/joki-db-guard.js")).jokiDbSkip("2026121505_jsky_tahap_c.sql");
 
 const KEYS = C.generateKeyPair();
 const ENV = { JOKI_CRED_PRIVKEY: KEYS.privateKeyB64, JOKI_ENABLED: "true", PUBLIC_SITE_URL: "https://skyra.id" };
@@ -338,6 +338,8 @@ async function freshDb() {
   const S = await import("../scripts/joki-migrate.mjs");
   const db = await S.pgliteDb(DIR);
   await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121504_jsky_tahap_b.sql"), "utf8"));
+  // Tahap C (role log admin_edit, checkout atomik, verifikasi pembeli) — wajib ada di cabang yang sama.
+  await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121505_jsky_tahap_c.sql"), "utf8"));
   await db.exec(`alter table auth.users add column email_confirmed_at timestamptz, add column raw_app_meta_data jsonb;
     create table public.heart_workers (id uuid primary key default gen_random_uuid(), user_id uuid, name text);
     create table public.heart_worker_whitelist (email text primary key, worker_id uuid);
@@ -569,10 +571,16 @@ test("kredensial DB: hanya worker efektif + order running, setiap buka tercatat,
   A._setDeps({ isOwner: null });
   const log = (await t.db.query(`select role, user_id from public.jsky_credential_access where order_id=$1 order by id`, [o.id])).rows;
   assert.deepEqual(log.map((x) => x.role), ["worker", "owner", "admin"]);
-  // edit kredensial oleh admin: dekripsi lama tercatat 'owner_edit', hasil terenkripsi ulang terikat order
+  // edit kredensial: dekripsi lama tercatat 'owner_edit' (owner) / 'admin_edit' (admin lain),
+  // hasil terenkripsi ulang terikat order
+  A._setDeps({ isOwner: async () => true });
   const ed = await A.JOKI_ADMIN_ACTIONS.jsky_edit({ order_id: o.id, cred_password: "PwBaru#2" }, adminActor);
   assert.equal(ed.ok, true, ed.message);
   assert.equal((await q1(t.db, `select role from public.jsky_credential_access where order_id=$1 order by id desc limit 1`, [o.id])).role, "owner_edit");
+  A._setDeps({ isOwner: async () => false });
+  assert.equal((await A.JOKI_ADMIN_ACTIONS.jsky_edit({ order_id: o.id, cred_login: "buyer@x.com" }, adminActor)).ok, true);
+  assert.equal((await q1(t.db, `select role from public.jsky_credential_access where order_id=$1 order by id desc limit 1`, [o.id])).role, "admin_edit");
+  A._setDeps({ isOwner: null });
   assert.deepEqual((await W_.reveal_credentials(bayu, { order_id: o.id }, actorOf(bayu))).data, { platform: "Steam", login: "buyer@x.com", password: "PwBaru#2" });
   // tidak ada teks biasa di audit
   const audit = JSON.stringify((await t.db.query(`select before, after from public.admin_audit_log`)).rows);
@@ -999,4 +1007,128 @@ test("HTTP bridge Joki: tanda tangan path lain ditolak, replay ditolak, 503 tanp
     process.env.JOKI_ENABLED = saved.e ?? "";
     process.env.JOKI_SHADOW = saved.s ?? "";
   }
+});
+
+// ═══ TAHAP C (web) — sisi DB & VPS ═══════════════════════════
+const ordRow = (id, extra = {}) => ({ id, order_code: `JK-${id.slice(0, 8)}`, game_slug: "joki-sky", game_name: "Joki Sky", product_name: "Eden Run", product_price_idr: 5000, subtotal_idr: 5000, total_idr: 5000, supplier: "joki-sky", phone: "081200000009", status: "pending_payment", payment_method: "qris_gopay", qty: 1, custom_data: { login_method: "Via Login" }, ...extra });
+const jRow = (extra = {}) => ({ items: [{ service: "Eden Run", category: "other", qty: 1, days: null, unit_idr: 5000, unit_usd: 0.4 }], product_label: "Eden Run", login_method: "login", login_platform: "Steam", schedule: "after", customer_name: "Ana", contact: "081200000009", contact_type: "WhatsApp", inrush: false, rush_bonus_idr: 0, rush_count: 0, promo_gifts: [], worker_cost_snap: 3000, rates_version: "2026-12-15 09:00:00", ...extra });
+
+test("SQL 1505: jsky_create_checkout atomik (orders + jsky_orders + jsky_credentials), kredensial wajib/terlarang sesuai metode", { skip }, async () => {
+  const { db } = await freshDb();
+  const id = uid();
+  const ct = C.encryptCred({ platform: "Steam", login: "b@x.com", password: "Rahasia#1", oid: id }, KEYS.publicKeyB64);
+  const r = await q1(db, `select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3) r`, [JSON.stringify(ordRow(id)), JSON.stringify(jRow()), ct]);
+  assert.deepEqual(r.r, { ok: true, order_id: id });
+  const o = await q1(db, `select status::text st, total_idr::int t, game_slug, created_at is not null c from public.orders where id=$1`, [id]);
+  assert.deepEqual(o, { st: "pending_payment", t: 5000, game_slug: "joki-sky", c: true }); // default kolom tetap jalan
+  const j = await q1(db, `select queue_status, source, login_method, login_platform, friend_code, worker_cost_snap::int snap, verify_fail from public.jsky_orders where order_id=$1`, [id]);
+  assert.deepEqual(j, { queue_status: "waiting", source: "web", login_method: "login", login_platform: "Steam", friend_code: null, snap: 3000, verify_fail: 0 });
+  const cr = await q1(db, `select ciphertext from public.jsky_credentials where order_id=$1`, [id]);
+  assert.equal(cr.ciphertext, ct);
+  assert.equal(C.decryptCred(cr.ciphertext, { orderId: id, env: ENV }).password, "Rahasia#1");
+  // tidak ada teks biasa di baris mana pun
+  const all = JSON.stringify((await db.query(`select o.*, j.* from public.orders o join public.jsky_orders j on j.order_id=o.id`)).rows);
+  assert.doesNotMatch(all, /Rahasia#1|b@x\.com/);
+  // Via Login tanpa ciphertext → ditolak, TIDAK ada baris yatim
+  const id2 = uid();
+  await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2)), JSON.stringify(jRow()), null]), /kredensial terenkripsi wajib/);
+  await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2)), JSON.stringify(jRow()), "plain|||pw"]), /kredensial terenkripsi wajib/);
+  // Via Gandeng membawa kredensial → ditolak
+  await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2)), JSON.stringify(jRow({ login_method: "gandeng", friend_code: "ABCD" })), ct]), /tidak membawa kredensial/);
+  // game lain / status lain ditolak
+  await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2, { game_slug: "heart-sky-service" })), JSON.stringify(jRow({ login_method: "gandeng" })), null]), /bukan order joki-sky/);
+  await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2, { status: "paid" })), JSON.stringify(jRow({ login_method: "gandeng" })), null]), /pending_payment/);
+  // bentrok unik orders (23505) → batal utuh (jsky_orders tidak tersisa)
+  await assert.rejects(db.query(`select public.jsky_create_checkout($1::jsonb, $2::jsonb, $3)`, [JSON.stringify(ordRow(id2, { order_code: ordRow(id).order_code })), JSON.stringify(jRow({ login_method: "gandeng", friend_code: "ABCD" })), null]), (e) => e.code === "23505");
+  assert.equal((await q1(db, `select count(*)::int n from public.orders where id=$1`, [id2])).n, 0);
+  assert.equal((await q1(db, `select count(*)::int n from public.jsky_orders where order_id=$1`, [id2])).n, 0);
+  // Via Gandeng tanpa kredensial → ok, friend code tersimpan, platform dibuang
+  const g = await q1(db, `select public.jsky_create_checkout($1::jsonb, $2::jsonb, null) r`, [JSON.stringify(ordRow(id2)), JSON.stringify(jRow({ login_method: "gandeng", friend_code: "ABCD-EFGH", login_platform: "Steam" }))]);
+  assert.equal(g.r.ok, true);
+  assert.deepEqual(await q1(db, `select friend_code, login_platform from public.jsky_orders where order_id=$1`, [id2]), { friend_code: "ABCD-EFGH", login_platform: null });
+  assert.equal((await q1(db, `select count(*)::int n from public.jsky_credentials where order_id=$1`, [id2])).n, 0);
+  // verifikasi pembeli: 3 gagal (max 3) → terkunci; benar saat terkunci tetap terkunci
+  assert.equal((await q1(db, `select public.jsky_verify_result($1, false, 3, 60) u`, [id])).u, null);
+  assert.equal((await q1(db, `select public.jsky_verify_result($1, false, 3, 60) u`, [id])).u, null);
+  assert.notEqual((await q1(db, `select public.jsky_verify_result($1, false, 3, 60) u`, [id])).u, null);
+  assert.notEqual((await q1(db, `select public.jsky_verify_locked($1) u`, [id])).u, null);
+  assert.notEqual((await q1(db, `select public.jsky_verify_result($1, true, 3, 60) u`, [id])).u, null);
+  await db.query(`update public.jsky_orders set verify_locked_until = now() - interval '1 minute' where order_id=$1`, [id]);
+  assert.equal((await q1(db, `select public.jsky_verify_result($1, true, 3, 60) u`, [id])).u, null);
+  assert.equal((await q1(db, `select verify_fail from public.jsky_orders where order_id=$1`, [id])).verify_fail, 0);
+  // hak akses: service_role saja
+  for (const f of ["jsky_create_checkout(jsonb,jsonb,text)", "jsky_verify_result(uuid,boolean,integer,integer)", "jsky_verify_locked(uuid)"]) {
+    const a = await q1(db, `select has_function_privilege('anon','public.${f}','execute') a, has_function_privilege('authenticated','public.${f}','execute') b, has_function_privilege('service_role','public.${f}','execute') c`);
+    assert.deepEqual([a.a, a.b, a.c], [false, false, true], f);
+  }
+  // rollback bersih
+  await db.exec(fs.readFileSync(path.join(DIR, "rollback/2026121505_jsky_tahap_c_rollback.sql"), "utf8"));
+  assert.equal((await q1(db, `select count(*)::int n from pg_proc where proname in ('jsky_create_checkout','jsky_verify_result','jsky_verify_locked')`)).n, 0);
+});
+
+test("Tahap C (QC B): refund — flip status gagal → pesan 'status berubah' (bukan 'tidak bisa dikembalikan'); jatah voucher per pembeli dilepas", { skip }, async () => {
+  const t = await setupAll();
+  await addWorker(t.db, "Bayu");
+  await t.db.exec(`alter table public.vouchers_claimed add column user_id uuid, add column voucher_code text, add column used_at timestamptz;
+    insert into public.vouchers (code, used_count) values ('HEMAT', 1)`);
+  const buyer = await addUser(t.db, "buyer@b.test");
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run" }], userId: buyer });
+  await t.db.query(`update public.orders set voucher_code='HEMAT', voucher_discount_idr=500 where id=$1`, [o.id]);
+  await t.db.query(`insert into public.vouchers_claimed (user_id, voucher_code, used_at, used_order_id) values ($1,'HEMAT',now(),$2)`, [buyer, o.id]);
+  await route();
+  // Balapan: status order berubah di tengah jalan → UPDATE ke 'failed' tidak mengenai baris (flip gagal).
+  await t.db.exec(`create function public.t_skip_fail() returns trigger language plpgsql as $f$ begin if new.status = 'failed' then return null; end if; return new; end $f$;
+    create trigger t_skip_fail before update on public.orders for each row execute function public.t_skip_fail();`);
+  const r1 = await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: o.id, mode: "manual" }, adminActor);
+  await t.db.exec(`drop trigger t_skip_fail on public.orders;`);
+  assert.equal(r1.ok, false);
+  assert.match(r1.message, /Status order berubah, muat ulang/);
+  assert.doesNotMatch(t.alerts.at(-1), /TIDAK bisa dikembalikan/);
+  assert.match(t.alerts.at(-1), /uang belum dipindah/);
+  assert.equal((await q1(t.db, `select queue_status q from public.jsky_orders where order_id=$1`, [o.id])).q, "running"); // antrean dikembalikan
+  // sukses → used_count −1 dan klaim per pembeli dilepas (hanya baris order ini)
+  await t.db.query(`update public.orders set status='fulfilling' where id=$1`, [o.id]);
+  const r2 = await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: o.id, mode: "manual" }, adminActor);
+  assert.equal(r2.ok, true, r2.message);
+  assert.equal((await q1(t.db, `select used_count from public.vouchers where code='HEMAT'`)).used_count, 0);
+  assert.deepEqual(await q1(t.db, `select used_at, used_order_id from public.vouchers_claimed where user_id=$1`, [buyer]), { used_at: null, used_order_id: null });
+});
+
+test("Tahap C: panel worker — kontak pembeli dimask, rincian upah per order + finance (my_payroll_detail, baca)", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 2 }], contact: "081234567890" });
+  await route();
+  const q = await A.JOKI_WORKER_ACTIONS.my_queue(bayu, {}, actorOf(bayu));
+  assert.equal(q.data.orders[0].contact, "+62*****890");
+  const d = await A.JOKI_WORKER_ACTIONS.order_detail(bayu, { order_id: o.id }, actorOf(bayu));
+  assert.equal(d.data.order.contact, "+62*****890");
+  assert.doesNotMatch(JSON.stringify([q.data, d.data]), /081234567890|price_idr|total_idr|voucher/);
+  await t.db.query(`insert into public.jsky_finance (worker_id, happened_at, kind, amount_idr, note) values ($1, $2, 'bonus', 2500, 'rajin')`, [bayu.id, T0.toISOString()]);
+  A._setDeps({});
+  const mk = L.monthKeyWib(T0);
+  const pd = await A.JOKI_WORKER_ACTIONS.my_payroll_detail(bayu, { month: mk }, actorOf(bayu));
+  assert.equal(pd.ok, true, pd.message);
+  assert.equal(pd.data.orders.length, 1);
+  assert.equal(pd.data.orders[0].order_id, o.id);
+  assert.equal(pd.data.orders[0].share_idr, 6000);
+  assert.deepEqual(pd.data.finance.map((f) => [f.kind, f.amount_idr, f.note]), [["bonus", 2500, "rajin"]]);
+  assert.equal(pd.data.summary.delivery, 6000);
+  assert.equal((await A.JOKI_WORKER_ACTIONS.my_payroll_detail(bayu, { month: "2026-1" }, actorOf(bayu))).status, 400);
+  assert.equal(A.JOKI_WORKER_READ_ACTIONS.has("my_payroll_detail"), true);
+  // agregat payroll tidak berubah karena opsi rincian
+  const model = await A.payrollModel(true);
+  assert.deepEqual(L.payrollMonthly("Bayu", model), L.payrollMonthly("Bayu", model, { rows: [], fin: [] }));
+});
+
+test("Tahap C: dueToday — perlu upload hari ini (belum ada foto sejak reset, slot belum penuh, jadwal after mulai besok)", () => {
+  const slots = { services: [{ service: "CR", total: 7, uploaded: 1, slots: [] }], bonusServices: [], bonus: [] };
+  const last = Date.parse("2026-12-15T07:00:00Z"); // 14:00 WIB
+  const j = { queue_status: "running", schedule: "before", assigned_at: "2026-12-14T03:00:00Z" };
+  assert.deepEqual(L.dueToday({ j, slots, proofs: [{ uploaded_at: "2026-12-15T06:00:00Z" }], lastResetMs: last }), { uploaded_today: 0, due_today: true });
+  assert.equal(L.dueToday({ j, slots, proofs: [{ uploaded_at: "2026-12-15T08:00:00Z" }], lastResetMs: last }).due_today, false);
+  assert.equal(L.dueToday({ j, slots, proofs: [{ uploaded_at: "2026-12-15T08:00:00Z", deleted_at: "x" }], lastResetMs: last }).due_today, true);
+  assert.equal(L.dueToday({ j: { ...j, schedule: "after", assigned_at: "2026-12-15T09:00:00Z" }, slots, proofs: [], lastResetMs: last }).due_today, false);
+  assert.equal(L.dueToday({ j: { ...j, schedule: "after", assigned_at: "2026-12-15T02:00:00Z" }, slots, proofs: [], lastResetMs: last }).due_today, true);
+  assert.equal(L.dueToday({ j, slots: { services: [{ service: "CR", total: 1, uploaded: 1, slots: [] }], bonusServices: [], bonus: [] }, proofs: [], lastResetMs: last }).due_today, false);
 });

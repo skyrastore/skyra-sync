@@ -63,7 +63,11 @@ const monthKey = (iso) => LG.monthKeyOf(new Date(iso));
  *            worker_cost_snap, rush_bonus_idr}], proofs:[{order_id, worker_name, service, is_bonus, legacy_url|storage_path, deleted_at}],
  *            finance:[{worker_name, happened_at, kind, amount_idr}], rates:{service: rate}, others:[...]}
  */
-export function payrollMonthly(worker, d) {
+export function payrollMonthly(worker, d, opts = {}) {
+  // opts.rows / opts.fin (opsional): kumpulkan rincian per order & per entri finance (panel worker
+  // "rincian per order"). Tidak mengubah hasil agregat sama sekali.
+  const rowsOut = Array.isArray(opts.rows) ? opts.rows : null;
+  const finOut = Array.isArray(opts.fin) ? opts.fin : null;
   const months = {};
   const T = () => ({ delivery: 0, crCost: 0, otherCost: 0, bonus: 0, deduction: 0, payment: 0, withdraw: 0, pendingRefunds: 0, pendingRefundRequests: 0, rush: 0, delCount: 0, finCount: 0 });
   const byOrder = new Map();
@@ -126,6 +130,7 @@ export function payrollMonthly(worker, d) {
     }
     m.rush += rush;
     m.delCount++;
+    if (rowsOut) rowsOut.push({ order_id: o.order_id, monthKey: mk, share, rush, cr: product.indexOf("CR") >= 0 || product.indexOf("Candle") >= 0, product_label: product, split: hasSplit });
   }
   for (const f of d.finance || []) {
     if (f.worker_name !== worker || !f.happened_at) continue;
@@ -134,6 +139,7 @@ export function payrollMonthly(worker, d) {
     const amt = Number(f.amount_idr) || 0;
     const m = months[mk];
     m.finCount++;
+    if (finOut) finOut.push({ id: f.id ?? null, monthKey: mk, kind: f.kind, amount_idr: amt, note: f.note ?? null, happened_at: f.happened_at });
     if (f.kind === "payment") m.payment += Math.abs(amt);
     else if (f.kind === "withdraw") m.withdraw += Math.abs(amt);
     else if (f.kind === "bonus") m.bonus += Math.abs(amt);
@@ -513,6 +519,7 @@ export function maskContact(contact) {
   if (clean.length <= 5) return s;
   return `+${clean.slice(0, 2)}*****${clean.slice(clean.length - 3)}`;
 }
+const maskContactOrNull = (c) => (c ? maskContact(c) : null);
 /** Nama depan worker untuk pembeli. */
 export const workerDisplayName = (n) => String(n || "").trim().split(/\s+/)[0] || null;
 
@@ -556,7 +563,9 @@ export function workerOrderView(j, order, { slots, isSplitHolder = false, worker
     order_code: order?.order_code || null,
     legacy_record_id: j.legacy_record_id || null,
     customer_name: j.customer_name || null,
-    contact: j.contact || order?.phone || order?.email || null,
+    // Kontak pembeli DIMASK untuk worker (pola notif Telegram _jokiTgMaskContact); komunikasi
+    // lewat grup WA worker. Kontak utuh hanya di panel admin.
+    contact: maskContactOrNull(j.contact || order?.phone || order?.email || null),
     contact_type: j.contact_type || null,
     product_label: j.product_label,
     items: (j.items || []).map((i) => ({ service: i.service, category: i.category, qty: i.qty, days: i.days ?? null })),
@@ -585,6 +594,18 @@ export function workerOrderView(j, order, { slots, isSplitHolder = false, worker
     payroll_earned: payrollEarned,
     slots: slots || null,
   };
+}
+
+/**
+ * Penanda panel worker "perlu upload hari ini" (baru, bukan aturan lama): order berjalan yang
+ * slotnya belum penuh dan belum ada foto sejak reset Sky terakhir. Jadwal "after" yang
+ * di-assign SETELAH reset terakhir baru mulai hari Sky berikutnya → belum ditandai.
+ */
+export function dueToday({ j, slots, proofs, lastResetMs }) {
+  const uploadedToday = (proofs || []).filter((p) => !p.deleted_at && new Date(p.uploaded_at).getTime() >= lastResetMs).length;
+  const complete = slotProgress(slots).complete;
+  const startsLater = (j.schedule || "after") === "after" && !!j.assigned_at && new Date(j.assigned_at).getTime() >= lastResetMs;
+  return { uploaded_today: uploadedToday, due_today: j.queue_status === "running" && !complete && uploadedToday === 0 && !startsLater };
 }
 
 /** checkConsistency lama + cek tambahan model baru. Kembalikan daftar masalah per order. */

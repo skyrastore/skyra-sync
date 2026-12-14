@@ -309,13 +309,16 @@ async function workerQueue(w) {
   const names = nameMap(workers);
   const rates = await ratesMap();
   const others = await otherNames();
+  const st = await getSettings();
+  const next = nextResetAt(nowDate(), st.resetHour);
+  const lastReset = next.getTime() - 864e5;
   const orders = rows.map((j) => {
     const ps = proofs.filter((p) => p.order_id === j.order_id).map((p) => ({ ...p, worker_name: names[p.worker_id] || "" }));
     const slots = L.slotsForOrder(j, ps, others);
-    return L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, rates) });
+    const view = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, rates) });
+    return { ...view, ...L.dueToday({ j, slots, proofs: ps, lastResetMs: lastReset }) };
   });
-  const st = await getSettings();
-  return ok("queue", { orders, reset_hour_wib: st.resetHour, next_reset_at: nextResetAt(nowDate(), st.resetHour).toISOString() });
+  return ok("queue", { orders, reset_hour_wib: st.resetHour, next_reset_at: next.toISOString() });
 }
 /** Slot untuk tampilan (tanpa nomor baris sheet). */
 function slotSummary(s) {
@@ -583,7 +586,7 @@ export async function payrollModel(force = false) {
     for (const o of data || []) paid[o.id] = !!o.paid_at;
   }
   const proofs = await pageAll(() => sb().from("jsky_proofs").select("order_id, worker_id, service, is_bonus, legacy_url, storage_path, deleted_at").is("deleted_at", null).order("id"));
-  const fin = await pageAll(() => sb().from("jsky_finance").select("id, worker_id, happened_at, kind, amount_idr").order("id"));
+  const fin = await pageAll(() => sb().from("jsky_finance").select("id, worker_id, happened_at, kind, amount_idr, note").order("id"));
   payCache = {
     orders: js.map((j) => ({ ...j, paid: !!paid[j.order_id], worker_name: names[j.worker_id] || "", split_worker_name: j.split_worker_id ? names[j.split_worker_id] || "" : "", worker_cost_snap: j.worker_cost_snap == null ? null : Number(j.worker_cost_snap) })),
     proofs: proofs.map((p) => ({ ...p, worker_name: names[p.worker_id] || "" })),
@@ -598,6 +601,28 @@ export async function computePayroll(worker, { force = false } = {}) {
   return L.payrollMonthly(worker.name, await payrollModel(force));
 }
 
+/** Rincian upah satu bulan untuk worker sendiri (port tampilan getWorkerData lama): per order + finance. */
+async function workerPayrollDetail(w, p) {
+  const month = String(p.month || "");
+  if (!/^\d{4}-\d{2}$/.test(month)) return refuse("Bulan tidak valid", 400);
+  const rows = [];
+  const fin = [];
+  const months = L.payrollMonthly(w.name, await payrollModel(), { rows, fin });
+  const mine = rows.filter((r) => r.monthKey === month);
+  const meta = await orderMeta(mine.map((r) => r.order_id));
+  const js = {};
+  for (let i = 0; i < mine.length; i += 200) {
+    const { data } = await sb().from("jsky_orders").select("order_id, legacy_record_id, customer_name, completed_at, queue_status").in("order_id", mine.slice(i, i + 200).map((r) => r.order_id));
+    for (const j of data || []) js[j.order_id] = j;
+  }
+  return ok("payroll_detail", {
+    month,
+    summary: months.find((m) => m.monthKey === month) || null,
+    orders: mine.map((r) => ({ order_id: r.order_id, order_code: meta[r.order_id]?.order_code || null, legacy_record_id: js[r.order_id]?.legacy_record_id || null, customer_name: js[r.order_id]?.customer_name || null, product_label: r.product_label, queue_status: js[r.order_id]?.queue_status || null, share_idr: r.share, rush_idr: r.rush, split: r.split })),
+    finance: fin.filter((f) => f.monthKey === month).map((f) => ({ kind: f.kind, amount_idr: Math.abs(f.amount_idr), note: f.note, happened_at: f.happened_at })),
+  });
+}
+
 // ═══ WORKER ACTIONS ═════════════════════════════════════════
 export const JOKI_WORKER_ACTIONS = {
   // baca
@@ -606,6 +631,7 @@ export const JOKI_WORKER_ACTIONS = {
   order_detail: (w, p) => workerOrderDetail(w, p),
   my_history: (w, p) => workerHistory(w, p),
   my_payroll: async (w) => ok("payroll", { months: await computePayroll(w) }),
+  my_payroll_detail: (w, p) => workerPayrollDetail(w, p),
   my_ratings: (w) => workerRatings(w),
   // tulis
   proof_upload_url: (w, p, a) => proofUploadUrl(w, p, a),
@@ -617,7 +643,7 @@ export const JOKI_WORKER_ACTIONS = {
   set_category_open: (w, p, a) => setCategoryOpen(w, p, a),
   reveal_credentials: (w, p, a) => workerReveal(w, p, a),
 };
-export const JOKI_WORKER_READ_ACTIONS = new Set(["me", "my_queue", "order_detail", "my_history", "my_payroll", "my_ratings"]);
+export const JOKI_WORKER_READ_ACTIONS = new Set(["me", "my_queue", "order_detail", "my_history", "my_payroll", "my_payroll_detail", "my_ratings"]);
 
 // ═══ ADMIN ══════════════════════════════════════════════════
 async function loadOJ(orderId) {
@@ -715,7 +741,15 @@ async function restoreVoucher(order, orderId, actor) {
   if (!code || !order.paid_at || !(Number(order.voucher_discount_idr || 0) > 0)) return;
   const { data, error } = await sb().rpc("decrement_voucher_usage", { p_code: code });
   if (error) return logJokiError("admin", "voucher_restore", orderId, error.message);
-  await audit(actor, "jsky_admin", "jsky_voucher_restore", orderId, null, { voucher: code, used_count: data ?? null });
+  // Jatah per pembeli (markVoucherUsed saat checkout) ikut dilepas — pola expirer.js: hanya baris
+  // milik order ini (used_order_id), supaya pembeli bisa memakai kodenya lagi.
+  let released = false;
+  if (order.user_id) {
+    const { data: rel, error: e2 } = await sb().from("vouchers_claimed").update({ used_at: null, used_order_id: null }).eq("user_id", order.user_id).eq("voucher_code", code).eq("used_order_id", order.id).select("voucher_code");
+    if (e2) await logJokiError("admin", "voucher_claim_release", orderId, e2.message);
+    else released = (rel || []).length > 0;
+  }
+  await audit(actor, "jsky_admin", "jsky_voucher_restore", orderId, null, { voucher: code, used_count: data ?? null, claim_released: released });
 }
 
 // Refund penuh (adminForceRefund / approveRefund / cancel order paid). Uang lewat refund_do
@@ -736,13 +770,17 @@ async function refundFull(p, actor, { action = "jsky_refund_full", requireReques
   if (!upd) return refuse("Status berubah, muat ulang.");
   const prevStatus = order.status;
   // refund_do umum hanya untuk order DONE/gagal → order yang dibatalkan sebelum dikerjakan = gagal.
-  const flipped = ["paid", "fulfilling"].includes(prevStatus);
+  const needFlip = ["paid", "fulfilling"].includes(prevStatus);
+  // flipped = status order BENAR-BENAR sudah diubah ke failed oleh langkah ini (bukan sekadar perlu).
+  // Bila flip gagal (status berubah di tengah jalan), tidak ada yang perlu dikembalikan di orders.
+  let flipped = false;
   let r = null;
   let thrown = null;
   try {
-    if (flipped) {
+    if (needFlip) {
       const { data: f } = await sb().from("orders").update({ status: "failed" }).eq("id", order.id).eq("status", prevStatus).select("id").maybeSingle();
       if (!f) throw new Error("status order berubah");
+      flipped = true;
     }
     const { refundDoCore } = await orderActions();
     r = await refundDoCore(order.id, mode, actor);
@@ -760,7 +798,14 @@ async function refundFull(p, actor, { action = "jsky_refund_full", requireReques
       const why = String(thrown?.message || r?.message || "Refund gagal").slice(0, 200);
       await logJokiError("admin", action, order.id, why);
       await audit(actor, "jsky_admin", `${action}_failed`, j.order_id, { status: prevStatus, queue_status: j.queue_status }, { reverted, error: why });
-      await side(alertOwner(`⚠️ <b>Refund Joki gagal</b>\nOrder <code>${N.esc(order.order_code)}</code>: ${N.esc(why)}\n${reverted ? "Status dikembalikan — refund bisa dicoba lagi." : "Status TIDAK bisa dikembalikan otomatis — cek order ini."}`, { title: "Refund Joki gagal", orderCode: order.order_code }), "alert refund gagal");
+      // Flip gagal = status order sudah berubah oleh proses lain SEBELUM uang dipindah: bukan
+      // "status tidak bisa dikembalikan" — cukup minta admin muat ulang & cek status terbaru.
+      const flipLost = needFlip && !flipped;
+      const tail = flipLost
+        ? (reverted ? "Status order berubah di tengah proses (uang belum dipindah). Muat ulang lalu cek status terbaru sebelum mencoba lagi." : "Status order berubah di tengah proses (uang belum dipindah) dan antrean Joki tidak bisa dikembalikan otomatis — cek order ini.")
+        : reverted ? "Status dikembalikan — refund bisa dicoba lagi." : "Status TIDAK bisa dikembalikan otomatis — cek order ini.";
+      await side(alertOwner(`⚠️ <b>Refund Joki gagal</b>\nOrder <code>${N.esc(order.order_code)}</code>: ${N.esc(why)}\n${tail}`, { title: "Refund Joki gagal", orderCode: order.order_code }), "alert refund gagal");
+      if (flipLost) return refuse(`Status order berubah, muat ulang lalu cek lagi${reverted ? "" : " (antrean Joki belum kembali — cek order)"}.`, 409);
       return refuse(`${why}${reverted ? " — status dikembalikan, silakan coba lagi." : " — cek order (status belum kembali)."}`, thrown ? 500 : 409);
     }
     r = { ok: true, data: { recovered: true } };
@@ -837,8 +882,11 @@ async function editOrder(p, actor) {
     let cur = { platform: patch.login_platform ?? j.login_platform ?? "", login: "", password: "" };
     const { data: cred } = await sb().from("jsky_credentials").select("ciphertext").eq("order_id", j.order_id).maybeSingle();
     if (cred?.ciphertext) {
-      // Membuka kredensial lama untuk diedit = akses → dicatat dulu.
-      const { error: le } = await sb().from("jsky_credential_access").insert({ order_id: j.order_id, user_id: by(actor), role: "owner_edit", accessed_at: nowIso() });
+      // Membuka kredensial lama untuk diedit = akses → dicatat dulu. 'owner_edit' hanya bila email
+      // akun (dicek ulang dari Auth) ∈ OWNER_EMAILS; admin lain → 'admin_edit' (pola adminReveal).
+      const ownerCheck = D.isOwner || (await import("../owner-report.js")).isOwner;
+      const editRole = (await ownerCheck(actor, { env: envOf() }).catch(() => false)) ? "owner_edit" : "admin_edit";
+      const { error: le } = await sb().from("jsky_credential_access").insert({ order_id: j.order_id, user_id: by(actor), role: editRole, accessed_at: nowIso() });
       if (le) return refuse("Gagal mencatat akses — coba lagi.", 500);
       try {
         cur = { ...C.decryptCred(cred.ciphertext, { orderId: j.order_id, env: envOf() }), platform: patch.login_platform ?? j.login_platform ?? "" };
