@@ -125,7 +125,7 @@ export async function handleWorkerAction(req, res, { readBody, respond }) {
   try {
     const { worker, error } = shape.viewAsWorkerId
       ? await resolveViewAsWorker(userId, shape.viewAsWorkerId)
-      : await resolveWorker(userId); // cek ulang tiap request (addendum #4)
+      : await resolveWorker(userId, { readOnly: HEART_WORKER_READ_ACTIONS.has(action) }); // cek ulang tiap request (addendum #4); resigning hanya baca
     if (error) {
       const { status, ...rest } = error;
       return respond(res, status, rest);

@@ -411,7 +411,23 @@ export function slotProgress(slots) {
  * Cek upload satu slot (port uploadSlot lama, sebelum menyimpan).
  * order {product_label, promo_gifts}, slots = slotsForOrder(...). Kembalikan pesan tolak atau null.
  */
-export function slotUploadError({ order, slots, service, day, isBonus, others }) {
+export function slotUploadError({ order, slots, service, day, isBonus, others, proofs = null, skyDayStartMs = null, resetHour = 15 }) {
+  const why = slotUploadErrorBase({ order, slots, service, day, isBonus, others });
+  if (why) return why;
+  if (proofs && skyDayStartMs != null && uploadedThisSkyDay(proofs, String(service || "").trim(), isBonus, skyDayStartMs)) return dayLimitMessage(String(service || "").trim(), isBonus, resetHour);
+  return null;
+}
+/**
+ * Batas baru (tahap 2): maks 1 foto per layanan (per order, bonus terpisah) per hari Sky.
+ * Hanya foto upload baru (source 'live', belum dihapus) yang dihitung — foto lama/migrasi tidak.
+ */
+export function uploadedThisSkyDay(proofs, service, isBonus, skyDayStartMs) {
+  return (proofs || []).some((p) => !p.deleted_at && (p.source || "live") === "live" && p.service === service && !!p.is_bonus === !!isBonus && new Date(p.uploaded_at).getTime() >= skyDayStartMs);
+}
+export function dayLimitMessage(service, isBonus, resetHour = 15) {
+  return `${isBonus ? "Bonus " : ""}${service} sudah di-upload hari ini. Maksimal 1 slot per layanan per hari Sky — upload berikutnya setelah reset ${String(resetHour).padStart(2, "0")}:00 WIB.`;
+}
+function slotUploadErrorBase({ order, slots, service, day, isBonus, others }) {
   const svc = String(service || "").trim();
   if (!svc || day == null || day === "") return "Missing fields.";
   if (String(day) === "Bonus") return "Bonus slot tidak didukung. Upload sesuai Day yang ada.";

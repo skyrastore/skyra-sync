@@ -33,10 +33,10 @@ test("workerTask: instant/special/reguler/event", () => {
 test("workerOrderView: hanya kolom whitelist (tanpa harga/upah/voucher)", () => {
   const h = { order_id: "o1", product_type: "reguler", queue_status: "running", qty: 1000, sent: 50, daily_limit: 25, friend_codes: ["ABCD-EFGH"], customer_name: "Ana", contact: null, worker_rate_snap: 9999, price_usd: 10, voucher_code: "X", voucher_disc_idr: 5000, refund_idr: 1000, legacy_raw: { a: 1 }, bot_added: true, last_delivery_at: "2026-12-11T09:00:00Z" };
   const v = L.workerOrderView(h, { order_code: "ABC123", phone: "0812", email: "a@b.c", total_idr: 50000 }, NOW, 15);
-  for (const k of ["worker_rate_snap", "price_usd", "voucher_code", "voucher_disc_idr", "refund_idr", "legacy_raw", "total_idr", "subtotal_idr", "worker_id"]) assert.equal(k in v, false, k);
+  for (const k of ["email", "worker_rate_snap", "price_usd", "voucher_code", "voucher_disc_idr", "refund_idr", "legacy_raw", "total_idr", "subtotal_idr", "worker_id"]) assert.equal(k in v, false, k);
   assert.equal(v.order_code, "ABC123");
   assert.equal(v.contact, "0812");
-  assert.equal(v.email, "a@b.c");
+  assert.equal("email" in v, false); // tahap 2 #7: email pembeli tidak ke worker
   assert.equal(v.left, 950);
   assert.equal(v.can_send_today, true);
   assert.deepEqual(v.task, { kind: "send_today", amount: 25 });

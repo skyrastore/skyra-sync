@@ -255,7 +255,7 @@ test("cron: mati tanpa flag; bayangan hanya sinkron; live lengkap", () => {
   assert.equal(CRON.cronPlan({}).mode, "off");
   assert.deepEqual(CRON.cronPlan({ JOKI_ENABLED: "true", JOKI_SHADOW: "true" }).jobs.map((j) => j[1]), ["shadow-sync"]);
   const live = CRON.cronPlan({ JOKI_ENABLED: "true" }).jobs.map((j) => j[1]);
-  for (const k of ["router", "expired", "purge-kredensial", "konsistensi", "backup", "payroll", "joki-web-sheet"]) assert.ok(live.includes(k), k);
+  for (const k of ["router", "expired", "purge-kredensial", "konsistensi", "backup", "payroll", "proof-gc", "joki-web-sheet"]) assert.ok(live.includes(k), k);
   assert.equal(CRON.cronPlan({ JOKI_ENABLED: "true", JOKI_SHEET_SYNC: "false" }).jobs.some((j) => j[1] === "joki-web-sheet"), false);
 });
 
@@ -340,6 +340,8 @@ async function freshDb() {
   await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121504_jsky_tahap_b.sql"), "utf8"));
   // Tahap C (role log admin_edit, checkout atomik, verifikasi pembeli) — wajib ada di cabang yang sama.
   await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121505_jsky_tahap_c.sql"), "utf8"));
+  // Tahap 2 (refund/bukti atomik, GC yatim).
+  await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121506_jsky_tahap2.sql"), "utf8"));
   await db.exec(`alter table auth.users add column email_confirmed_at timestamptz, add column raw_app_meta_data jsonb;
     create table public.heart_workers (id uuid primary key default gen_random_uuid(), user_id uuid, name text);
     create table public.heart_worker_whitelist (email text primary key, worker_id uuid);
@@ -426,6 +428,7 @@ async function setupAll() {
   const f = fakes(db, client);
   let now = T0.getTime();
   A._setDeps({ db: client, storage, now: () => now, notify: f.notify, env: ENV, orderActions: f.orderActions });
+  A._resetUploadLimit();
   return { S, db, client, storage, ...f, setNow: (d) => (now = new Date(d).getTime()) };
 }
 async function route() {
@@ -512,13 +515,18 @@ test("slot foto: signed upload → commit, dobel ditolak, bukan milik → 404, b
   assert.match((await W_.proof_upload_url(bayu, { order_id: o.id, service: "CR", day: 15 }, actorOf(bayu))).message, /melebihi/);
   // mark_done sebelum penuh → ditolak
   assert.match((await W_.mark_done(bayu, { order_id: o.id }, actorOf(bayu))).message, /1\/15 slot/);
-  for (let d = 2; d <= 14; d++) assert.equal((await up("CR", d)).data.completed, false);
+  // maks 1 slot per layanan per hari Sky → tiap Day diunggah di hari Sky berikutnya
+  for (let d = 2; d <= 14; d++) {
+    t.setNow(T0.getTime() + (d - 1) * 864e5);
+    assert.equal((await up("CR", d)).data.completed, false);
+  }
   // bonus belum → belum selesai; bonus terisi → auto-complete
   const last = await up("1 Day CR Grey", 1, true);
   assert.equal(last.data.completed, true);
   const st = await q1(t.db, `select j.queue_status q, o.status::text s, c.purge_after from public.jsky_orders j join public.orders o on o.id=j.order_id join public.jsky_credentials c on c.order_id=j.order_id where j.order_id=$1`, [o.id]);
   assert.deepEqual([st.q, st.s], ["done", "done"]);
   assert.ok(st.purge_after);
+  t.setNow(T0);
   // hapus setelah selesai → ditolak
   const pid = (await q1(t.db, `select id from public.jsky_proofs where order_id=$1 and day=1 and not is_bonus`, [o.id])).id;
   assert.match((await W_.proof_delete(bayu, { proof_id: pid }, actorOf(bayu))).message, /Completed/);
@@ -550,6 +558,7 @@ test("slot foto: signed upload → commit, dobel ditolak, bukan milik → 404, b
   await t.db.query(`update public.jsky_workers set status='resigning' where id=$1`, [holder.id]);
   const resolved = await A.resolveWorker(holder.user_id);
   assert.match(resolved.error.message, /resigning/);
+  assert.equal((await A.resolveWorker(holder.user_id, { readOnly: true })).worker.id, holder.id);
 });
 
 test("kredensial DB: hanya worker efektif + order running, setiap buka tercatat, owner tercatat, purge 7 hari", { skip }, async () => {
@@ -628,12 +637,17 @@ test("reassign / split + payroll proporsional slot (logic.js = getPayrollMonthly
     return A.JOKI_WORKER_ACTIONS.proof_commit(w, { order_id: o.id, service: "CR", day, path: u.data.path }, actorOf(w));
   };
   await up(bayu, 1);
+  t.setNow(T0.getTime() + 864e5);
   await up(bayu, 2);
   assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_reassign({ order_id: o.id, worker_id: arta.id }, adminActor)).message, /not open/);
   const r = await A.JOKI_ADMIN_ACTIONS.jsky_reassign({ order_id: o.id, worker_id: elia.id }, adminActor);
   assert.equal(r.ok, true, r.message);
   assert.deepEqual((await q1(t.db, `select ex_workers from public.jsky_orders where order_id=$1`, [o.id])).ex_workers, ["Bayu"]);
-  for (let d = 3; d <= 7; d++) await up(elia, d);
+  for (let d = 3; d <= 7; d++) {
+    t.setNow(T0.getTime() + (d - 1) * 864e5);
+    await up(elia, d);
+  }
+  t.setNow(T0);
   // payroll: Bayu 2/7, Elia (current) 5/7 dari 35000
   const mk = "2026-12";
   const pb = (await A.computePayroll(bayu, { force: true })).find((m) => m.monthKey === mk);
@@ -644,10 +658,12 @@ test("reassign / split + payroll proporsional slot (logic.js = getPayrollMonthly
   const o2 = await addOrder(t.db, { services: [{ name: "1 Week CR Grey" }] });
   await t.db.query(`update public.jsky_orders set worker_id=$2, queue_status='running', worker_cost_snap=35000 where order_id=$1`, [o2.id, bayu.id]);
   for (let d = 1; d <= 3; d++) {
+    t.setNow(T0.getTime() + (d - 1) * 864e5);
     const u = await A.JOKI_WORKER_ACTIONS.proof_upload_url(bayu, { order_id: o2.id, service: "CR", day: d }, actorOf(bayu));
     t.storage.from("joki-proof")._put(u.data.path);
     await A.JOKI_WORKER_ACTIONS.proof_commit(bayu, { order_id: o2.id, service: "CR", day: d, path: u.data.path }, actorOf(bayu));
   }
+  t.setNow(T0.getTime() + 3 * 864e5);
   const s = await A.JOKI_ADMIN_ACTIONS.jsky_split({ order_id: o2.id, worker_id: elia.id }, adminActor);
   assert.equal(s.ok, true, s.message);
   assert.match(s.message, /4\/7 slot.*Rp 20\.000/);
@@ -880,7 +896,7 @@ test("admin lain: harga/tarif + audit, promo CRUD, blacklist, settings, finance 
   assert.equal((await ADM.jsky_setting_set({ key: "reset_hour_wib", value: "25" }, adminActor)).status, 400);
   // finance
   const bayu = await addWorker(t.db, "Bayu");
-  const f = await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "Deduction", amount: -5000, month: "2026-11" }, adminActor);
+  const f = await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "Deduction", amount: 5000, month: "2026-11" }, adminActor);
   assert.equal(f.ok, true);
   assert.equal(new Date((await q1(t.db, `select happened_at from public.jsky_finance where id=$1`, [f.data.id])).happened_at).toISOString(), "2026-11-01T05:00:00.000Z");
   assert.equal((await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "tips", amount: 1 }, adminActor)).status, 400);
@@ -1162,4 +1178,368 @@ test("SQL 1505: anti-spam ATOMIK di jsky_create_checkout (kunci per kontak terno
   await assert.rejects(call(uid(), "081200000009", "Dye Run"), /jsky_spam:per_hour:3/);
   // order yang dibatalkan tidak dihitung sebagai unpaid/dobel
   assert.equal((await q1(db, `select count(*)::int n from public.jsky_orders where public.jsky_contact_key(contact)='81200000009'`)).n, 3);
+});
+
+// ═══ TAHAP 2 (perbaikan race & guard) ═══════════════════════
+const setReset = async (t, h = 15) => {
+  await t.db.query(`insert into public.jsky_settings (key, value) values ('reset_hour_wib', $1) on conflict (key) do update set value = excluded.value`, [String(h)]);
+  A._setDeps({}); // buang cache settings
+};
+const getUrl = (t, w, o, svc, day, bonus = false) => A.JOKI_WORKER_ACTIONS.proof_upload_url(w, { order_id: o, service: svc, day, is_bonus: bonus }, actorOf(w));
+async function upload(t, w, o, svc, day, bonus = false) {
+  const u = await getUrl(t, w, o, svc, day, bonus);
+  if (!u.ok) return u;
+  t.storage.from("joki-proof")._put(u.data.path);
+  const c = await A.JOKI_WORKER_ACTIONS.proof_commit(w, { order_id: o, service: svc, day, is_bonus: bonus, path: u.data.path }, actorOf(w));
+  return { ...c, path: u.data.path };
+}
+// Bungkus klien DB: jalankan hook TEPAT sebelum RPC tertentu (simulasi request lain di sela langkah).
+function hookRpc(t, fnName, hook) {
+  const base = pgSupabase(t.db, { storage: t.storage });
+  let pending = hook;
+  A._setDeps({
+    db: {
+      ...base,
+      rpc: async (fn, a) => {
+        if (fn === fnName && pending) {
+          const h = pending;
+          pending = null;
+          await h();
+        }
+        return base.rpc(fn, a);
+      },
+    },
+  });
+}
+
+test("Tahap 2 #1: refund vs upload bukti — cek slot + ubah status atomik; insert bukti hanya order running milik worker efektif", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  // (a) foto masuk DI SELA cek JS dan perubahan status → refund ditolak, status tidak berubah
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run" }, { name: "Shard Run" }] });
+  await route();
+  hookRpc(t, "jsky_refund_lock", async () => {
+    await t.db.query(`insert into public.jsky_proofs (order_id, worker_id, service, day, storage_path, source) values ($1,$2,'Eden Run',1,$3,'live')`, [o.id, bayu.id, `${o.id}/eden-run/1-${uid()}.jpg`]);
+  });
+  const r = await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: o.id, mode: "manual" }, adminActor);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /already started \(1 slot/);
+  const s = await q1(t.db, `select j.queue_status q, j.complaint, o.status::text st, o.refunded_at from public.jsky_orders j join public.orders o on o.id=j.order_id where j.order_id=$1`, [o.id]);
+  assert.deepEqual([s.q, s.complaint, s.st, s.refunded_at], ["running", null, "fulfilling", null]);
+  // foto bonus saja (tidak dihitung fullRefundBlock JS) tetap memblokir di RPC
+  const ob = await addOrder(t.db, { services: [{ name: "Eden Run" }] });
+  await route();
+  await t.db.query(`insert into public.jsky_proofs (order_id, worker_id, service, day, is_bonus, storage_path, source) values ($1,$2,'X',1,true,$3,'live')`, [ob.id, bayu.id, `${ob.id}/bonus-x/1-${uid()}.jpg`]);
+  A._setDeps({ db: pgSupabase(t.db, { storage: t.storage }) });
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: ob.id, mode: "manual" }, adminActor)).message, /already started/);
+  // (b) refund menang dulu → commit bukti sesudahnya ditolak RPC, file dibuang, tidak ada baris
+  const o2 = await addOrder(t.db, { services: [{ name: "Eden Run" }, { name: "Shard Run" }] });
+  await route();
+  const u = await getUrl(t, bayu, o2.id, "Eden Run", 1);
+  t.storage.from("joki-proof")._put(u.data.path);
+  hookRpc(t, "jsky_proof_insert", async () => {
+    const lk = await t.db.query(`select public.jsky_refund_lock($1, 'running') r`, [o2.id]);
+    assert.equal(lk.rows[0].r.ok, true);
+  });
+  const c = await A.JOKI_WORKER_ACTIONS.proof_commit(bayu, { order_id: o2.id, service: "Eden Run", day: 1, path: u.data.path }, actorOf(bayu));
+  assert.equal(c.ok, false);
+  assert.match(c.message, /cancelled|refund/);
+  assert.equal(t.storage.from("joki-proof")._has(u.data.path), false);
+  assert.equal((await q1(t.db, `select count(*)::int n from public.jsky_proofs where order_id=$1`, [o2.id])).n, 0);
+  // (c) RPC langsung: bukan worker efektif / bukan running / worker nonaktif
+  A._setDeps({ db: pgSupabase(t.db, { storage: t.storage }) });
+  const elia = await addWorker(t.db, "Elia");
+  const o3 = await addOrder(t.db, { services: [{ name: "Eden Run" }, { name: "Shard Run" }] });
+  await t.db.query(`update public.jsky_orders set worker_id=$2, split_worker_id=$3, queue_status='running' where order_id=$1`, [o3.id, bayu.id, elia.id]);
+  await t.db.query(`update public.orders set status='fulfilling' where id=$1`, [o3.id]);
+  const ins = async (w, svc = "Eden Run", day = 1) => (await t.db.query(`select public.jsky_proof_insert($1,$2,$3,$4,false,$5,null,null,null) r`, [o3.id, w, svc, day, `${o3.id}/x/${day}-${uid()}.jpg`])).rows[0].r;
+  assert.equal((await ins(bayu.id)).code, "not_holder"); // worker asli setelah split
+  assert.equal((await ins(elia.id)).ok, true);
+  assert.equal((await ins(elia.id)).code, "duplicate");
+  await t.db.query(`update public.jsky_orders set queue_status='done' where order_id=$1`, [o3.id]);
+  assert.equal((await ins(elia.id, "Shard Run")).code, "not_running");
+  // refund_lock: status tidak cocok (stale) / sudah refund
+  assert.equal((await q1(t.db, `select public.jsky_refund_lock($1, 'running') r`, [o3.id])).r.code, "stale");
+  assert.equal((await q1(t.db, `select public.jsky_refund_lock($1, 'running') r`, [o2.id])).r.code, "stale");
+});
+
+test("Tahap 2 #2: proof_delete hanya worker efektif + order running (split/reassign/waiting ditolak)", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  const elia = await addWorker(t.db, "Elia");
+  await t.db.query(`update public.jsky_workers set open_cr=false, open_other=false where id=$1`, [elia.id]);
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 3 }] });
+  await route(); // Bayu
+  await t.db.query(`update public.jsky_workers set open_cr=true, open_other=true where id=$1`, [elia.id]);
+  const c = await upload(t, bayu, o.id, "Eden Run", 1);
+  assert.equal(c.ok, true, c.message);
+  // split ke Elia → Bayu (pengunggah) tidak boleh hapus lagi
+  const sp = await A.JOKI_ADMIN_ACTIONS.jsky_split({ order_id: o.id, worker_id: elia.id }, adminActor);
+  assert.equal(sp.ok, true, sp.message);
+  const d1 = await A.JOKI_WORKER_ACTIONS.proof_delete(bayu, { proof_id: c.data.proof_id }, actorOf(bayu));
+  assert.equal(d1.status, 403);
+  assert.match(d1.message, /tidak kamu pegang/);
+  assert.equal(await q1(t.db, `select deleted_at from public.jsky_proofs where id=$1`, [c.data.proof_id]).then((x) => x.deleted_at), null);
+  // Elia (worker efektif) tetap tidak boleh menghapus foto Bayu
+  assert.equal((await A.JOKI_WORKER_ACTIONS.proof_delete(elia, { proof_id: c.data.proof_id }, actorOf(elia))).status, 403);
+  // order non-running (waiting) → ditolak
+  const o2 = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 2 }] });
+  await t.db.query(`update public.jsky_orders set worker_id=$2, queue_status='running' where order_id=$1`, [o2.id, bayu.id]);
+  await t.db.query(`update public.orders set status='fulfilling' where id=$1`, [o2.id]);
+  const c2 = await upload(t, bayu, o2.id, "Eden Run", 1);
+  await t.db.query(`update public.jsky_orders set queue_status='waiting' where order_id=$1`, [o2.id]);
+  assert.match((await A.JOKI_WORKER_ACTIONS.proof_delete(bayu, { proof_id: c2.data.proof_id }, actorOf(bayu))).message, /tidak bisa dihapus/);
+  await t.db.query(`update public.jsky_orders set queue_status='running' where order_id=$1`, [o2.id]);
+  // race: split masuk TEPAT sebelum RPC hapus → RPC menolak (not_holder), foto & file tetap
+  hookRpc(t, "jsky_proof_delete", async () => {
+    await t.db.query(`update public.jsky_orders set split_worker_id=$2 where order_id=$1`, [o2.id, elia.id]);
+  });
+  const d2 = await A.JOKI_WORKER_ACTIONS.proof_delete(bayu, { proof_id: c2.data.proof_id }, actorOf(bayu));
+  assert.equal(d2.status, 403);
+  assert.equal(t.storage.from("joki-proof")._has(c2.path), true);
+  assert.equal((await q1(t.db, `select deleted_at from public.jsky_proofs where id=$1`, [c2.data.proof_id])).deleted_at, null);
+  // jalur normal tetap jalan
+  A._setDeps({ db: pgSupabase(t.db, { storage: t.storage }) });
+  await t.db.query(`update public.jsky_orders set split_worker_id=null where order_id=$1`, [o2.id]);
+  assert.equal((await A.JOKI_WORKER_ACTIONS.proof_delete(bayu, { proof_id: c2.data.proof_id }, actorOf(bayu))).ok, true);
+  assert.equal(t.storage.from("joki-proof")._has(c2.path), false);
+});
+
+test("Tahap 2 #3: maks 1 slot per layanan per hari Sky (reset 15:00 WIB); foto lama/migrasi & yang dihapus tidak dihitung", { skip }, async () => {
+  const t = await setupAll();
+  await setReset(t, 15);
+  const bayu = await addWorker(t.db, "Bayu");
+  const o = await addOrder(t.db, { services: [{ name: "1 Week CR Grey" }, { name: "Eden Run", qty: 2 }] });
+  await route();
+  // 09:00 WIB: CR day 1 OK, CR day 2 ditolak (hari Sky sama), Eden (layanan lain) OK
+  assert.equal((await upload(t, bayu, o.id, "CR", 1)).ok, true);
+  const no = await getUrl(t, bayu, o.id, "CR", 2);
+  assert.equal(no.status, 400);
+  assert.match(no.message, /Maksimal 1 slot per layanan per hari Sky.*15:00 WIB/);
+  assert.equal((await upload(t, bayu, o.id, "Eden Run", 1)).ok, true);
+  // 14:59 WIB masih hari Sky yang sama; 15:00 WIB hari baru
+  t.setNow("2026-12-15T07:59:00Z");
+  assert.equal((await getUrl(t, bayu, o.id, "CR", 2)).status, 400);
+  t.setNow("2026-12-15T08:00:00Z");
+  assert.equal((await getUrl(t, bayu, o.id, "CR", 2)).ok, true);
+  t.setNow("2026-12-15T08:01:00Z");
+  const c2 = await upload(t, bayu, o.id, "CR", 2);
+  assert.equal(c2.ok, true, c2.message);
+  // dihapus hari ini → boleh unggah ulang (slot lain) di hari yang sama
+  assert.equal((await A.JOKI_WORKER_ACTIONS.proof_delete(bayu, { proof_id: c2.data.proof_id }, actorOf(bayu))).ok, true);
+  assert.equal((await upload(t, bayu, o.id, "CR", 3)).ok, true);
+  // foto migrasi (source 'migrated') hari ini tidak menghitung batas
+  t.setNow("2026-12-16T08:30:00Z");
+  await t.db.query(`insert into public.jsky_proofs (order_id, worker_id, service, day, legacy_url, source, uploaded_at) values ($1,$2,'CR',9,'https://lh3.example/x','migrated',$3)`, [o.id, bayu.id, "2026-12-16T08:10:00Z"]);
+  assert.equal((await upload(t, bayu, o.id, "CR", 4)).ok, true);
+  // RPC: dua commit paralel di hari yang sama → yang kedua day_limit
+  const start = A.skyDayStart(new Date("2026-12-17T09:00:00Z"), 15).toISOString();
+  const ins = async (day) => (await t.db.query(`select public.jsky_proof_insert($1,$2,'CR',$3,false,$4,null,null,$5,$6) r`, [o.id, bayu.id, day, `${o.id}/cr/${day}-${uid()}.jpg`, start, "2026-12-17T09:00:00Z"])).rows[0].r;
+  assert.equal((await ins(5)).ok, true);
+  assert.equal((await ins(6)).code, "day_limit");
+  // logika murni
+  assert.equal(A.skyDayStart(new Date("2026-12-15T07:59:00Z"), 15).toISOString(), "2026-12-14T08:00:00.000Z");
+  assert.equal(A.skyDayStart(new Date("2026-12-15T08:00:00Z"), 15).toISOString(), "2026-12-15T08:00:00.000Z");
+  const ps = [{ service: "CR", is_bonus: false, uploaded_at: "2026-12-15T09:00:00Z", source: "live" }];
+  assert.equal(L.uploadedThisSkyDay(ps, "CR", false, Date.parse("2026-12-15T08:00:00Z")), true);
+  assert.equal(L.uploadedThisSkyDay(ps, "CR", true, Date.parse("2026-12-15T08:00:00Z")), false); // bonus = layanan terpisah
+  assert.equal(L.uploadedThisSkyDay([{ ...ps[0], deleted_at: "x" }], "CR", false, 0), false);
+  assert.equal(L.uploadedThisSkyDay([{ ...ps[0], source: "migrated" }], "CR", false, 0), false);
+});
+
+test("Tahap 2 #3b: auto-complete tetap jalan dengan batas per hari (slot terakhir di hari berikutnya)", { skip }, async () => {
+  const t = await setupAll();
+  await setReset(t, 15);
+  const bayu = await addWorker(t.db, "Bayu");
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 2 }] });
+  await route();
+  assert.equal((await upload(t, bayu, o.id, "Eden Run", 1)).data.completed, false);
+  assert.match((await getUrl(t, bayu, o.id, "Eden Run", 2)).message, /hari Sky/);
+  t.setNow(T0.getTime() + 864e5);
+  assert.equal((await upload(t, bayu, o.id, "Eden Run", 2)).data.completed, true);
+  assert.equal((await q1(t.db, `select queue_status from public.jsky_orders where order_id=$1`, [o.id])).queue_status, "done");
+});
+
+test("Tahap 2 #4: GC file yatim joki-proof (> 2 jam tanpa baris aktif) + batas URL unggah 30/menit; GC hanya cron live", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 3 }] });
+  await route();
+  const kept = await upload(t, bayu, o.id, "Eden Run", 1);
+  assert.equal(kept.ok, true);
+  await t.db.exec(`create schema if not exists storage; create table if not exists storage.objects (bucket_id text, name text, created_at timestamptz)`);
+  const at = (h) => new Date(T0.getTime() - h * 3600_000).toISOString();
+  const deletedPath = `${o.id}/eden-run/2-${uid()}.jpg`;
+  await t.db.query(`insert into public.jsky_proofs (order_id, worker_id, service, day, storage_path, source, deleted_at) values ($1,$2,'Eden Run',2,$3,'live',now())`, [o.id, bayu.id, deletedPath]);
+  const objs = {
+    orphanOld: [`${o.id}/eden-run/3-${uid()}.jpg`, at(3), "joki-proof"],
+    orphanNew: [`${o.id}/eden-run/3-${uid()}.jpg`, at(1), "joki-proof"],
+    liveOld: [kept.path, at(5), "joki-proof"],
+    deletedOld: [deletedPath, at(4), "joki-proof"],
+    otherBucket: [`x/${uid()}.jpg`, at(9), "heart-proof"],
+  };
+  for (const [name, created, b] of Object.values(objs)) {
+    await t.db.query(`insert into storage.objects (bucket_id, name, created_at) values ($1,$2,$3)`, [b, name, created]);
+    if (b === "joki-proof") t.storage.from("joki-proof")._put(name);
+  }
+  const g = await A.gcOrphanProofs();
+  assert.equal(g.data.removed, 2, g.message);
+  const has = (k) => t.storage.from("joki-proof")._has(objs[k][0]);
+  assert.deepEqual([has("orphanOld"), has("orphanNew"), has("liveOld"), has("deletedOld")], [false, true, true, false]);
+  assert.ok((await q1(t.db, `select count(*)::int n from public.admin_audit_log where action='jsky_proof_gc'`)).n >= 1);
+  // tanpa storage.objects (DB tes lain) → kosong, tidak error
+  await t.db.exec(`drop table storage.objects`);
+  assert.equal((await A.gcOrphanProofs()).data.removed, 0);
+  // cron: GC hanya mode live
+  assert.ok(CRON.cronPlan({ JOKI_ENABLED: "true" }).jobs.some((j) => j[1] === "proof-gc"));
+  assert.equal(CRON.cronPlan({ JOKI_ENABLED: "true", JOKI_SHADOW: "true" }).jobs.some((j) => j[1] === "proof-gc"), false);
+  // batas URL unggah per worker: 30/menit (hari Sky berikutnya supaya Eden day 2 boleh)
+  t.setNow(T0.getTime() + 864e5);
+  A._resetUploadLimit();
+  for (let i = 0; i < A.UPLOAD_URL_LIMIT.max; i++) assert.equal((await getUrl(t, bayu, o.id, "Eden Run", 2)).ok, true, `#${i}`);
+  const lim = await getUrl(t, bayu, o.id, "Eden Run", 2);
+  assert.equal(lim.status, 429);
+  assert.match(lim.message, /Terlalu banyak/);
+  t.setNow(T0.getTime() + 864e5 + 61_000);
+  assert.equal((await getUrl(t, bayu, o.id, "Eden Run", 2)).ok, true);
+});
+
+test("Tahap 2 #5: aksi me ke worker hanya kirim shadow {on, last_ok_at} (tanpa error mentah)", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  await t.db.query(`insert into public.jsky_settings (key, value) values ('shadow_last_error', 'fetch https://script.google.com/x?key=RAHASIA gagal'), ('shadow_last_ok_at', '2026-12-15T01:00:00.000Z'), ('shadow_last_sync_at', '2026-12-15T01:30:00.000Z') on conflict (key) do update set value = excluded.value`);
+  const saved = process.env.JOKI_SHADOW;
+  const savedE = process.env.JOKI_ENABLED;
+  try {
+    process.env.JOKI_ENABLED = "true";
+    process.env.JOKI_SHADOW = "true";
+    const me = await A.JOKI_WORKER_ACTIONS.me(bayu, {});
+    assert.deepEqual(me.data.shadow, { on: true, last_ok_at: "2026-12-15T01:00:00.000Z" });
+    assert.doesNotMatch(JSON.stringify(me.data), /RAHASIA|script\.google/);
+    // admin tetap melihat detail lengkap
+    const adm = await A.JOKI_ADMIN_ACTIONS.jsky_shadow_status({}, adminActor);
+    assert.match(adm.data.last_error, /gagal/);
+    delete process.env.JOKI_SHADOW;
+    assert.deepEqual((await A.JOKI_WORKER_ACTIONS.me(bayu, {})).data.shadow, { on: false });
+  } finally {
+    if (saved === undefined) delete process.env.JOKI_SHADOW;
+    else process.env.JOKI_SHADOW = saved;
+    process.env.JOKI_ENABLED = savedE ?? "";
+  }
+  assert.deepEqual(A.workerShadowView({ on: true, last_sync_at: "a", last_ok_at: null, last_error: "e" }), { on: true, last_ok_at: null });
+});
+
+test("Tahap 2 #6: riwayat worker asli tetap memuat order yang di-split (read-only)", { skip }, async () => {
+  const t = await setupAll();
+  await setReset(t, 15);
+  const bayu = await addWorker(t.db, "Bayu");
+  const elia = await addWorker(t.db, "Elia");
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 2 }] });
+  await t.db.query(`update public.jsky_orders set worker_id=$2, queue_status='running', worker_cost_snap=6000 where order_id=$1`, [o.id, bayu.id]);
+  await t.db.query(`update public.orders set status='fulfilling' where id=$1`, [o.id]);
+  assert.equal((await upload(t, bayu, o.id, "Eden Run", 1)).ok, true);
+  assert.equal((await A.JOKI_ADMIN_ACTIONS.jsky_split({ order_id: o.id, worker_id: elia.id }, adminActor)).ok, true);
+  t.setNow(T0.getTime() + 864e5);
+  assert.equal((await upload(t, elia, o.id, "Eden Run", 2)).data.completed, true);
+  const hb = await A.JOKI_WORKER_ACTIONS.my_history(bayu, {});
+  const he = await A.JOKI_WORKER_ACTIONS.my_history(elia, {});
+  const rb = hb.data.rows.find((r) => r.order_id === o.id);
+  const re = he.data.rows.find((r) => r.order_id === o.id);
+  assert.ok(rb, "worker asli melihat order split di riwayat");
+  assert.deepEqual([rb.split_out, rb.split_in], [true, false]);
+  assert.deepEqual([re.split_out, re.split_in], [false, true]);
+  assert.equal(hb.data.total, 1);
+  // tetap read-only: detail/aksi order untuk worker asli ditolak
+  assert.equal((await A.JOKI_WORKER_ACTIONS.order_detail(bayu, { order_id: o.id })).status, 404);
+  // antrean berjalan tidak ikut memuat order split milik worker lain
+  const o2 = await addOrder(t.db, { services: [{ name: "Eden Run" }] });
+  await t.db.query(`update public.jsky_orders set worker_id=$2, split_worker_id=$3, queue_status='running' where order_id=$1`, [o2.id, bayu.id, elia.id]);
+  assert.equal((await A.JOKI_WORKER_ACTIONS.my_queue(bayu, {})).data.orders.some((x) => x.order_id === o2.id), false);
+});
+
+test("Tahap 2 #7: finance — nominal > 0, ≤ Rp50 jt, angka; payment/withdraw wajib PIN (pin_verified dari route web)", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  const ADM = A.JOKI_ADMIN_ACTIONS;
+  for (const amount of [-5000, 0, "abc", NaN, null, "", 50_000_001, Infinity, true]) {
+    const r = await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "bonus", amount }, adminActor);
+    assert.equal(r.status, 400, String(amount));
+  }
+  assert.equal((await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "bonus", amount: 50_000_000 }, adminActor)).ok, true);
+  const b = await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "bonus", amount: 10000 }, adminActor);
+  assert.equal(b.ok, true);
+  // payment / withdraw tanpa PIN → 403
+  assert.equal((await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "payment", amount: 10000 }, adminActor)).status, 403);
+  assert.equal((await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "Withdraw", amount: 10000, pin_verified: "true" }, adminActor)).status, 403); // harus boolean true
+  const p = await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "payment", amount: 10000, pin_verified: true }, adminActor);
+  assert.equal(p.ok, true, p.message);
+  // edit: nominal salah → 400; bonus → payment tanpa PIN → 403; ubah entri payment tanpa PIN → 403
+  assert.equal((await ADM.jsky_finance_edit({ id: b.data.id, amount: -1 }, adminActor)).status, 400);
+  assert.equal((await ADM.jsky_finance_edit({ id: b.data.id, amount: 60_000_000 }, adminActor)).status, 400);
+  assert.equal((await ADM.jsky_finance_edit({ id: b.data.id, kind: "payment" }, adminActor)).status, 403);
+  assert.equal((await ADM.jsky_finance_edit({ id: p.data.id, amount: 5 }, adminActor)).status, 403);
+  assert.equal((await ADM.jsky_finance_edit({ id: p.data.id, kind: "bonus" }, adminActor)).status, 403);
+  assert.equal((await ADM.jsky_finance_edit({ id: p.data.id, amount: 9000, pin_verified: true }, adminActor)).ok, true);
+  assert.equal((await ADM.jsky_finance_edit({ id: b.data.id, amount: 12000 }, adminActor)).ok, true);
+  // hapus payment tanpa PIN → 403 (menaikkan sisa upah); bonus boleh
+  assert.equal((await ADM.jsky_finance_delete({ id: p.data.id }, adminActor)).status, 403);
+  assert.equal((await ADM.jsky_finance_delete({ id: p.data.id, pin_verified: true }, adminActor)).ok, true);
+  assert.equal((await ADM.jsky_finance_delete({ id: b.data.id }, adminActor)).ok, true);
+  const rows = (await t.db.query(`select kind, amount_idr::int a from public.jsky_finance order by id`)).rows;
+  assert.deepEqual(rows.map((r) => [r.kind, r.a]), [["bonus", 50_000_000]]);
+});
+
+test("Tahap 2 #8: worker resigning boleh aksi BACA (antrean/riwayat/upah), aksi tulis tetap ditolak (HTTP bridge)", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 2 }] });
+  await route();
+  await t.db.query(`update public.jsky_workers set status='resigning' where id=$1`, [bayu.id]);
+  process.env.GATEWAY_BRIDGE_SECRET = "s3cret-test";
+  const call = async (action, params = {}) => {
+    const bodyStr = JSON.stringify({ action, params, actor: { user_id: bayu.user_id } });
+    const id = crypto.randomUUID();
+    const ts = new Date().toISOString();
+    const digest = crypto.createHash("sha256").update(bodyStr, "utf8").digest("base64");
+    const raw = [`Request-Id:${id}`, `Request-Timestamp:${ts}`, `Digest:${digest}`, `Request-Path:${API.WORKER_PATH}`].join("\n");
+    const headers = { signature: `HMACSHA256=${crypto.createHmac("sha256", "s3cret-test").update(raw, "utf8").digest("base64")}`, "request-id": id, "request-timestamp": ts };
+    const out = [];
+    await API.handleJokiWorkerAction({ headers }, null, { readBody: async () => bodyStr, respond: (_r, s, b) => out.push([s, b]) });
+    return { status: out[0][0], body: out[0][1] };
+  };
+  const saved = { e: process.env.JOKI_ENABLED, s: process.env.JOKI_SHADOW };
+  try {
+    process.env.JOKI_ENABLED = "true";
+    delete process.env.JOKI_SHADOW;
+    for (const a of ["me", "my_queue", "my_history", "my_payroll", "my_ratings"]) {
+      const r = await call(a);
+      assert.equal(r.status, 200, `${a}: ${r.body.message}`);
+    }
+    assert.equal((await call("my_queue")).body.data.orders.length, 1);
+    assert.equal((await call("order_detail", { order_id: o.id })).status, 200);
+    for (const [a, p] of [["set_note", { order_id: o.id, note: "x" }], ["proof_upload_url", { order_id: o.id, service: "Eden Run", day: 1 }], ["set_status", { status: "holiday" }], ["reveal_credentials", { order_id: o.id }]]) {
+      const r = await call(a, p);
+      assert.equal(r.status, 403, a);
+      assert.match(r.body.message, /resigning/, a);
+    }
+    // nonaktif tetap ditolak semua
+    await t.db.query(`update public.jsky_workers set status='disabled' where id=$1`, [bayu.id]);
+    assert.equal((await call("my_history")).status, 403);
+  } finally {
+    process.env.JOKI_ENABLED = saved.e ?? "";
+    if (saved.s === undefined) delete process.env.JOKI_SHADOW;
+    else process.env.JOKI_SHADOW = saved.s;
+  }
+});
+
+test("Tahap 2: migrasi 2026121506 — fungsi hanya service_role; rollback bersih", { skip }, async () => {
+  const { db } = await freshDb();
+  for (const f of ["jsky_refund_lock(uuid,text)", "jsky_proof_insert(uuid,uuid,text,int,boolean,text,text,uuid,timestamptz,timestamptz)", "jsky_proof_delete(bigint,uuid,timestamptz,timestamptz)", "jsky_proof_orphans(timestamptz,int)"]) {
+    const a = await q1(db, `select has_function_privilege('anon','public.${f}','execute') a, has_function_privilege('authenticated','public.${f}','execute') b, has_function_privilege('service_role','public.${f}','execute') c`);
+    assert.deepEqual([a.a, a.b, a.c], [false, false, true], f);
+  }
+  // idempoten (apply ulang aman)
+  await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121506_jsky_tahap2.sql"), "utf8"));
+  await db.exec(fs.readFileSync(path.join(DIR, "rollback/2026121506_jsky_tahap2_rollback.sql"), "utf8"));
+  assert.equal((await q1(db, `select count(*)::int n from pg_proc where proname in ('jsky_refund_lock','jsky_proof_insert','jsky_proof_delete','jsky_proof_orphans')`)).n, 0);
 });

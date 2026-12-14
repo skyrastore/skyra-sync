@@ -499,6 +499,17 @@ export function checkFriendCodes(values, special) {
 // Whitelist kolom yang BOLEH dilihat worker. Tidak ada harga jual, total,
 // voucher, fee, laba, upah snapshot order, atau data worker lain.
 export const WORKER_QUEUE_STATUSES = ["preorder", "running", "paused", "expired"];
+// Catatan worker ke pembeli hanya boleh diubah selama order masih berjalan.
+export const WORKER_NOTE_STATUSES = ["waiting", "preorder", "running", "paused", "expired"];
+const EMAIL_LIKE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Kontak untuk worker: WA/handle saja. Email pembeli tidak pernah dikirim ke worker.
+export function workerContact(h, order = {}) {
+  for (const v of [h?.contact, order?.phone]) {
+    const c = String(v || "").trim();
+    if (c && !EMAIL_LIKE.test(c)) return c;
+  }
+  return null;
+}
 export function nextResetAt(now = new Date(), resetHourWib = 15) {
   return new Date(skyDayStart(now, resetHourWib).getTime() + DAY_MS);
 }
@@ -531,8 +542,7 @@ export function workerOrderView(h, order = {}, now = new Date(), resetHourWib = 
     event_days: h.event_days ?? null,
     friend_codes: Array.isArray(h.friend_codes) ? h.friend_codes : [],
     customer_name: h.customer_name || null,
-    contact: h.contact || order.phone || null,
-    email: order.email || null,
+    contact: workerContact(h, order),
     customer_note: h.customer_note || null,
     worker_note: h.worker_note || null,
     bot_added: !!h.bot_added,

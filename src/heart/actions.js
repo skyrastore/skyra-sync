@@ -151,13 +151,16 @@ async function pageAll(build) {
 }
 
 // ── Worker auth (per request, addendum #4) ─────────────────
-export async function resolveWorker(userId) {
+// readOnly = aksi baca (antrean/riwayat/upah): worker resigning BOLEH melihat datanya
+// (mis. cek upah terakhir) tapi semua aksi tulis tetap ditolak.
+export const RESIGNING_MSG = "Akun resigning — hanya bisa melihat, tidak bisa beraksi.";
+export async function resolveWorker(userId, { readOnly = false } = {}) {
   if (!isUuid(userId)) return { error: refuse("unauthorized", 403) };
   const { data: role } = await supabase.from("user_roles").select("role").eq("user_id", userId).maybeSingle();
   if (role?.role !== "worker") return { error: refuse("Bukan worker", 403) };
   const { data: w } = await supabase.from("heart_workers").select("*").eq("user_id", userId).maybeSingle();
   if (!w) return { error: refuse("Worker tidak terdaftar", 403) };
-  if (w.status === "resigning") return { error: refuse("Akun resigning — tidak bisa beraksi.", 403) };
+  if (w.status === "resigning") return readOnly ? { worker: w } : { error: refuse(RESIGNING_MSG, 403) };
   if (w.status !== "active") return { error: refuse("Akun worker nonaktif", 403) };
   return { worker: w };
 }
@@ -392,7 +395,7 @@ export async function dailyReminder(now = new Date()) {
 }
 
 // ═══ KIRIM (sendInstant/SpecialHearts, sendAllReguler/EventDay) ════
-async function recordDelivery({ h, worker, amount, actor, source, requireBefore = null }) {
+async function recordDelivery({ h, worker, amount, actor, source, requireBefore = null, expectedSent = null, clientReq = null }) {
   const st = await getSettings();
   let rate = Number(h.worker_rate_snap) || 0;
   let late = false;
@@ -402,7 +405,7 @@ async function recordDelivery({ h, worker, amount, actor, source, requireBefore 
     const pd = L.pausedDays(logs, start, new Date());
     ({ rate, late } = L.effectiveRate({ productType: h.product_type, rate, deliveredAt: new Date(), startedAt: start, deadlineDays: deadlineDaysFor(st, h.product_type), paused: pd, penaltyPer100: st.penalty }));
   }
-  const { data, error } = await supabase.rpc("heart_record_delivery", {
+  const args = {
     p_order: h.order_id,
     p_worker: worker.id,
     p_amount: Math.floor(Number(amount)),
@@ -412,8 +415,24 @@ async function recordDelivery({ h, worker, amount, actor, source, requireBefore 
     p_bot: h.bot_number || null,
     p_by: isUuid(actor?.user_id) ? actor.user_id : null,
     p_require_can_send_before: requireBefore,
-  });
+  };
+  // Pengaman idempoten (migrasi 2026121402). Hanya dikirim bila ada, supaya kirim harian
+  // tetap memanggil tanda tangan lama.
+  if (expectedSent != null) args.p_expected_sent = expectedSent;
+  if (clientReq) args.p_client_req = clientReq;
+  let { data, error } = await supabase.rpc("heart_record_delivery", args);
+  if (error && (expectedSent != null || clientReq) && isMissingRpcSignature(error)) {
+    // Migrasi 2026121402 belum di-apply → tetap bisa kirim (perilaku lama), catat peringatan.
+    console.warn("[heart] heart_record_delivery tanpa pengaman idempoten — apply migrasi 2026121402");
+    delete args.p_expected_sent;
+    delete args.p_client_req;
+    ({ data, error } = await supabase.rpc("heart_record_delivery", args));
+  }
   if (error) return { ok: false, message: `Gagal mencatat: ${String(error.message).slice(0, 160)}` };
+  if (data?.code === "duplicate") {
+    // Permintaan yang sama sudah tercatat (klik ulang / 2 tab / ulang setelah timeout).
+    return { ok: true, duplicate: true, amount: Number(data.amount) || 0, sent: data.sent, qty: data.qty, done: !!data.done, rate, late };
+  }
   if (!data?.ok) return { ok: false, code: data?.code, message: deliveryRefusal(data) };
   await audit(actor, source, "heart_delivery", h.order_id, { sent: h.sent }, { sent: data.sent, amount: data.amount, rate, late });
   if (data.done) await finishOrder(h.order_id, actor, source);
@@ -427,16 +446,23 @@ function deliveryRefusal(d) {
       bad_status: `Status antrean ${d?.queue_status || "?"} — tidak bisa kirim.`,
       already_today: "Sudah dikirim hari Sky ini (reset 15:00 WIB).",
       nothing_left: "Tidak ada sisa heart.",
+      stale_sent: `Jumlah sudah berubah (sekarang ${d?.sent ?? "?"}/${d?.qty ?? "?"}) — muat ulang dulu sebelum kirim lagi.`,
     }[d?.code] || "Ditolak"
   );
 }
+// PostgREST: fungsi dengan argumen bernama tsb tidak ada (migrasi belum di-apply).
+export function isMissingRpcSignature(error) {
+  return error?.code === "PGRST202" || /could not find the function|function .* does not exist/i.test(String(error?.message || ""));
+}
+const passesTestingFilter = (st, h) => !st.testing || String(h.customer_name || "").toLowerCase().startsWith("test");
+
 function workerCanAct(w) {
   if (w.status === "resigning") return "Akun resigning — tidak bisa beraksi.";
   if (w.status !== "active") return "Akun worker nonaktif.";
   return null;
 }
 
-async function sendHearts(worker, p, actor, source) {
+async function sendHearts(worker, p, actor, source, { testingFilter = true } = {}) {
   const lock = workerCanAct(worker);
   if (lock) return refuse(lock, 403);
   if (worker.work_status !== "running") return refuse(`Status kamu ${worker.work_status} — ubah ke running dulu.`);
@@ -444,9 +470,25 @@ async function sendHearts(worker, p, actor, source) {
   if (!h) return refuse("Order tidak ditemukan", 404);
   if (h.product_type !== "instant" && h.product_type !== "special") return refuse("Hanya Instant/Special", 400);
   if (h.worker_id !== worker.id) return refuse("Not yours.", 403);
+  const st = await getSettings();
+  if (testingFilter && !passesTestingFilter(st, h)) return refuse("Testing mode: hanya order test.");
   const amount = Math.floor(Number(p.amount));
   if (!(amount > 0)) return refuse("Jumlah tidak valid", 400);
-  const r = await recordDelivery({ h, worker, amount, actor, source });
+  // Pengaman kirim dobel: expected_sent = nilai "terkirim" yang dilihat di panel,
+  // client_req_id = id unik per klik (dipakai ulang saat mengulang permintaan yang sama).
+  let expectedSent = null;
+  if (p.expected_sent != null && p.expected_sent !== "") {
+    expectedSent = Number(p.expected_sent);
+    if (!Number.isInteger(expectedSent) || expectedSent < 0) return refuse("expected_sent tidak valid", 400);
+    if (expectedSent !== Number(h.sent)) return refuse(deliveryRefusal({ code: "stale_sent", sent: h.sent, qty: h.qty }));
+  }
+  let clientReq = null;
+  if (p.client_req_id != null && p.client_req_id !== "") {
+    if (!isUuid(p.client_req_id)) return refuse("client_req_id tidak valid", 400);
+    clientReq = String(p.client_req_id).toLowerCase();
+  }
+  const r = await recordDelivery({ h, worker, amount, actor, source, expectedSent, clientReq });
+  if (r.ok && r.duplicate) return ok(`Sudah tercatat sebelumnya (${r.sent}/${r.qty}) — tidak dicatat dua kali.`, r);
   return r.ok ? ok(r.done ? "Selesai ✅" : `Terkirim ${r.amount} (${r.sent}/${r.qty})`, r) : refuse(r.message);
 }
 
@@ -460,7 +502,7 @@ async function sendToday(worker, p, actor, source, { testingFilter = true } = {}
   if (h.worker_id !== worker.id) return refuse("Not yours.", 403);
   if (!h.bot_added) return refuse("Bot belum di-add.");
   if (h.queue_status === "paused") return refuse("Order di-pause.");
-  if (testingFilter && st.testing && !String(h.customer_name || "").toLowerCase().startsWith("test")) return refuse("Testing mode: hanya order test.");
+  if (testingFilter && !passesTestingFilter(st, h)) return refuse("Testing mode: hanya order test.");
   if (!L.canSendToday(h.last_delivery_at, new Date(), st.resetHour)) return refuse("Sudah dikirim hari Sky ini (reset 15:00 WIB).");
   const amount = Math.min(Number(h.daily_limit) || 0, h.qty - h.sent);
   if (amount <= 0) return refuse("Tidak ada sisa / daily limit 0.");
@@ -477,12 +519,14 @@ async function sendAll(worker, p, actor, source) {
   const day = L.skyDay(new Date(), st.resetHour);
   // Klaim kuota atomik: PK (worker, kind, sky_day) — klik ganda / request paralel
   // hanya satu yang lolos. Testing mode tanpa batas (seperti lama).
+  let claimed = false;
   if (!st.testing) {
     const { error: claimErr } = await supabase.from("heart_sendall_claims").insert({ worker_id: worker.id, kind, sky_day: day });
     if (claimErr) {
       if (claimErr.code === "23505") return refuse(`Send All ${kind} sudah dipakai hari Sky ini.`);
       return refuse(`Gagal klaim Send All: ${String(claimErr.message).slice(0, 120)}`);
     }
+    claimed = true;
   }
   const { data } = await supabase
     .from("heart_orders")
@@ -494,7 +538,7 @@ async function sendAll(worker, p, actor, source) {
   const results = [];
   let total = 0;
   for (const h of data || []) {
-    if (st.testing && !String(h.customer_name || "").toLowerCase().startsWith("test")) continue;
+    if (!passesTestingFilter(st, h)) continue;
     if (!L.canSendToday(h.last_delivery_at, new Date(), st.resetHour)) continue;
     const amount = Math.min(Number(h.daily_limit) || 0, h.qty - h.sent);
     if (amount <= 0) continue;
@@ -502,7 +546,15 @@ async function sendAll(worker, p, actor, source) {
     results.push({ order_id: h.order_id, ok: r.ok, amount: r.amount || 0, message: r.ok ? undefined : r.message });
     if (r.ok) total += r.amount;
   }
-  return ok(`Send All ${kind}: ${results.filter((r) => r.ok).length} order, ${total} heart`, { results, total });
+  const sentCount = results.filter((r) => r.ok).length;
+  // Tidak ada yang terkirim (belum ada jatah / semua ditolak) → kuota hari ini dilepas lagi,
+  // supaya "Kirim semua" masih bisa dipakai setelah order siap.
+  if (claimed && sentCount === 0) {
+    const { error: relErr } = await supabase.from("heart_sendall_claims").delete().eq("worker_id", worker.id).eq("kind", kind).eq("sky_day", day);
+    if (relErr) console.warn("[heart] lepas klaim Send All gagal:", relErr.message);
+    return ok(`Send All ${kind}: tidak ada order yang terkirim — kuota hari ini belum terpakai.`, { results, total, released: !relErr });
+  }
+  return ok(`Send All ${kind}: ${sentCount} order, ${total} heart`, { results, total });
 }
 
 async function markBotAdded(worker, p, actor, source) {
@@ -577,12 +629,36 @@ async function setWorkStatus(worker, p, actor, source) {
   return ok(`${worker.name}: ${status}${paused.length ? ` (${paused.length} order auto-paused)` : ""}`);
 }
 
+// Worker hanya boleh mengoreksi kirimannya sendiri yang ≤ 7 hari, pada order yang masih
+// ia pegang (termasuk yang sudah selesai) dan tidak dibatalkan. Di luar itu → admin (heart_adjust_delivery tanpa batas ini).
+export const WORKER_ADJUST_MAX_DAYS = 7;
+export function workerAdjustGuard(d, h, worker, now = new Date()) {
+  if (!d || d.worker_id !== worker.id) return { ok: false, status: 403, message: "Bukan milikmu." };
+  const at = Date.parse(d.delivered_at);
+  if (!Number.isFinite(at) || now.getTime() - at > WORKER_ADJUST_MAX_DAYS * 864e5) {
+    return { ok: false, status: 409, message: `Kiriman lebih dari ${WORKER_ADJUST_MAX_DAYS} hari — minta admin untuk mengoreksi.` };
+  }
+  if (!h || h.worker_id !== worker.id) return { ok: false, status: 409, message: "Order ini sudah tidak kamu pegang — minta admin untuk mengoreksi." };
+  // Order "done" BOLEH dikoreksi (kasus utama: kiriman terakhir menutup order lalu pembeli lapor
+  // kurang → RPC membuka lagi order). Hanya order dibatalkan yang wajib lewat admin.
+  if (h.queue_status === "cancelled") return { ok: false, status: 409, message: "Order sudah dibatalkan — minta admin untuk mengoreksi." };
+  return { ok: true };
+}
+
 async function adjustDelivery(worker, p, actor, source) {
+  if (worker) {
+    const lock = workerCanAct(worker);
+    if (lock) return refuse(lock, 403);
+  }
   const id = Number(p.delivery_id);
   if (!Number.isInteger(id) || id <= 0) return refuse("delivery_id tidak valid", 400);
-  const { data: d } = await supabase.from("heart_deliveries").select("id, worker_id, order_id, status").eq("id", id).maybeSingle();
+  const { data: d } = await supabase.from("heart_deliveries").select("id, worker_id, order_id, status, delivered_at").eq("id", id).maybeSingle();
   if (!d || d.status !== "sent") return refuse("Log tidak ditemukan", 404);
-  if (worker && d.worker_id !== worker.id) return refuse("Bukan milikmu.", 403);
+  if (worker) {
+    if (d.worker_id !== worker.id) return refuse("Bukan milikmu.", 403);
+    const g = workerAdjustGuard(d, await loadHeart(d.order_id), worker);
+    if (!g.ok) return refuse(g.message, g.status);
+  }
   const actual = Math.floor(Number(p.actual));
   if (!Number.isFinite(actual) || actual < 0) return refuse("Jumlah aktual tidak valid", 400);
   const { data, error } = await supabase.rpc("heart_adjust_delivery", { p_delivery: id, p_actual: actual, p_reason: String(p.reason || "Partial Received").slice(0, 200), p_by: isUuid(actor?.user_id) ? actor.user_id : null });
@@ -600,7 +676,8 @@ async function orderMeta(ids) {
   const out = {};
   const uniq = [...new Set(ids.filter(Boolean))];
   for (let i = 0; i < uniq.length; i += 200) {
-    const { data } = await supabase.from("orders").select("id, order_code, phone, email").in("id", uniq.slice(i, i + 200));
+    // Email pembeli TIDAK dikirim ke worker (cukup WA/kontak).
+    const { data } = await supabase.from("orders").select("id, order_code, phone").in("id", uniq.slice(i, i + 200));
     for (const o of data || []) out[o.id] = o;
   }
   return out;
@@ -616,6 +693,11 @@ function workerSelf(w) {
     telegram_linked: !!w.tg_chat_id,
   };
 }
+// Worker hanya melihat mode bayangan on/off + waktu sinkron sukses terakhir; error mentah
+// sinkron (pesan DB/sheet) hanya untuk admin (heart_shadow_status).
+export function workerShadowView(s) {
+  return s?.on ? { on: true, last_ok_at: s.last_ok_at || null } : { on: false };
+}
 async function workerMe(worker) {
   const st = await getSettings();
   const now = new Date();
@@ -626,7 +708,7 @@ async function workerMe(worker) {
     next_reset_at: L.nextResetAt(now, st.resetHour).toISOString(),
     testing: st.testing,
     server_time: now.toISOString(),
-    shadow: await (await import("./shadow.js")).shadowStatus(supabase),
+    shadow: workerShadowView(await (await import("./shadow.js")).shadowStatus(supabase)),
   });
 }
 async function workerQueue(worker) {
@@ -667,7 +749,7 @@ async function workerOrderDetail(worker, p) {
   for (const d of dels || []) if (d.adjusts_id) adj[d.adjusts_id] = (adj[d.adjusts_id] || 0) + Number(d.amount);
   const deliveries = (dels || []).map((d) => {
     const effective = d.status === "sent" ? Number(d.amount) + (adj[d.id] || 0) : null;
-    return { ...d, effective, adjustable: d.status === "sent" && effective > 0 };
+    return { ...d, effective, adjustable: d.status === "sent" && effective > 0 && workerAdjustGuard(d.worker_id ? d : { ...d, worker_id: worker.id }, h, worker).ok };
   });
   return ok("detail", { order: L.workerOrderView(h, meta[h.order_id], new Date(), st.resetHour), deliveries });
 }
@@ -745,9 +827,18 @@ async function workerSetNote(worker, p, actor, source) {
   if (lock) return refuse(lock, 403);
   const { h, error } = await ownHeart(worker, p.order_id);
   if (error) return error;
+  // Catatan hanya untuk order yang masih berjalan (bukan selesai/batal).
+  if (!L.WORKER_NOTE_STATUSES.includes(h.queue_status)) return refuse(`Order sudah ${h.queue_status} — catatan tidak bisa diubah lagi.`);
   const note = String(p.note ?? "").trim().slice(0, 300) || null;
-  const { data: u } = await supabase.from("heart_orders").update({ worker_note: note }).eq("order_id", h.order_id).eq("worker_id", worker.id).select("order_id").maybeSingle();
-  if (!u) return refuse("Gagal menyimpan, coba lagi.");
+  const { data: u } = await supabase
+    .from("heart_orders")
+    .update({ worker_note: note })
+    .eq("order_id", h.order_id)
+    .eq("worker_id", worker.id)
+    .in("queue_status", L.WORKER_NOTE_STATUSES)
+    .select("order_id")
+    .maybeSingle();
+  if (!u) return refuse("Status order berubah — muat ulang.");
   await audit(actor, source, "heart_worker_note", h.order_id, { worker_note: h.worker_note }, { worker_note: note });
   return ok("Catatan tersimpan");
 }
@@ -847,7 +938,9 @@ async function reassign(p, actor, { split = false } = {}) {
     const st = await getSettings();
     patch.deadline_at = L.deadlineAt(patch.assigned_at, deadlineDaysFor(st, h.product_type)).toISOString();
   }
-  let q = supabase.from("heart_orders").update(patch).eq("order_id", h.order_id).eq("queue_status", h.queue_status);
+  // Guard data basi: sent ikut dicek (kiriman masuk di antara baca & tulis → split/reassign
+  // memakai angka lama) → tolak, admin muat ulang.
+  let q = supabase.from("heart_orders").update(patch).eq("order_id", h.order_id).eq("queue_status", h.queue_status).eq("sent", h.sent);
   q = h.worker_id ? q.eq("worker_id", h.worker_id) : q.is("worker_id", null);
   const { data: upd } = await q.select("*").maybeSingle();
   if (!upd) return refuse("Order berubah, muat ulang.");
@@ -942,6 +1035,26 @@ async function financeAdd(p, actor) {
   const { data } = await supabase.from("heart_payroll_adjustments").insert({ worker_id: w.id, month, kind, amount_idr: amount, note: p.note ? String(p.note).slice(0, 200) : null, created_by: isUuid(actor?.user_id) ? actor.user_id : null }).select("id").single();
   await audit(actor, "heart_admin", "heart_finance_add", null, null, { worker: w.name, kind, amount, month, id: data?.id });
   return ok(`${kind} Rp${amount.toLocaleString("id-ID")} untuk ${w.name}`, { id: data?.id });
+}
+
+// Batalkan (hapus) satu penyesuaian payroll. PIN dicek di web (route admin heart action).
+// Data hasil migrasi (legacy_key) tidak bisa dihapus: sinkron bayangan akan menulisnya lagi.
+// Baris lengkap disimpan di audit (before) supaya bisa ditelusuri.
+async function financeVoid(p, actor) {
+  const id = Number(p.adjustment_id);
+  if (!Number.isInteger(id) || id <= 0) return refuse("adjustment_id tidak valid", 400);
+  const reason = String(p.reason ?? "").trim().slice(0, 200);
+  if (reason.length < 3) return refuse("Alasan pembatalan wajib diisi", 400);
+  const { data: a } = await supabase.from("heart_payroll_adjustments").select("*").eq("id", id).maybeSingle();
+  if (!a) return refuse("Penyesuaian tidak ditemukan (mungkin sudah dibatalkan)", 404);
+  if (p.worker_id && a.worker_id !== p.worker_id) return refuse("Penyesuaian bukan milik worker ini", 400);
+  if (a.legacy_key) return refuse("Data hasil migrasi sistem lama — tidak bisa dibatalkan. Tambahkan bonus/potongan lawan.");
+  const { data: del, error } = await supabase.from("heart_payroll_adjustments").delete().eq("id", id).select("id").maybeSingle();
+  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
+  if (!del) return refuse("Sudah dibatalkan admin lain — muat ulang.");
+  const w = await loadWorker(a.worker_id);
+  await audit(actor, "heart_admin", "heart_finance_void", null, { ...a, worker: w?.name || null }, { voided: true, reason });
+  return ok(`${a.kind} Rp${Math.round(Number(a.amount_idr) || 0).toLocaleString("id-ID")} dibatalkan`);
 }
 
 async function markPaid(p, actor) {
@@ -1050,11 +1163,21 @@ function pickWorkerFields(p) {
 const normEmail = (e) => String(e || "").trim().toLowerCase();
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// Satu akun Google = worker Heart ATAU Joki (pola emailTaken Joki). Tabel jsky_* hanya
+// dibaca; bila belum ada (Joki belum di-migrasi) → dilewati.
+async function emailTakenByJoki(email) {
+  const { data, error } = await supabase.from("jsky_worker_whitelist").select("worker_id").eq("email", email).maybeSingle();
+  if (!error && data) return "Email ini sudah terdaftar sebagai worker Joki — satu akun hanya untuk satu layanan.";
+  return null;
+}
+
 async function workerCreate(p, actor) {
   const name = String(p.name || "").trim().slice(0, 40);
   const email = normEmail(p.email);
   if (!name) return refuse("Nama wajib", 400);
   if (!EMAIL_RE.test(email)) return refuse("Email Google tidak valid", 400);
+  const joki = await emailTakenByJoki(email);
+  if (joki) return refuse(joki);
   const { data: resigned } = await supabase.from("heart_workers").select("id").eq("name", name).maybeSingle();
   if (resigned) return refuse("Nama sudah dipakai (termasuk worker lama).");
   const { data: w, error } = await supabase.from("heart_workers").insert({ name, email, status: "active", ...pickWorkerFields(p) }).select("*").single();
@@ -1507,6 +1630,7 @@ export const HEART_ADMIN_ACTIONS = {
   heart_resign_migrate: (p, a) => resignMigrate(p, a),
   heart_resign_finalize: (p, a) => resignFinalize(p, a),
   heart_finance_add: (p, a) => financeAdd(p, a),
+  heart_finance_void: (p, a) => financeVoid(p, a),
   heart_mark_paid: (p, a) => markPaid(p, a),
   heart_payroll: async (p) => {
     const w = await loadWorker(p.worker_id);
@@ -1557,6 +1681,8 @@ async function whitelistSet(p, actor) {
   if (cur?.email === email) return ok("Tidak ada perubahan");
   const { data: taken } = await supabase.from("heart_worker_whitelist").select("worker_id").eq("email", email).maybeSingle();
   if (taken && taken.worker_id !== w.id) return refuse("Email sudah dipakai worker lain.");
+  const joki = await emailTakenByJoki(email);
+  if (joki) return refuse(joki);
   if (cur) {
     // Ganti email: ikatan akun lama dilepas supaya hanya email baru yang bisa klaim.
     await supabase.from("heart_worker_whitelist").delete().eq("worker_id", w.id);
