@@ -13,9 +13,15 @@
 //                     commit ulang (idempoten), sinkron inkremental di DB kedua (hasil harus sama),
 //                     lalu cek payroll/slot DARI DB. Butuh JOKI_MIGRATION_DIR=<marketplace>/supabase
 //                     (default ../skyra-marketplace/supabase).
-//   --commit          tulis ke Supabase (service key). WAJIB env JOKI_MIGRATE_CONFIRM=YA dan
-//                     keputusan owner sudah dikonfirmasi (migrate-decisions confirmedAt).
-//   --commit --stage-only   isi staging saja; commit lewat SQL `select public.jsky_migrate_commit()`.
+//   --commit          tulis ke Supabase (service key) lewat SINKRON INKREMENTAL (jsky_sync_*): batch kecil,
+//                     tiap RPC < 1 dtk → aman terhadap statement_timeout 8 dtk & lock_timeout role
+//                     authenticator (PostgREST). Gagal di tengah → jalankan ulang: idempoten (hash per baris),
+//                     baris yang sudah masuk tidak ditulis lagi; verifikasi akhir jsky_migrate_actual vs angka sumber.
+//                     WAJIB env JOKI_MIGRATE_CONFIRM=YA dan keputusan owner dikonfirmasi (migrate-decisions).
+//                     ★ Ini jalur LOAD PERTAMA PRODUKSI yang disarankan (sama dengan sinkron mode bayangan).
+//   --commit --stage-only   alternatif: isi staging saja (insert per potongan), lalu CCH menjalankan
+//                     `select public.jsky_migrate_commit();` di Supabase SQL Editor (koneksi postgres, tanpa
+//                     batas 8 dtk). Satu transaksi; hanya untuk DB yang belum punya data terkait order lama.
 //   --report FILE     simpan laporan JSON lengkap (berisi data pembeli → chmod 600, di luar repo).
 // ═══════════════════════════════════════════════════════════
 import fs from "node:fs";
@@ -24,6 +30,7 @@ import * as M from "../src/joki/migrate.js";
 import * as JL from "../src/joki/logic.js";
 import * as LG from "../src/joki/legacy.js";
 import { JOKI_DECISIONS } from "../src/joki/migrate-decisions.js";
+import { findCredentialStrings } from "../src/joki/redact.js";
 
 const args = process.argv.slice(2);
 const opt = (name) => {
@@ -70,7 +77,30 @@ create table public.orders (id uuid primary key default gen_random_uuid(), order
   admin_fee_idr numeric default 0, refunded_at timestamptz, refund_mode text check (refund_mode is null or refund_mode in ('wallet','manual')),
   refunded_by text, tg_paid_notified_at timestamptz, tg_pending_notified_at timestamptz, tg_message_id bigint, order_source text not null default 'web',
   constraint orders_contact_required check (order_source = 'manual' or (phone is not null and length(trim(phone)) > 0) or (email is not null and length(trim(email)) > 0)));
+-- trigger prod (dibaca 14/12): updated_at diisi now() tiap UPDATE (nilai legacy updated_at tidak dibandingkan);
+-- scrub custom_data sensitif saat status berubah ke status akhir.
+create function public.update_orders_updated_at() returns trigger language plpgsql as $t$ begin new.updated_at = now(); return new; end $t$;
+create trigger orders_updated_at before update on public.orders for each row execute function public.update_orders_updated_at();
+create function public.scrub_order_sensitive_custom_data() returns trigger language plpgsql as $t$
+declare k text; cleaned jsonb;
+begin
+  if new.status is distinct from old.status and new.status in ('done','cancelled','refunded','failed','expired')
+     and new.custom_data is not null and jsonb_typeof(new.custom_data) = 'object' then
+    cleaned := new.custom_data;
+    for k in select jsonb_object_keys(cleaned) loop
+      if k ~* 'pass(word)?|pwd|sandi|rahasia|backup|otp|2fa' then cleaned := jsonb_set(cleaned, array[k], to_jsonb('•••'::text)); end if;
+    end loop;
+    new.custom_data := cleaned;
+  end if;
+  return new;
+end $t$;
+create trigger trg_scrub_order_sensitive_custom_data before update of status on public.orders for each row execute function public.scrub_order_sensitive_custom_data();
 create table public.user_roles (user_id uuid primary key references auth.users(id) on delete cascade, role text not null);
+-- tabel prod lain yang ber-FK ke orders (information_schema 14/12)
+create table public.reviews (id bigserial primary key, order_id uuid references public.orders(id) on delete cascade, rating int);
+create table public.order_cost_ledger (id bigserial primary key, order_id uuid references public.orders(id) on delete cascade, cost numeric);
+create table public.wallet_tx (id bigserial primary key, related_order_id uuid references public.orders(id) on delete set null, amount numeric);
+create table public.vouchers_claimed (id bigserial primary key, used_order_id uuid references public.orders(id) on delete set null);
 create table public.admin_audit_log (id uuid primary key default gen_random_uuid(), admin_user_id uuid, admin_label text not null, source text not null,
   action text not null, order_id uuid references public.orders(id) on delete set null, before jsonb, after jsonb, created_at timestamptz not null default now());
 `;
@@ -133,7 +163,7 @@ export async function stageAndCommit(exec, plan, { stageOnly = false, quiet = fa
 export async function dbModel(db) {
   const q = async (sql) => (await db.query(sql)).rows;
   const orders = await q(`select j.order_id, j.legacy_record_id, j.product_label, j.promo_gifts, j.worker_cost_snap::float8 worker_cost_snap, j.rush_bonus_idr,
-      j.complaint, j.legacy_raw, w.name worker_name, sw.name split_worker_name, o.created_at, (o.paid_at is not null) paid
+      j.complaint, j.refund_meta, j.legacy_raw, w.name worker_name, sw.name split_worker_name, o.created_at, (o.paid_at is not null) paid
     from public.jsky_orders j join public.orders o on o.id = j.order_id
     left join public.jsky_workers w on w.id = j.worker_id left join public.jsky_workers sw on sw.id = j.split_worker_id order by j.legacy_record_id`);
   const proofs = await q(`select p.order_id, w.name worker_name, p.service, p.day, p.legacy_day, p.is_bonus, p.legacy_url, p.storage_path, p.deleted_at
@@ -174,6 +204,16 @@ export async function postChecks(db, snap, plan) {
      and exists (select 1 from jsonb_object_keys(o.custom_data) k where k ~* '(pass(word)?|pwd|sandi|email|credential|login_id|account)')`);
   const ct = await q(`select count(*)::int n from public.jsky_credentials`);
   add("tidak ada kredensial tersimpan (legacy_raw/custom_data/jsky_credentials)", cred[0].n === 0 && cd[0].n === 0 && ct[0].n === 0, { legacy_raw: cred[0].n, custom_data: cd[0].n, jsky_credentials: ct[0].n });
+  // Pola kredensial (email + password, "pw: …", "user/pass") di SEMUA teks bebas yang tersimpan → gagal keras.
+  const textRows = [
+    ...(await q(`select 'orders:' || order_code ref, jsonb_build_object('custom_data', custom_data, 'notes', notes, 'product_name', product_name, 'payment_meta', payment_meta) v from public.orders where supplier = 'joki-sky'`)),
+    ...(await q(`select 'jsky_orders:' || coalesce(legacy_record_id, order_id::text) ref, jsonb_build_object('customer_note', customer_note, 'worker_note', worker_note, 'feedback', feedback,
+        'customer_name', customer_name, 'contact', contact, 'refund_meta', refund_meta, 'items', items, 'promo_gifts', promo_gifts, 'legacy_raw', legacy_raw) v from public.jsky_orders`)),
+    ...(await q(`select 'jsky_proofs:' || coalesce(legacy_key, id::text) ref, jsonb_build_object('notes', notes, 'service', service, 'legacy_day', legacy_day) v from public.jsky_proofs`)),
+    ...(await q(`select 'jsky_finance:' || coalesce(legacy_key, id::text) ref, jsonb_build_object('note', note) v from public.jsky_finance`)),
+  ];
+  const leaks = textRows.flatMap((r) => findCredentialStrings(r.v).map((p) => `${r.ref}.${p}`));
+  add("tidak ada pola kredensial di teks bebas (Notes/feedback/catatan worker/finance/legacy_raw)", leaks.length === 0, leaks.length ? `${leaks.length} kolom: ${leaks.slice(0, 5).join(", ")}` : "0");
   const prod = await q(`select count(*)::int n, count(*) filter (where is_available)::int avail, count(*) filter (where fulfill_mode='manual')::int manual from public.products where supplier = 'joki-sky'`);
   add("products joki-sky: 22 layanan, semua is_available=false", prod[0].n === 22 && prod[0].avail === 0, prod[0]);
   const linked = await q(`select count(*) filter (where product_id is not null)::int linked, count(*)::int n from public.orders where supplier = 'joki-sky'`);
@@ -202,6 +242,7 @@ async function main() {
   const snap = loadSnapshotDir(dir);
   const plan = M.buildMigration(snap, { decisions: JOKI_DECISIONS });
   const sum = summarize(snap, plan);
+  const { planFromSnapshot, incrementalSync } = await import("../src/joki/shadow.js");
   console.log("── Rekonsiliasi sheet → rencana ──");
   console.table(sum.reconcile.map((r) => ({ ...r, want: typeof r.want === "object" ? JSON.stringify(r.want) : r.want, got: typeof r.got === "object" ? JSON.stringify(r.got) : r.got })));
   console.log("── Payroll per worker per bulan: getPayrollMonthlyJoki lama vs hitung ulang data baru ──");
@@ -210,7 +251,7 @@ async function main() {
   console.log(`Slot foto: ${sum.slots.orders} order dibandingkan, beda ${sum.slots.mismatch.length}`);
   const f = plan.flags;
   console.log("── Catatan data ──");
-  console.log({ items_tidak_cocok_pricelist: f.unmatched_items.length, harga_beda_pricelist_sekarang: f.price_mismatch.length, friend_code_dimask_snapshot: f.masked_friend_codes, kredensial_dibuang: f.credentials_dropped, running_lebih_45_hari: f.stale_running.length, foto_data_uri: f.data_uri_proofs.length, baris_bukan_foto: f.non_photo_rows, slot_duplikat: f.dup_slots.length, slot_nama_layanan_lama: f.legacy_service_slots, bukti_yatim_dilewati: f.skipped_orphan_proofs.map((x) => `${x.record}(${x.rows.length})`) });
+  console.log({ items_tidak_cocok_pricelist: f.unmatched_items.length, harga_beda_pricelist_sekarang: f.price_mismatch.length, friend_code_dimask_snapshot: f.masked_friend_codes, kredensial_dibuang: f.credentials_dropped, running_lebih_45_hari: f.stale_running.length, foto_data_uri: f.data_uri_proofs.length, teks_kredensial_diredaksi: f.redacted_credentials.map((x) => `${x.ref}:${x.field}`), baris_bukan_foto: f.non_photo_rows, slot_duplikat: f.dup_slots.length, slot_nama_layanan_lama: f.legacy_service_slots, bukti_yatim_dilewati: f.skipped_orphan_proofs.map((x) => `${x.record}(${x.rows.length})`) });
   console.log(`Peringatan: ${plan.warnings.length}`);
   plan.warnings.slice(0, 30).forEach((w) => console.log("  •", w));
   if (!sum.ok) {
@@ -227,10 +268,10 @@ async function main() {
     const again = await stageAndCommit(ex, plan);
     console.log(`── PGlite commit (${Date.now() - t0} ms) ──`, JSON.stringify(commit.actual));
     console.log("── PGlite commit ulang (idempoten) ── sama:", JSON.stringify(again.actual) === JSON.stringify(commit.actual));
-    const { incrementalSync } = await import("../src/joki/shadow.js");
     const db2 = await pgliteDb();
-    const s1 = await incrementalSync(pgliteExec(db2), plan);
-    const s2 = await incrementalSync(pgliteExec(db2), plan);
+    const vplan = planFromSnapshot(snap, { decisions: JOKI_DECISIONS });
+    const s1 = await incrementalSync(pgliteExec(db2), vplan);
+    const s2 = await incrementalSync(pgliteExec(db2), vplan);
     console.log(`── PGlite sinkron inkremental ── actual sama dengan commit: ${JSON.stringify(s1.actual) === JSON.stringify(commit.actual)}; RPC ${s1.stats.rpc}; sinkron ke-2 tulis ${s2.writes}`);
     commit.post = await postChecks(db, snap, plan);
     const post2 = await postChecks(db2, snap, plan);
@@ -243,8 +284,13 @@ async function main() {
     if (process.env.JOKI_MIGRATE_CONFIRM !== "YA") throw new Error("set JOKI_MIGRATE_CONFIRM=YA untuk menulis ke Supabase");
     if (!JOKI_DECISIONS.confirmedAt) throw new Error("keputusan owner (src/joki/migrate-decisions.js) belum dikonfirmasi — commit ditolak");
     const { supabase } = await import("../src/supabase.js");
-    commit = await stageAndCommit(supabaseExec(supabase), plan, { stageOnly: has("--stage-only") });
-    console.log(has("--stage-only") ? "✅ Staging terisi:" : "✅ Supabase commit:", JSON.stringify(commit.actual || commit.staged));
+    if (has("--stage-only")) {
+      commit = await stageAndCommit(supabaseExec(supabase), plan, { stageOnly: true });
+      console.log("✅ Staging terisi — lanjutkan di SQL Editor: select public.jsky_migrate_commit();", JSON.stringify(commit.staged));
+    } else {
+      commit = await incrementalSync(supabase, planFromSnapshot(snap, { decisions: JOKI_DECISIONS }));
+      console.log(`✅ Supabase (inkremental): ${commit.writes} baris ditulis, ${commit.stats.rpc} RPC${commit.retried ? " (diulang sekali)" : ""}`, JSON.stringify(commit.actual));
+    }
   } else {
     console.log("(dry-run: tidak ada yang ditulis)");
   }

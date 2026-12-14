@@ -65,7 +65,7 @@ const monthKey = (iso) => LG.monthKeyOf(new Date(iso));
  */
 export function payrollMonthly(worker, d) {
   const months = {};
-  const T = () => ({ delivery: 0, crCost: 0, otherCost: 0, bonus: 0, deduction: 0, payment: 0, withdraw: 0, rush: 0, delCount: 0, finCount: 0 });
+  const T = () => ({ delivery: 0, crCost: 0, otherCost: 0, bonus: 0, deduction: 0, payment: 0, withdraw: 0, pendingRefunds: 0, pendingRefundRequests: 0, rush: 0, delCount: 0, finCount: 0 });
   const byOrder = new Map();
   for (const p of d.proofs || []) {
     if (!byOrder.has(p.order_id)) byOrder.set(p.order_id, []);
@@ -109,6 +109,13 @@ export function payrollMonthly(worker, d) {
     m.delivery += share;
     if (product.indexOf("CR") >= 0 || product.indexOf("Candle") >= 0) m.crCost += share;
     else m.otherCost += share;
+    // pendingRefunds = port PERSIS: kode lama membandingkan Complaint === "REFUND_REQUEST" (tanpa JSON),
+    // padahal requestRefund menulis "REFUND_REQUEST:{json}" → di data nyata hampir selalu 0.
+    // pendingRefundRequests = maksud sebenarnya (semua permintaan refund terbuka) untuk panel baru.
+    if (isCurrent && o.complaint === "refund_request") {
+      m.pendingRefundRequests++;
+      if (o.refund_meta == null) m.pendingRefunds++;
+    }
     const rushW = Number(o.rush_bonus_idr) || 0;
     let rush = 0;
     if (rushW > 0 && !hasSplit) {
@@ -141,14 +148,14 @@ export function payrollMonthly(worker, d) {
     const total = m.delivery + m.bonus - m.deduction;
     const owed = Math.max(0, total);
     const paid = m.payment + m.withdraw;
-    out.push({ monthKey: k, delivery: m.delivery, crCost: m.crCost, otherCost: m.otherCost, bonus: m.bonus, deduction: m.deduction, payment: m.payment, withdraw: m.withdraw, total, owed, paid, isPaid: paid >= owed && owed > 0, rush: m.rush, delCount: m.delCount, finCount: m.finCount });
+    out.push({ monthKey: k, delivery: m.delivery, crCost: m.crCost, otherCost: m.otherCost, bonus: m.bonus, deduction: m.deduction, payment: m.payment, withdraw: m.withdraw, total, owed, paid, isPaid: paid >= owed && owed > 0, pendingRefunds: m.pendingRefunds, pendingRefundRequests: m.pendingRefundRequests, rush: m.rush, delCount: m.delCount, finCount: m.finCount });
   }
   out.sort((a, b) => b.monthKey.localeCompare(a.monthKey));
   return out;
 }
 
 /** Kolom payroll yang dibandingkan lama vs baru (selisih harus 0). */
-export const PAYROLL_FIELDS = ["delivery", "crCost", "otherCost", "bonus", "deduction", "payment", "withdraw", "total", "owed", "paid", "rush", "delCount", "finCount"];
+export const PAYROLL_FIELDS = ["delivery", "crCost", "otherCost", "bonus", "deduction", "payment", "withdraw", "total", "owed", "paid", "isPaid", "pendingRefunds", "rush", "delCount", "finCount"];
 
 /** Bandingkan dua hasil payroll (map worker → array bulan). Kembalikan baris selisih. */
 export function payrollDiff(legacyByWorker, newByWorker) {
@@ -159,7 +166,7 @@ export function payrollDiff(legacyByWorker, newByWorker) {
     const b = Object.fromEntries((newByWorker[w] || []).map((m) => [m.monthKey, m]));
     for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
       for (const f of PAYROLL_FIELDS) {
-        const x = Number(a[k]?.[f] ?? 0);
+        const x = Number(a[k]?.[f] ?? 0); // boolean → 0/1
         const y = Number(b[k]?.[f] ?? 0);
         if (x !== y) out.push({ worker: w, month: k, field: f, legacy: x, new: y, diff: y - x });
       }

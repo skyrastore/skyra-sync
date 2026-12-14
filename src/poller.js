@@ -95,7 +95,7 @@ async function pollPaidOrders() {
     // sit in 'paid' for days (Sky gift preorders waiting for an event); if
     // they stayed in this query, 10+ of them would fill the limit and new
     // paid orders would never be notified or fulfilled.
-    .or("tg_paid_notified_at.is.null,supplier.not.in.(manual,lapakgaming,heart)")
+    .or("tg_paid_notified_at.is.null,supplier.not.in.(manual,lapakgaming,heart,joki-sky)")
     .order("paid_at", { ascending: true })
     .limit(10);
 
@@ -109,7 +109,9 @@ async function pollPaidOrders() {
     if (inflight.has(o.id)) continue;
 
     const isHeart = o.supplier === "heart";
-    const isManual = o.supplier === "manual" || o.supplier === "lapakgaming" || isHeart;
+    // Joki Sky: dikerjakan worker Joki (router Joki, Tahap B), TIDAK PERNAH fulfillOrder.
+    const isJoki = o.supplier === "joki-sky";
+    const isManual = o.supplier === "manual" || o.supplier === "lapakgaming" || isHeart || isJoki;
     const alreadyNotified = !!o.tg_paid_notified_at;
 
     // Manual order already announced to admin: nothing for the poller

@@ -6,6 +6,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { isHeartOrder } from "./heart/hooks.js";
+import { isJokiOrder } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { isManualOrder, pushManualOrderToSheet } from "./manual-order.js";
 
@@ -304,11 +305,13 @@ export async function pokeStockRecompute(source) {
 // Order manual (order_source 'manual') juga TIDAK ke ORDER WEB: ditulis ke
 // INTERNAL › ORDER BY MANUAL lewat pushManualOrderToSheet (src/manual-order.js).
 export function shouldPushOrderToSheet(order) {
-  return !isHeartOrder(order) && !isManualOrder(order);
+  return !isHeartOrder(order) && !isJokiOrder(order) && !isManualOrder(order);
 }
 
 export async function pushOrderToSheet(orderInput) {
   if (orderInput && isHeartOrder(orderInput)) return { success: true, skipped: "heart" };
+  // Joki Sky TIDAK ke ORDER WEB (modal = upah worker, dibukukan lewat tab JOKI WEB — Tahap B/D).
+  if (orderInput && isJokiOrder(orderInput)) return { success: true, skipped: "joki" };
   if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) return { success: false };
 
   // Authoritative re-fetch of the row — fixes #33. Callers used to pass
@@ -335,7 +338,7 @@ export async function pushOrderToSheet(orderInput) {
   }
 
   if (isManualOrder(order)) return pushManualOrderToSheet(order);
-  if (!shouldPushOrderToSheet(order)) return { success: true, skipped: "heart" };
+  if (!shouldPushOrderToSheet(order)) return { success: true, skipped: isJokiOrder(order) ? "joki" : "heart" };
 
   if (!ANY_GATEWAY_IS_PRODUCTION) {
     console.log(`📊 Sheet push SKIPPED for ${order.order_code} (both gateways sandbox — not a real order)`);

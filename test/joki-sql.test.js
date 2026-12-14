@@ -80,6 +80,32 @@ test("commit 1502: atomik, idempoten, verifikasi gagal → batal, guard live/kre
   // payroll & slot dibaca dari DB = fungsi lama
   const post = await S.postChecks(db, snapshot(), p);
   for (const c of post.checks) if (!/22 layanan|tertaut/.test(c.name)) assert.ok(c.ok, `${c.name}: ${c.detail}`);
+  // pola kredensial di teks tersimpan → postChecks gagal keras
+  await db.query(`update public.jsky_orders set customer_note = 'login gmail ana@gmail.com pw Rahasia99' where legacy_record_id = 'JK-AAA-011026-0001'`);
+  const leak = (await S.postChecks(db, snapshot(), p)).checks.find((c) => /pola kredensial/.test(c.name));
+  assert.equal(leak.ok, false);
+  assert.match(leak.detail, /jsky_orders:JK-AAA-011026-0001\.customer_note/);
+  assert.doesNotMatch(leak.detail, /Rahasia99/);
+  await db.query(`update public.jsky_finance set note = 'pw: abc123' where legacy_key = 'JokiFinance:2'`);
+  assert.match((await S.postChecks(db, snapshot(), p)).checks.find((c) => /pola kredensial/.test(c.name)).detail, /jsky_finance:JokiFinance:2\.note/);
+  await S.stageAndCommit(ex, p); // commit ulang memulihkan teks yang sudah diredaksi
+  assert.ok((await S.postChecks(db, snapshot(), p)).checks.find((c) => /pola kredensial/.test(c.name)).ok);
+  // baris lain yang merujuk order lama → commit penuh ditolak (pakai jalur inkremental), tidak ada yang berubah
+  const aaa = M.legacyUuid("JK-AAA-011026-0001");
+  for (const [sql, re] of [
+    [`insert into public.reviews (order_id, rating) values ('${aaa}', 5)`, /reviews\.order_id merujuk order Joki lama/],
+    [`insert into public.order_cost_ledger (order_id, cost) values ('${aaa}', 1)`, /order_cost_ledger/],
+    [`insert into public.wallet_tx (related_order_id, amount) values ('${aaa}', 1)`, /wallet_tx/],
+    [`insert into public.vouchers_claimed (used_order_id) values ('${aaa}')`, /vouchers_claimed/],
+    [`insert into public.admin_audit_log (admin_label, source, action, order_id) values ('x','panel','view','${aaa}')`, /admin_audit_log/],
+    [`insert into auth.users (id, email) values ('44444444-4444-4444-8444-444444444444','b@c.d'); update public.orders set user_id='44444444-4444-4444-8444-444444444444' where id='${aaa}'`, /tertaut ke akun pembeli/],
+  ]) {
+    await db.exec(sql);
+    await assert.rejects(S.stageAndCommit(ex, p), (e) => re.test(e.message) && /sinkron inkremental/.test(e.message), String(re));
+    await db.exec(`delete from public.reviews where true; delete from public.order_cost_ledger where true; delete from public.wallet_tx where true;
+      delete from public.vouchers_claimed where true; delete from public.admin_audit_log where order_id is not null; update public.orders set user_id = null where true;`);
+  }
+  assert.equal((await S.stageAndCommit(ex, p)).ok, true);
   // angka expected dirusak → RAISE → tidak ada perubahan
   const before = await n(db, `select count(*)::int n from public.jsky_proofs`);
   await ex.rpc("jsky_migrate_reset_stage");

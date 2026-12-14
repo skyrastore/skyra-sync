@@ -14,6 +14,7 @@
 import crypto from "node:crypto";
 import * as LG from "./legacy.js";
 import * as JL from "./logic.js";
+import { REDACTED, looksLikeCredential, findCredentialStrings } from "./redact.js";
 
 export const JOKI_GAME_SLUG = "joki-sky";
 export const JOKI_SUPPLIER = "joki-sky";
@@ -202,7 +203,13 @@ export function parseGifts(s) {
 export function buildMigration(snap, opts = {}) {
   const decisions = opts.decisions || null;
   const warnings = [];
-  const flags = { unmatched_items: [], price_mismatch: [], masked_friend_codes: 0, credentials_dropped: 0, stale_running: [], data_uri_proofs: [], non_photo_rows: {}, dup_slots: [], legacy_service_slots: 0, skipped_finance: [], skipped_orphan_proofs: [] };
+  const flags = { unmatched_items: [], price_mismatch: [], masked_friend_codes: 0, credentials_dropped: 0, stale_running: [], data_uri_proofs: [], non_photo_rows: {}, dup_slots: [], legacy_service_slots: 0, skipped_finance: [], skipped_orphan_proofs: [], redacted_credentials: [] };
+  // Teks bebas berisi kredensial (email + password di Notes, dsb.) → diganti REDACTED; dicatat TANPA isi.
+  const redact = (ref, field, text) => {
+    if (!looksLikeCredential(text)) return text;
+    flags.redacted_credentials.push({ ref, field });
+    return REDACTED;
+  };
 
   const master = checkHeader("JOKI_ORDERS", snap.JOKI_ORDERS, ORDER_HEADER).map((x) => ({ ...x, tab: "JOKI_ORDERS" }));
   const arch = checkHeader("Archive_JokiOrders", snap.Archive_JokiOrders, ORDER_HEADER, { optional: true }).map((x) => ({ ...x, tab: "Archive_JokiOrders" }));
@@ -285,6 +292,11 @@ export function buildMigration(snap, opts = {}) {
     const paid = str(c(LG.JO.PAYMENT)) === "Paid";
     const refunded = cm.complaint === "refund";
     const tags = parseNotes(c(LG.JO.NOTES));
+    const notesHasCred = looksLikeCredential(c(LG.JO.NOTES)) || looksLikeCredential(tags.customer_note);
+    if (notesHasCred) {
+      flags.redacted_credentials.push({ ref: rec, field: "Notes" });
+      tags.customer_note = REDACTED;
+    }
     const login = LOGIN[str(c(LG.JO.LOGIN_METHOD))];
     if (!login) throw new Error(`${rec}: LoginMethod "${c(LG.JO.LOGIN_METHOD)}" tidak dikenal`);
     // Kredensial: hanya friend code (Via Gandeng) yang diambil; sisanya dibuang.
@@ -339,7 +351,7 @@ export function buildMigration(snap, opts = {}) {
       product_price_idr: priceIdr,
       phone: isEmail ? null : contactRaw || "-",
       email: isEmail ? contactRaw.toLowerCase() : null,
-      custom_data: { buyer_name: str(c(LG.JO.CUSTOMER)) || null, legacy_record_id: rec, login_method: login, login_platform: str(c(LG.JO.LOGIN_PLATFORM)) || null, ...(friendCode ? { friend_code: friendCode } : {}) },
+      custom_data: { buyer_name: redact(rec, "Customer", str(c(LG.JO.CUSTOMER))) || null, legacy_record_id: rec, login_method: login, login_platform: str(c(LG.JO.LOGIN_PLATFORM)) || null, ...(friendCode ? { friend_code: friendCode } : {}) },
       notes: null,
       voucher_code: vCode,
       voucher_discount_idr: vDisc || 0,
@@ -362,7 +374,14 @@ export function buildMigration(snap, opts = {}) {
       tg_pending_notified_at: iso(ot),
     });
 
-    const values = Object.fromEntries(ORDER_HEADER.map((h, i) => [h, i === LG.JO.CREDENTIALS ? (afterSep ? "[dibuang]" : "") : str(v[i])]));
+    const values = Object.fromEntries(
+      ORDER_HEADER.map((h, i) => {
+        if (i === LG.JO.CREDENTIALS) return [h, afterSep ? "[dibuang]" : ""];
+        if (i === LG.JO.NOTES && notesHasCred) return [h, REDACTED];
+        if (i === LG.JO.CUSTOMER) return [h, looksLikeCredential(str(v[i])) ? REDACTED : str(v[i])];
+        return [h, i === LG.JO.NOTES ? str(v[i]) : redact(rec, h, str(v[i]))];
+      }),
+    );
     jskyOrders.push({
       order_id: id,
       legacy_record_id: rec,
@@ -372,7 +391,7 @@ export function buildMigration(snap, opts = {}) {
       login_platform: str(c(LG.JO.LOGIN_PLATFORM)) || null,
       friend_code: friendCode,
       schedule: tags.schedule,
-      customer_name: str(c(LG.JO.CUSTOMER)) || null,
+      customer_name: values.Customer || null,
       contact: contactRaw || null,
       contact_type: tags.channel || "WhatsApp",
       worker_name: workerName,
@@ -389,7 +408,7 @@ export function buildMigration(snap, opts = {}) {
       customer_note: tags.customer_note,
       worker_note: null, // diisi dari JOKI_PROOF Type=note di bawah
       rating: ratingN && ratingN >= 1 && ratingN <= 5 ? ratingN : null,
-      feedback: str(c(LG.JO.FEEDBACK)) || null,
+      feedback: values.Feedback || null,
       complaint: cm.complaint,
       refund_meta: cm.refund_meta,
       reorder_of: null, // diisi setelah semua order dikenal
@@ -426,7 +445,7 @@ export function buildMigration(snap, opts = {}) {
     const t = time(v[LG.JP.TIME], `JOKI_PROOF baris ${row}`);
     const workerName = needWorker(v[LG.JP.WORKER], `JOKI_PROOF baris ${row}`);
     if (type === "note") {
-      if (str(v[LG.JP.NOTES])) (notesByRec.get(rec) || notesByRec.set(rec, []).get(rec)).push({ row, time: iso(t), worker: workerName, text: str(v[LG.JP.NOTES]) });
+      if (str(v[LG.JP.NOTES])) (notesByRec.get(rec) || notesByRec.set(rec, []).get(rec)).push({ row, time: iso(t), worker: workerName, text: redact(`JOKI_PROOF:${row}`, "Notes", str(v[LG.JP.NOTES])) });
       flags.non_photo_rows.note = (flags.non_photo_rows.note || 0) + 1;
       continue;
     }
@@ -451,7 +470,7 @@ export function buildMigration(snap, opts = {}) {
     const base = `JOKI_PROOF:${md5([rec, svcRaw, dayRaw, str(v[LG.JP.TIME]), str(v[LG.JP.WORKER]), image].join("|")).slice(0, 20)}`;
     const occ = (keyCount.get(base) || 0) + 1;
     keyCount.set(base, occ);
-    proofs.push({ order_id: legacyUuid(rec), record: rec, worker_name: workerName, service, day, legacy_day: day === null ? dayRaw : null, is_bonus: isBonus, legacy_url: image, notes: str(v[LG.JP.NOTES]) || null, uploaded_at: iso(t), legacy_row: row, legacy_key: occ > 1 ? `${base}#${occ}` : base });
+    proofs.push({ order_id: legacyUuid(rec), record: rec, worker_name: workerName, service, day, legacy_day: day === null ? dayRaw : null, is_bonus: isBonus, legacy_url: image, notes: redact(`JOKI_PROOF:${row}`, "Notes", str(v[LG.JP.NOTES])) || null, uploaded_at: iso(t), legacy_row: row, legacy_key: occ > 1 ? `${base}#${occ}` : base });
   }
   for (const [rec, list] of notesByRec) {
     const j = jById.get(rec);
@@ -492,7 +511,7 @@ export function buildMigration(snap, opts = {}) {
     if (!kind) throw new Error(`JokiFinance baris ${row}: tipe "${v[2]}" tidak dikenal`);
     const wn = needWorker(w, `JokiFinance baris ${row}`);
     if (!wn) throw new Error(`JokiFinance baris ${row}: worker kosong`);
-    finance.push({ worker_name: wn, happened_at: iso(t), kind, amount_idr: Number(v[3]) || 0, note: str(v[4]) || null, legacy_key: `JokiFinance:${row}` });
+    finance.push({ worker_name: wn, happened_at: iso(t), kind, amount_idr: Number(v[3]) || 0, note: redact(`JokiFinance:${row}`, "Notes", str(v[4])) || null, legacy_key: `JokiFinance:${row}` });
   }
 
   // ── Konfigurasi: tarif worker, promo bundle, pricelist ──
@@ -515,6 +534,9 @@ export function buildMigration(snap, opts = {}) {
   const products = catalog.items.map((it, i) => ({ name: it.name, category: it.category, amount: it.days, unit: it.days ? "day" : null, price_idr: it.price_idr, usd_price: it.usd_price, notes: it.notes, sort_order: (i + 1) * 10, supplier_sku: it.sku }));
 
   const plan = { workers, orders, jskyOrders, proofs, finance, rates, promoRules, products, others, warnings, flags };
+  // Gerbang terakhir: TIDAK ADA string berpola kredensial di data yang akan ditulis.
+  const leaks = findCredentialStrings(stagePayload({ ...plan, expected: {} }));
+  if (leaks.length) throw new Error(`kredensial masih terdeteksi setelah redaksi di ${leaks.length} kolom (${leaks.slice(0, 5).join(", ")}) — migrasi dihentikan`);
   plan.expected = expectedTotals(plan);
   return plan;
 }
@@ -617,6 +639,26 @@ export function reconcile(snap, plan) {
   add("Σ PriceIDR (Rp)", rows.reduce((a, r) => a + (LG.sheetNum(r[15]) || 0), 0), plan.expected.sum_price_idr);
   add("Σ WorkerCost (Rp)", rows.reduce((a, r) => a + (Number(r[19]) || 0), 0), plan.expected.sum_worker_cost);
   add("omzet Paid non-Cancelled non-REFUND (Rp)", rows.filter((r) => c(r, 8) === "Paid" && c(r, 10) !== "Cancelled" && c(r, 11) !== "REFUND").reduce((a, r) => a + (LG.sheetNum(r[15]) || 0), 0), plan.expected.omzet_idr);
+  // Paid/Unpaid, USD, per worker, rating, promo, reorder (QC 14/12)
+  add("Paid → paid_at terisi", rows.filter((r) => c(r, 8) === "Paid").length, plan.orders.filter((o) => o.paid_at).length);
+  add("Unpaid → paid_at kosong", rows.filter((r) => c(r, 8) === "Unpaid").length, plan.orders.filter((o) => !o.paid_at).length);
+  add("Σ PriceUSD", round2(rows.reduce((a, r) => a + (LG.sheetNum(r[16]) || 0), 0)), round2(plan.orders.reduce((a, o) => a + (Number(o.payment_meta?.usd) || 0), 0)));
+  const perW = {};
+  rows.forEach((r) => (perW[c(r, 9) || "(kosong)"] = (perW[c(r, 9) || "(kosong)"] || 0) + 1));
+  const perW2 = {};
+  plan.jskyOrders.forEach((j) => (perW2[j.worker_name || "(kosong)"] = (perW2[j.worker_name || "(kosong)"] || 0) + 1));
+  add("order per worker", perW, perW2);
+  const ratings = rows.map((r) => Number(c(r, 17))).filter((x) => x >= 1 && x <= 5);
+  add("rating (jumlah order)", ratings.length, plan.jskyOrders.filter((j) => j.rating != null).length);
+  add("rating (Σ bintang)", ratings.reduce((a, b) => a + b, 0), plan.jskyOrders.reduce((a, j) => a + (j.rating || 0), 0));
+  add("feedback terisi", rows.filter((r) => c(r, 18)).length, plan.jskyOrders.filter((j) => j.feedback).length);
+  const giftQty = (g) => String(g || "").split(/\s*\+\s*/).filter((x) => x.trim()).reduce((a, x) => a + (Number((x.match(/\s+x(\d+)\s*$/i) || [])[1]) || 1), 0);
+  add("promo bonus (order)", rows.filter((r) => c(r, 25)).length, plan.jskyOrders.filter((j) => j.promo_gifts.length).length);
+  add("promo bonus (Σ qty)", rows.reduce((a, r) => a + giftQty(c(r, 25)), 0), plan.jskyOrders.reduce((a, j) => a + j.promo_gifts.reduce((x, g) => x + g.qty, 0), 0));
+  const recSet = new Set(rows.map((r) => c(r, 0)));
+  const reo = rows.map((r) => (c(r, 13).match(/\[REORDER:([^\]]*)\]/) || [])[1]).filter((x) => x !== undefined);
+  add("tag REORDER", reo.length, plan.jskyOrders.filter((j) => j.legacy_raw.tags.reorder).length);
+  add("REORDER tertaut (record ada)", reo.filter((x) => recSet.has(x.trim())).length, plan.jskyOrders.filter((j) => j.reorder_of).length);
   // bukti foto
   const pr = (snap.JOKI_PROOF || []).slice(1).filter((r) => r && r.some((x) => str(x)));
   const recs = new Set(rows.map((r) => c(r, 0)));
@@ -634,6 +676,8 @@ export function reconcile(snap, plan) {
     fw[k] = round2((fw[k] || 0) + Math.abs(Number(r[3]) || 0));
   });
   add("finance per worker×tipe (|Rp|)", fw, plan.expected.finance_by_worker_kind);
+  const noteRecs = new Set(pr.filter((r) => c(r, 5) === "note" && c(r, 4) && recs.has(c(r, 1))).map((r) => c(r, 1)));
+  add("order dengan catatan worker (worker_note)", noteRecs.size, plan.jskyOrders.filter((j) => j.worker_note).length);
   return res;
 }
 

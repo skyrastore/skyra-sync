@@ -8,6 +8,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
+import { isJokiOrder, jokiConfirmBlocked, JOKI_ONLY_MSG } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { pushPaidOnce } from "./admin-push.js";
 import { recordAlert, isPriceGuardReason } from "./admin-alerts.js";
@@ -556,6 +557,10 @@ export async function notifyPaid(order) {
     // Heart: worker dipilih otomatis; aksi lewat menu Heart di admin panel.
     msg = `💰 <b>PAYMENT RECEIVED</b> — Heart (worker dipilih otomatis, kelola di menu Heart)\n\n${fmtOrder(order)}`;
     keyboard = undefined;
+  } else if (isJokiOrder(order)) {
+    // Joki Sky: dikerjakan worker Joki; aksi lewat menu Joki (bukan tombol umum).
+    msg = `💰 <b>PAYMENT RECEIVED</b> — Joki Sky (kelola di menu Joki)\n\n${fmtOrder(order)}`;
+    keyboard = undefined;
   } else if (isSkyGift && needsAdminPick) {
     keyboard = {
       inline_keyboard: [
@@ -712,7 +717,7 @@ export async function notifyFailed(order, reason, cb = null) {
       { kind: "order_failed", level: "important", orderCode: order?.order_code || null },
     );
   }
-  const keyboard = isHeartOrder(order) ? { inline_keyboard: [] } : {
+  const keyboard = isHeartOrder(order) || isJokiOrder(order) ? { inline_keyboard: [] } : {
     inline_keyboard: [
       [
         { text: "🔁 Retry", callback_data: `retry:${order.id}` },
@@ -922,6 +927,18 @@ async function handleCallback(cb) {
     const { data: hcheck } = await supabase.from("orders").select("supplier, game_slug").eq("id", orderId).maybeSingle();
     if (isHeartOrder(hcheck)) {
       await answerCallback(cb.id, "Selesaikan lewat menu Heart");
+      return;
+    }
+    if (isJokiOrder(hcheck)) {
+      await answerCallback(cb.id, JOKI_ONLY_MSG);
+      return;
+    }
+  }
+  // Order Joki lama (migrasi) / Joki saat sistem baru belum aktif: konfirmasi bayar & batal umum ditolak.
+  if (["confirm_paid", "cancel", "cancel_yes"].includes(action)) {
+    const { data: jcheck } = await supabase.from("orders").select("supplier, game_slug, custom_data").eq("id", orderId).maybeSingle();
+    if (jokiConfirmBlocked(jcheck)) {
+      await answerCallback(cb.id, JOKI_ONLY_MSG);
       return;
     }
   }
@@ -2061,7 +2078,8 @@ async function handleCommand(msg) {
       // Heart yang sudah dibayar (kiriman harian berminggu-minggu, termasuk 28 order lama
       // hasil migrasi) dikelola di menu Heart / bot Heart — tidak memenuhi /pending.
       // Heart yang belum dibayar tetap tampil (tombol "Udah Bayar").
-      .or("supplier.neq.heart,status.eq.pending_payment")
+      // Joki Sky (supplier joki-sky, termasuk order lama migrasi) sama: dikelola menu Joki.
+      .or("supplier.not.in.(heart,joki-sky),status.eq.pending_payment")
       .order("created_at", { ascending: false })
       .limit(10);
     if (!data?.length) {
@@ -2074,7 +2092,7 @@ async function handleCommand(msg) {
             { text: "✅ Udah Bayar", callback_data: `confirm_paid:${o.id}` },
             { text: "🚫 Cancel", callback_data: `cancel:${o.id}` },
           ]]}
-        : o.status === "failed" && !isHeartOrder(o)
+        : o.status === "failed" && !isHeartOrder(o) && !isJokiOrder(o)
         ? { inline_keyboard: [[{ text: "🔁 Retry", callback_data: `retry:${o.id}` }]] }
         : undefined;
       const res = await send(fmtOrder(o), keyboard ? { reply_markup: keyboard } : {});

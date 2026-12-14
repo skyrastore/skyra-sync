@@ -12,6 +12,33 @@
 // ═══════════════════════════════════════════════════════════
 import * as M from "./migrate.js";
 import { rowHash } from "../heart/shadow.js";
+import { JOKI_DECISIONS } from "./migrate-decisions.js";
+
+const VERIFIED = Symbol("jokiPlanVerified");
+
+/**
+ * Rencana + VERIFIKASI (murni, tanpa I/O) — pola heart planFromSnapshot.
+ * Rekonsiliasi sheet→rencana, paritas payroll (port getPayrollMonthlyJoki) dan slot per order
+ * wajib selisih 0; kalau tidak → throw (code 'reconcile') dan TIDAK ADA yang ditulis.
+ */
+export function planFromSnapshot(snap, opts = {}) {
+  const decisions = "decisions" in opts ? opts.decisions : JOKI_DECISIONS;
+  const plan = M.buildMigration(snap, decisions ? { decisions } : {});
+  const v = M.verify(snap, plan);
+  if (!v.ok) {
+    const what = [
+      ...v.reconcile.filter((r) => r.diff !== 0).map((r) => `${r.name}: ${r.diff}`),
+      ...v.payroll.diffs.slice(0, 3).map((d) => `payroll ${d.worker} ${d.month} ${d.field}: ${d.diff}`),
+      ...v.slots.mismatch.slice(0, 2).map((m) => `slot ${m.record}`),
+    ].slice(0, 6).join("; ");
+    const err = new Error(`rekonsiliasi tidak cocok — ${what}`);
+    err.code = "reconcile";
+    throw err;
+  }
+  Object.defineProperty(plan, VERIFIED, { value: true });
+  return plan;
+}
+export const isVerifiedPlan = (plan) => !!plan?.[VERIFIED];
 
 export const ROW_KEYS = {
   workers: (r) => r.name,
@@ -89,6 +116,8 @@ async function applyDiff(db, d, batch, stats) {
 
 /** Sinkron inkremental satu kali. Kembalikan { ok, actual, expected, writes, stats, retried }. */
 export async function incrementalSync(db, plan, { batch = BATCH } = {}) {
+  // Wajib lewat planFromSnapshot (rekonsiliasi + paritas payroll + slot = 0) sebelum menulis apa pun.
+  if (!isVerifiedPlan(plan)) throw Object.assign(new Error("rencana belum diverifikasi — pakai planFromSnapshot(snapshot)"), { code: "unverified" });
   const payload = M.stagePayload(plan);
   const expected = payload.expected[0];
   await rpc(db, "jsky_sync_guard", {});

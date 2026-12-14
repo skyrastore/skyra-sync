@@ -150,6 +150,14 @@ test("payroll: port getPayrollMonthlyJoki = hitung ulang data baru, angka manual
   assert.deepEqual([m("Elia", "2026-10").delivery, m("Elia", "2026-10").rush, m("Elia", "2026-10").paid], [202395, 10000, 10000]);
   assert.equal(m("Elia", "2026-10").delivery + m("Bayu", "2026-10").delivery - 25000 - 10000 - 10000 - 12000 - 22000, 175000); // B terbagi utuh
   assert.deepEqual([m("Ciel", "2026-09").delivery, m("Ciel", "2026-09").payment, m("Ciel", "2026-09").total], [1000, 1000, 1000]);
+  // pendingRefunds port persis: "REFUND_REQUEST:{json}" tidak dihitung kode lama; permintaan terbuka tetap terlihat
+  assert.deepEqual([m("Ciel", "2026-09").pendingRefunds, m("Ciel", "2026-09").pendingRefundRequests], [0, 1]);
+  const s3 = snapshot();
+  s3.JOKI_ORDERS.find((r) => r[0] === "JK-JJJ-100926-0010")[11] = "REFUND_REQUEST";
+  const v3 = M.verify(s3, build(s3));
+  assert.equal(v3.payroll.diffs.length, 0);
+  assert.equal(v3.payroll.legacy.Ciel.find((x) => x.monthKey === "2026-09").pendingRefunds, 1);
+  assert.equal(v3.payroll.new.Ciel.find((x) => x.monthKey === "2026-09").pendingRefunds, 1);
   assert.deepEqual([m("Arta", "2026-10").withdraw, m("Arta", "2026-10").total], [2000, 0]);
   // baris finance tanpa tanggal: dilewati keduanya (dicatat sebagai flag)
   assert.equal(p.flags.skipped_finance.length, 1);
@@ -253,3 +261,47 @@ test("stagePayload: tanpa kolom bantu, seed SQL = PriceList/WorkerRates/PromoRul
   for (const r of pl.rates) assert.ok(sql.includes(`('${r.service}', ${r.rate_idr})`), `seed tarif ${r.service}`);
   for (const r of pl.promo_rules) assert.ok(sql.includes(`('${r.rule_id}', '${r.trigger_service}', ${r.trigger_qty}, '${JSON.stringify(r.gifts)}', true, '${r.start_date}', '${r.end_date}', null)`), `seed promo ${r.rule_id}`);
 });
+
+// ── QC: kredensial di teks bebas (Notes, Feedback, catatan worker/finance) ──
+import * as R from "../src/joki/redact.js";
+test("detektor kredensial: email+pw, 'pw: …', 'user/pass', token berangka; kalimat biasa lolos", () => {
+  for (const s of ["Login gmail ana@gmail.com dan pw rahasia", "email: a@b.co pass: x", "pw: abc", "Password=Abc12", "user/pass ada di DM", "a@b.com / s3cret", "kata sandi baru Sky2024!", "pw nya Rahasia99", "akun/sandi via WA"]) assert.equal(R.looksLikeCredential(s), true, s);
+  for (const s of ["kak passnya nanti aku kirim lewat wa", "tolong jangan ganti password ya kak", "main pas sore aja", "ana@gmail.com", "passage of time", "Pay:QRIS [Sched:after]", "password ya kak 2x", ""]) assert.equal(R.looksLikeCredential(s), false, s);
+  assert.deepEqual(R.findCredentialStrings({ a: "ok", b: ["x", { c: "pw: abc123" }], legacy_url: "data:image/png;base64,9pw==" }), ["b[1].c"]);
+});
+
+test("redaksi kredensial: Notes/Feedback/catatan worker/finance diganti, dicatat tanpa isi, angka tetap cocok", () => {
+  const s = snapshot();
+  const SECRET = "Rahasia#2026";
+  s.JOKI_ORDERS[1][13] = `[Sched:before] Pay:QRIS Login gmail ana.sky@gmail.com dan pw ${SECRET} [EX:Elia]`;
+  s.JOKI_ORDERS[2][18] = `makasih, user/pass ganti aja ya: budi / ${SECRET}`;
+  s.JOKI_PROOF.find((r) => r[5] === "note")[4] = `email baru ana.sky@gmail.com pw ${SECRET}`;
+  s.JOKI_PROOF[1][4] = `pw: ${SECRET}`;
+  s.JokiFinance[1][4] = `bonus (akun password: ${SECRET})`;
+  const p = build(s);
+  const blob = JSON.stringify(M.stagePayload(p));
+  assert.ok(!blob.includes(SECRET), "rahasia tidak boleh ada di data yang ditulis");
+  assert.ok(!blob.includes("ana.sky@gmail.com"));
+  const j = Object.fromEntries(p.jskyOrders.map((x) => [x.legacy_record_id, x]));
+  const a = j["JK-AAA-011026-0001"];
+  assert.equal(a.customer_note, R.REDACTED);
+  assert.equal(a.legacy_raw.values.Notes, R.REDACTED);
+  assert.equal(a.schedule, "before"); // tag tetap terbaca dari teks asli
+  assert.deepEqual(a.legacy_raw.tags.ex, ["Elia"]);
+  assert.equal(o2(p, "JK-AAA-011026-0001").payment_method, "legacy_qris");
+  assert.equal(a.worker_note, R.REDACTED);
+  assert.equal(j["JK-BBB-021026-0002"].feedback, R.REDACTED);
+  assert.equal(p.proofs.find((x) => x.legacy_row === 2).notes, R.REDACTED);
+  assert.equal(p.finance.find((x) => x.legacy_key === "JokiFinance:2").note, R.REDACTED);
+  // dicatat tanpa isi
+  assert.deepEqual(p.flags.redacted_credentials.map((x) => `${x.ref}:${x.field}`).sort(), ["JK-AAA-011026-0001:Notes", "JK-BBB-021026-0002:Feedback", "JOKI_PROOF:2:Notes", "JOKI_PROOF:9:Notes", "JokiFinance:2:Notes"].sort());
+  assert.ok(!JSON.stringify(p.flags).includes(SECRET));
+  assert.ok(!p.warnings.join("\n").includes(SECRET));
+  // rekonsiliasi & payroll tidak berubah
+  assert.equal(M.verify(s, p).ok, true);
+  // kolom lain yang tidak diredaksi tetapi berpola kredensial → gerbang terakhir gagal keras
+  const s2 = snapshot();
+  s2.JOKI_ORDERS[1][20] = `pw: ${SECRET}`; // RatesVersion
+  assert.throws(() => build(s2), /kredensial masih terdeteksi setelah redaksi/);
+});
+const o2 = (p, rec) => p.orders.find((o) => o.custom_data.legacy_record_id === rec);

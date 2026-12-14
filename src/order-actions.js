@@ -16,6 +16,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
+import { isJokiOrder, jokiConfirmBlocked, JOKI_ONLY_MSG, JOKI_PRODUCT_MSG, JOKI_SUPPLIER } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
@@ -67,6 +68,7 @@ export async function legacyGuard(action, id) {
 // pembukuan tidak tidak sinkron.
 export const HEART_ONLY_MSG = "Selesaikan lewat menu Heart";
 const refuseHeart = () => ({ status: 409, ok: false, message: HEART_ONLY_MSG });
+const refuseJoki = () => ({ status: 409, ok: false, message: JOKI_ONLY_MSG });
 
 const ok = (message, order, data) => ({ status: 200, ok: true, message, order: slim(order), data });
 const refuse = (message, status = 409) => ({ status, ok: false, message });
@@ -147,6 +149,7 @@ export async function _drainSideEffects() {
 async function confirmPaid(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (jokiConfirmBlocked(cur)) return refuseJoki();
   // Idempotent: a retried click (e.g. after a timeout) must not look like
   // a failure when the payment is already confirmed.
   if (["paid", "fulfilling", "done"].includes(cur.status)) return ok(`Sudah dibayar (status: ${cur.status})`, cur);
@@ -181,6 +184,7 @@ async function confirmPaid(id, _extra, actor) {
 async function cancelPending(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (jokiConfirmBlocked(cur)) return refuseJoki();
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "cancelled" })
@@ -204,6 +208,7 @@ async function retry(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (isHeartOrder(cur)) return refuseHeart();
+  if (isJokiOrder(cur)) return refuseJoki();
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "paid" })
@@ -227,6 +232,7 @@ async function setProcessing(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (isHeartOrder(cur)) return refuseHeart();
+  if (isJokiOrder(cur)) return refuseJoki();
   if (cur.status === "fulfilling") return ok("Sudah diproses", cur);
   if (cur.status !== "paid") return refuse(`Status ${cur.status}, tidak bisa diproses`);
   const { data: order } = await supabase
@@ -252,6 +258,7 @@ async function markDone(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (isHeartOrder(cur)) return refuseHeart();
+  if (isJokiOrder(cur)) return refuseJoki();
   if (cur.game_slug === "sky-via-gift" && !cur.custom_data?.gifter_code) {
     return refuse("Pilih gifter dulu sebelum DONE");
   }
@@ -279,6 +286,7 @@ async function markFailed(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (isHeartOrder(cur)) return refuseHeart();
+  if (isJokiOrder(cur)) return refuseJoki();
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "failed" })
@@ -450,6 +458,7 @@ async function refundPreview(id, extra) {
 async function refundDo(id, extra, actor) {
   const cur = await load(id);
   if (cur && isHeartOrder(cur)) return refuseHeart();
+  if (cur && isJokiOrder(cur)) return refuseJoki();
   return refundDoCore(id, extra, actor);
 }
 
@@ -485,6 +494,7 @@ async function setProductHidden(id, extra, actor) {
   const { data: cur } = await supabase.from("products").select("id, name, is_available, admin_hidden, supplier").eq("id", id).maybeSingle();
   if (!cur) return refuse("Produk tidak ditemukan", 404);
   if (cur.supplier === "heart") return refuse("Produk Heart diatur dari menu Heart", 409);
+  if (cur.supplier === JOKI_SUPPLIER) return refuse(JOKI_PRODUCT_MSG, 409);
   const patch = want === "on" ? { admin_hidden: true, is_available: false } : { admin_hidden: false };
   const { data: prod, error } = await supabase.from("products").update(patch).eq("id", id).select("id, name, is_available, admin_hidden").single();
   if (error || !prod) return refuse(`Gagal menyimpan: ${error?.message || "?"}`);

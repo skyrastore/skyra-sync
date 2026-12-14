@@ -12,14 +12,14 @@ try {
   ({ PGlite } = await import("@electric-sql/pglite"));
 } catch {}
 const skip = !PGlite || !fs.existsSync(path.join(DIR, "migrations/2026121503_jsky_sync_incremental.sql")) ? "PGlite/migrasi jsky tidak tersedia" : false;
-const build = (s = snapshot()) => M.buildMigration(s, { decisions: FIXTURE_DECISIONS });
+const Shm = await import("../src/joki/shadow.js");
+const build = (s = snapshot()) => Shm.planFromSnapshot(s, { decisions: FIXTURE_DECISIONS });
 const n = async (db, sql, p = []) => (await db.query(sql, p)).rows[0].n;
 
 async function setup() {
   const S = await import("../scripts/joki-migrate.mjs");
   const Sh = await import("../src/joki/shadow.js");
   const db = await S.pgliteDb(DIR);
-  await db.exec(`create table public.reviews (id bigserial primary key, order_id uuid references public.orders(id) on delete cascade, rating int);`);
   const log = [];
   const raw = S.pgliteExec(db);
   const ex = {
@@ -103,7 +103,8 @@ test("inkremental: DB diubah di luar sinkron → ulang sekali dengan hash kosong
   const r = await Sh.incrementalSync(ex, p);
   assert.equal(r.retried, true);
   assert.equal(Number(r.actual.sum_worker_cost), p.expected.sum_worker_cost);
-  const bad = { ...p, expected: { ...p.expected, finance_abs_idr: p.expected.finance_abs_idr + 1 } };
+  const bad = build();
+  bad.expected = { ...bad.expected, finance_abs_idr: bad.expected.finance_abs_idr + 1 };
   const before = await n(db, `select count(*)::int n from public.orders`);
   await assert.rejects(Sh.incrementalSync(ex, bad), /verifikasi GAGAL → finance_abs_idr/);
   assert.equal(await n(db, `select count(*)::int n from public.orders`), before);
@@ -116,4 +117,15 @@ test("inkremental: foto LIVE pada order lama → sinkron ditolak (sudah cutover)
   const elia = (await db.query(`select id from public.jsky_workers where name='Elia'`)).rows[0].id;
   await db.query(`insert into public.jsky_proofs (order_id, worker_id, service, day, storage_path) values ($1,$2,'CR',12,'joki-proof/x.jpg')`, [M.legacyUuid("JK-BBB-021026-0002"), elia]);
   await assert.rejects(Sh.incrementalSync(ex, p), /foto LIVE/);
+});
+
+test("inkremental: wajib rencana terverifikasi (planFromSnapshot) sebelum menulis", { skip }, async () => {
+  const { Sh, db, ex, log } = await setup();
+  const raw = M.buildMigration(snapshot(), { decisions: FIXTURE_DECISIONS });
+  await assert.rejects(Sh.incrementalSync(ex, raw), /belum diverifikasi/);
+  assert.equal(log.length, 0, "tidak ada RPC sama sekali");
+  assert.equal(await n(db, `select count(*)::int n from public.orders`), 0);
+  assert.equal(Sh.isVerifiedPlan(build()), true);
+  // keputusan owner tidak cocok → gagal sebelum menulis
+  assert.throws(() => Sh.planFromSnapshot(snapshot(), { decisions: null }), /butuh keputusan owner/);
 });

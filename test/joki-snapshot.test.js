@@ -37,7 +37,7 @@ test("snapshot asli: PGlite commit + sinkron inkremental, cek dari DB", { skip: 
   const S = await import("../scripts/joki-migrate.mjs");
   const Sh = await import("../src/joki/shadow.js");
   const snap = S.loadSnapshotDir(SNAP);
-  const plan = M.buildMigration(snap, { decisions: JOKI_DECISIONS });
+  const plan = Sh.planFromSnapshot(snap, { decisions: JOKI_DECISIONS });
   const db = await S.pgliteDb(DIR);
   const c = await S.stageAndCommit(S.pgliteExec(db), plan);
   assert.equal(c.ok, true);

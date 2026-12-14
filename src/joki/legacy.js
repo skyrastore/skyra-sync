@@ -344,7 +344,7 @@ export function canDeleteByTime(uploadTime, now = new Date(), resetHour = 14) {
 /**
  * @param worker nama worker
  * @param tabs {JOKI_ORDERS, JOKI_PROOF, JokiFinance, WorkerRates} nilai tab mentah
- * @returns [{monthKey, delivery, crCost, otherCost, bonus, deduction, payment, withdraw, total, owed, paid, isPaid, rush, delCount, finCount}]
+ * @returns [{monthKey, delivery, crCost, otherCost, bonus, deduction, payment, withdraw, total, owed, paid, isPaid, pendingRefunds, rush, delCount, finCount}]
  */
 export function getPayrollMonthlyJoki(worker, tabs, others) {
   const data = tabs.JOKI_ORDERS || [];
@@ -445,7 +445,7 @@ export function getPayrollMonthlyJoki(worker, tabs, others) {
     const total = m.delivery + m.bonus - m.deduction;
     const owed = Math.max(0, total);
     const paid = (m.payment || 0) + (m.withdraw || 0);
-    result.push({ monthKey: k, delivery: m.delivery, crCost: m.crCost, otherCost: m.otherCost, bonus: m.bonus, deduction: m.deduction, payment: m.payment, withdraw: m.withdraw, total, owed, paid, isPaid: paid >= owed && owed > 0, rush: m.rush, delCount: m.delCount, finCount: m.finCount });
+    result.push({ monthKey: k, delivery: m.delivery, crCost: m.crCost, otherCost: m.otherCost, bonus: m.bonus, deduction: m.deduction, payment: m.payment, withdraw: m.withdraw, total, owed, paid, isPaid: paid >= owed && owed > 0, pendingRefunds: m.pendingRefunds || 0, rush: m.rush, delCount: m.delCount, finCount: m.finCount });
   }
   result.sort((a, b) => b.monthKey.localeCompare(a.monthKey));
   return result;
