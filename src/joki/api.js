@@ -112,7 +112,7 @@ export async function handleJokiWorkerAction(req, res, { readBody, respond }) {
   if (shadowRefusesWorker(action, JOKI_WORKER_READ_ACTIONS)) return respond(res, 403, { ok: false, message: SHADOW_REFUSE_MSG, shadow: true });
   if (shape.viewAsWorkerId && !JOKI_WORKER_READ_ACTIONS.has(action)) return respond(res, 403, { ok: false, message: "Mode lihat: aksi ini tidak diizinkan." });
   try {
-    const { worker, error } = shape.viewAsWorkerId ? await resolveViewAsWorker(shape.userId, shape.viewAsWorkerId) : await resolveWorker(shape.userId);
+    const { worker, error } = shape.viewAsWorkerId ? await resolveViewAsWorker(shape.userId, shape.viewAsWorkerId) : await resolveWorker(shape.userId, { readOnly: JOKI_WORKER_READ_ACTIONS.has(action) });
     if (error) {
       const { status, ...rest } = error;
       return respond(res, status, rest);
