@@ -153,12 +153,18 @@ async function confirmPaid(id, _extra, actor) {
   // Idempotent: a retried click (e.g. after a timeout) must not look like
   // a failure when the payment is already confirmed.
   if (["paid", "fulfilling", "done"].includes(cur.status)) return ok(`Sudah dibayar (status: ${cur.status})`, cur);
+  const paidAt = new Date().toISOString();
+  // Sky-via-gift "sudah berteman dengan gifter": tanpa tunggu 72 jam, sama seperti
+  // jalur saldo & iPaymu. Trigger DB orders_clamp_schedule_to_event menggeser
+  // jadwal ke event_start untuk item pre-order → tidak masuk "Butuh proses".
+  const preselect = cur.game_slug === "sky-via-gift" && cur.custom_data?.friend_preselected === true && !cur.scheduled_send_at;
   const { data: order } = await supabase
     .from("orders")
     .update({
       status: "paid",
-      paid_at: new Date().toISOString(),
+      paid_at: paidAt,
       payment_method: keepsPaymentMethodOnConfirm(cur) ? cur.payment_method : "manual",
+      ...(preselect ? { friend_added_at: cur.friend_added_at || paidAt, scheduled_send_at: paidAt } : {}),
     })
     .eq("id", id)
     .in("status", ["pending_payment", "expired"])
