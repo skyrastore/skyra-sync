@@ -157,20 +157,30 @@ export function monthKeyWib(date) {
 // - Baris live: order lama bertipe Migrated tidak dibayar (seperti lama); sent/bonus/legacy
 //   dibatasi kumulatif ≤ qty order; adjust (negatif) mengurangi.
 // total = delivery + bonus − deduction; paid = payment + withdraw; balance = total − paid.
-export function payrollMonthly(deliveries, adjustments = []) {
-  const months = {};
-  const m = (k) =>
-    (months[k] ||= { monthKey: k, instant: 0, special: 0, reguler: 0, event: 0, delivery: 0, late_count: 0, bonus: 0, deduction: 0, payment: 0, withdraw: 0 });
+// Rate (Rp/100 heart) untuk kiriman LIVE baru: order lama bertipe Migrated (heart_orders.source
+// = 'migrated') tidak dibayar → 0, supaya wage_idr tersimpan = yang dibayar payrollMonthly
+// (my_history, my_payroll_detail, statistik owner semua membaca angka yang sama).
+export function deliveryRateFor(h, rate) {
+  return h?.source === "migrated" ? 0 : Number(rate) || 0;
+}
+
+// Upah efektif per baris kiriman (aturan payroll, satu sumber untuk payrollMonthly,
+// my_payroll_detail & my_history). Mengembalikan baris terurut + wage_eff + counted:
+// counted=false = baris tidak dibayar (kiriman live pada order lama bertipe Migrated).
+export function applyPayrollRules(deliveries) {
   const cum = {};
   const rows = [...deliveries].sort((a, b) => new Date(a.delivered_at) - new Date(b.delivered_at) || (a.id || 0) - (b.id || 0));
+  const out = [];
   for (const d of rows) {
-    const k = monthKeyWib(d.delivered_at);
     let wage = Number(d.wage_idr) || 0;
     const amt = Number(d.amount) || 0;
     if (d.source === "migrated") {
       cum[d.order_id] = (cum[d.order_id] || 0) + amt;
     } else {
-      if (d.order_source === "migrated") continue;
+      if (d.order_source === "migrated") {
+        out.push({ ...d, wage_eff: 0, counted: false });
+        continue;
+      }
       if (d.status === "adjust") {
         cum[d.order_id] = (cum[d.order_id] || 0) + amt;
       } else if (d.order_qty != null) {
@@ -180,6 +190,19 @@ export function payrollMonthly(deliveries, adjustments = []) {
         cum[d.order_id] = before + amt;
       }
     }
+    out.push({ ...d, wage_eff: wage, counted: true });
+  }
+  return out;
+}
+
+export function payrollMonthly(deliveries, adjustments = []) {
+  const months = {};
+  const m = (k) =>
+    (months[k] ||= { monthKey: k, instant: 0, special: 0, reguler: 0, event: 0, delivery: 0, late_count: 0, bonus: 0, deduction: 0, payment: 0, withdraw: 0 });
+  for (const d of applyPayrollRules(deliveries)) {
+    if (!d.counted) continue;
+    const k = monthKeyWib(d.delivered_at);
+    const wage = d.wage_eff;
     const row = m(k);
     row[d.product_type] = (row[d.product_type] || 0) + wage;
     row.delivery += wage;
@@ -207,9 +230,30 @@ export function remainingToPay(monthRow) {
   if (!monthRow) return 0;
   return Math.max(0, Math.round(monthRow.total - monthRow.paid));
 }
-// Port finalizeResignWorker: total utang = Σ saldo positif per bulan.
+// Total utang ke worker = Σ saldo SEMUA bulan (bulan minus — mis. potongan koreksi yang
+// dibawa ke bulan berjalan karena bulan asalnya sudah dibayar — ikut mengurangi), min 0.
+// (Dulu: Σ saldo positif saja → saldo minus hilang diam-diam saat resign.)
 export function totalOwed(months) {
-  return months.reduce((s, r) => s + (r.balance > 0 ? r.balance : 0), 0);
+  return Math.max(0, Math.round(months.reduce((s, r) => s + (Number(r.balance) || 0), 0)));
+}
+
+// Pembayaran akhir resign per bulan: saldo minus dipakai menutup saldo positif (bulan
+// tertua dulu) supaya Σ pembayaran = totalOwed. Juga mengembalikan sisa minus yang tidak
+// tertutup (worker kelebihan dibayar) agar bisa dilaporkan, bukan dibuang diam-diam.
+export function resignSettlement(months) {
+  const sorted = [...months].sort((a, b) => (a.monthKey < b.monthKey ? -1 : 1));
+  let debt = sorted.reduce((s, r) => s + (r.balance < 0 ? -Math.round(r.balance) : 0), 0);
+  const offsetFrom = sorted.filter((r) => r.balance < 0).map((r) => ({ month: r.monthKey, balance: Math.round(r.balance) }));
+  const balances = [];
+  for (const r of sorted) {
+    if (!(r.balance > 0)) continue;
+    let b = Math.round(r.balance);
+    const take = Math.min(b, debt);
+    b -= take;
+    debt -= take;
+    if (b > 0) balances.push({ month: `${r.monthKey}-01`, balance: b });
+  }
+  return { balances, total: balances.reduce((s, x) => s + x.balance, 0), negative_months: offsetFrom, uncovered: debt };
 }
 
 // ── Refund ─────────────────────────────────────────────────
@@ -223,6 +267,10 @@ export function canFullRefund(h) {
   if (["done", "cancelled"].includes(h.queue_status)) return { ok: false, reason: `Status ${h.queue_status} — tidak bisa direfund.` };
   return { ok: true };
 }
+
+// PayPal/Wise (juga legacy_paypal/legacy_wise hasil migrasi) = non-refundable.
+const INTL_METHODS = new Set(["paypal", "wise", "legacy_paypal", "legacy_wise"]);
+export const isInternationalPayment = (order) => INTL_METHODS.has(String(order?.payment_method || "").toLowerCase());
 
 // Status antrean yang boleh direfund penuh (belum diproses).
 export const REFUNDABLE_QUEUE = ["waiting", "preorder", "expired"];
@@ -251,16 +299,18 @@ export function splitPlan({ qty, sent, currentWorkerDelivered }) {
 }
 
 // Reassign/split: field queue yang berubah (lama reassignWorker / splitOrder).
+// Instant/special: jam deadline & penalti telat MULAI ULANG untuk worker baru, juga saat
+// split (keputusan owner 14/12/2026 — sama seperti reassign biasa). Kiriman worker lama
+// yang sudah tercatat tetap memakai penilaian telat/penalti saat dikirim (rate_snap/late
+// tersimpan per baris heart_deliveries). Reguler/event: bot di-reset hanya saat reassign.
 export function reassignPatch(h, newWorkerId, now = new Date(), { split = false } = {}) {
   const p = { worker_id: newWorkerId };
   if (h.queue_status === "expired") p.queue_status = "running";
-  if (!split) {
-    if (h.product_type === "instant" || h.product_type === "special") p.assigned_at = new Date(now).toISOString();
-    else {
-      p.bot_added = false;
-      p.bot_added_at = null;
-      p.bot_number = null;
-    }
+  if (h.product_type === "instant" || h.product_type === "special") p.assigned_at = new Date(now).toISOString();
+  else if (!split) {
+    p.bot_added = false;
+    p.bot_added_at = null;
+    p.bot_number = null;
   }
   return p;
 }

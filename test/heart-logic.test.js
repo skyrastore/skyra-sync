@@ -156,9 +156,10 @@ test("reassign: instant reset start (deadline baru), reguler reset bot", () => {
   assert.deepEqual(L.reassignPatch({ product_type: "event", queue_status: "running" }, "B", now), { worker_id: "B", bot_added: false, bot_added_at: null, bot_number: null });
 });
 
-test("resign: total utang = Σ saldo positif per bulan", () => {
+test("resign: total utang = Σ saldo semua bulan (saldo minus ikut mengurangi, tidak dibuang)", () => {
   const months = [{ balance: 12366 }, { balance: 0 }, { balance: -500 }, { balance: 4000 }];
-  assert.equal(L.totalOwed(months), 16366);
+  assert.equal(L.totalOwed(months), 15866);
+  assert.equal(L.totalOwed([{ balance: -900 }, { balance: 400 }]), 0);
 });
 
 test("bot reguler: countBots & maxRegulerBots persis lama", () => {

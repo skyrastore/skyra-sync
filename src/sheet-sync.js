@@ -9,6 +9,7 @@ import { isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { isManualOrder, pushManualOrderToSheet } from "./manual-order.js";
+import { receivedIdr, loadPaypalFeeSettings } from "./money.js";
 
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
@@ -23,16 +24,10 @@ const DOKU_IS_PRODUCTION = (process.env.DOKU_ENV || "sandbox").toLowerCase() ===
 const IPAYMU_IS_PRODUCTION = (process.env.IPAYMU_ENV || "sandbox").toLowerCase() === "production";
 const ANY_GATEWAY_IS_PRODUCTION = DOKU_IS_PRODUCTION || IPAYMU_IS_PRODUCTION;
 
-// Merchant-absorbed QRIS fee. Default 0.5% = iPaymu MDR verified via
-// live dashboard settlement (82200→81789, 27400→27263, 13700→13631).
-// Realtime Settlement adds +1.8% but is OFF on this account; set
-// IPAYMU_QRIS_FEE_PCT=0.023 in env if that flips later, no code change.
-const IPAYMU_QRIS_FEE_PCT = Number(process.env.IPAYMU_QRIS_FEE_PCT) || 0.005;
-const IPAYMU_QRIS_FEE_PCT_HIGH = Number(process.env.IPAYMU_QRIS_FEE_PCT_HIGH) || 0.007;
-// QRIS GoPay merchant MDR (owner 12/12/2026): ≤ Rp100k free, above 0.7%.
-const QRIS_GOPAY_FEE_PCT = Number(process.env.QRIS_GOPAY_FEE_PCT) || 0.007;
-const QRIS_GOPAY_FEE_TIER_IDR = Number(process.env.QRIS_GOPAY_FEE_TIER_IDR) || 100000;
-const IPAYMU_QRIS_TIER_IDR = Number(process.env.IPAYMU_QRIS_TIER_IDR) || 100000;
+// Merchant-absorbed fees (iPaymu QRIS 0.5%/0.7%, QRIS GoPay 0/0.7%) and the
+// PayPal DITERIMA rule live in src/money.js (env knobs IPAYMU_QRIS_FEE_PCT,
+// IPAYMU_QRIS_FEE_PCT_HIGH, IPAYMU_QRIS_TIER_IDR, QRIS_GOPAY_FEE_PCT,
+// QRIS_GOPAY_FEE_TIER_IDR are read there).
 
 // ─────────────────────────────────────────────
 // Pull pricelist from Sheet → upsert products
@@ -304,6 +299,21 @@ export async function pokeStockRecompute(source) {
 // lewat tab HEART WEB — Tahap D). Tanpa ini laba Heart terhitung = total.
 // Order manual (order_source 'manual') juga TIDAK ke ORDER WEB: ditulis ke
 // INTERNAL › ORDER BY MANUAL lewat pushManualOrderToSheet (src/manual-order.js).
+// Modal level-order (tanpa product_id; Joki MLBB boost): order_cost_ledger.cost_idr
+// (UNIQUE per order; RLS tanpa akses anon/auth — orders sengaja TIDAK punya kolom
+// cost_idr supaya modal tidak bocor ke pembeli). null = tidak diketahui.
+export async function orderLevelCostIdr(order, sb = supabase) {
+  if (!order?.id) return null;
+  try {
+    const { data } = await sb.from("order_cost_ledger").select("cost_idr").eq("order_id", order.id).maybeSingle();
+    const c = Number(data?.cost_idr);
+    return Number.isFinite(c) && c > 0 ? Math.round(c) : null;
+  } catch (e) {
+    console.warn(`order_cost_ledger lookup failed [${order?.order_code}]:`, e.message);
+    return null;
+  }
+}
+
 export function shouldPushOrderToSheet(order) {
   return !isHeartOrder(order) && !isJokiOrder(order) && !isManualOrder(order);
 }
@@ -350,14 +360,19 @@ export async function pushOrderToSheet(orderInput) {
   // reading 0 because denoms rotate and the KATALOG WEB tab lags
   // behind, inflating laba. DB cost_idr is the source of truth; sheet
   // trusts this field over its own derivation for any row that carries
-  // a non-null value. For joki-mlbb boost orders (product_id=null,
-  // supplier=manual), cost comes from order_cost_ledger — keep the
-  // field null here so sheet's existing fallback keeps working.
+  // a non-null value. Joki MLBB boost orders (product_id = null) carry
+  // their modal in order_cost_ledger.cost_idr — see orderLevelCostIdr().
   // sky-via-gift: modal = USD gift × the picked gifter's rate, which the
   // sheet derives itself (ORDER WEB U×V). The product's generic cost_idr
   // ignores which gifter sent it, so don't override P for gift orders.
   let costIdrTotal = null;
-  if (order.product_id && order.game_slug !== "sky-via-gift") {
+  if (order.game_slug === "joki-mlbb" || !order.product_id) {
+    costIdrTotal = await orderLevelCostIdr(order);
+    if (costIdrTotal == null && order.game_slug === "joki-mlbb") {
+      console.warn(`[sheet-sync] joki-mlbb ${order.order_code}: modal tidak ada di order_cost_ledger`);
+    }
+  }
+  if (costIdrTotal == null && order.product_id && order.game_slug !== "sky-via-gift") {
     try {
       const { data: prod } = await supabase
         .from("products")
@@ -372,34 +387,21 @@ export async function pushOrderToSheet(orderInput) {
     }
   }
 
-  // Store-absorbed fee. Only iPaymu QRIS (channel IPAYMU_QRIS) deducts
-  // from settlement without charging the buyer — 0.5% MDR confirmed
-  // against actual settlement data. admin_fee_idr on the order is 0
-  // for QRIS (nothing charged to buyer), so laba would be overstated
-  // without this column. Rate pulled from IPAYMU_QRIS_FEE_PCT so
-  // Realtime Settlement (+1.8%) is a one-line env flip, not a code
-  // change. Rounded up to match iPaymu's billing floor behaviour.
-  //
-  // Fields read from the DB-authoritative `order` above — the whole
-  // reason #33 existed was callers passing payment_method=undefined
-  // here and silently failing the check.
-  const isIpaymuQris =
-    (order.payment_method || "").toLowerCase() === "ipaymu" &&
-    (order.doku_channel || "").toUpperCase() === "IPAYMU_QRIS";
-  // iPaymu QRIS MDR is tiered (verified against the iPaymu dashboard
-  // 10/12/2026: Rp39.750 → 199 = 0.5%, Rp101.500 → 711 = 0.7%,
-  // Rp222.500 → 1.558 = 0.7%). Above Rp100k it is 0.7%.
-  const qrisTotal = Number(order.total_idr) || 0;
-  const qrisPct = qrisTotal > IPAYMU_QRIS_TIER_IDR ? IPAYMU_QRIS_FEE_PCT_HIGH : IPAYMU_QRIS_FEE_PCT;
-  // QRIS GoPay (manual, owner 12/12/2026): GoPay merchant MDR is free up
-  // to Rp100.000 and 0.7% above, absorbed by the merchant. total_idr
-  // already includes the unique code (it is income).
+  // DITERIMA (uang yang benar-benar masuk) = H TOTAL − I FEE di ORDER WEB;
+  // Apps Script menulis I = fee_idr + store_fee_idr (tanpa clamp) dan HITUNG
+  // memakai H − I sebagai DITERIMA. Semua aturan ada di src/money.js:
+  //   iPaymu QRIS 0,5%/0,7% · QRIS GoPay 0/0,7% (merchant-absorbed);
+  //   VA/retail/DOKU → admin_fee_idr (fee_idr); PayPal → USD sebelum fee
+  //   PayPal × 17.000 (owner 14/12/2026). Untuk PayPal store_fee_idr bisa
+  //   NEGATIF (kurs 17.000 > 15.500) supaya H − I = DITERIMA tepat.
   const isQrisGopay = (order.payment_method || "").toLowerCase() === "qris_gopay";
-  const storeFeeIdr = isIpaymuQris
-    ? Math.ceil(qrisTotal * qrisPct)
-    : isQrisGopay
-      ? (qrisTotal > QRIS_GOPAY_FEE_TIER_IDR ? Math.ceil(qrisTotal * QRIS_GOPAY_FEE_PCT) : 0)
-      : 0;
+  const feeIdr = Number(order.admin_fee_idr) || 0;
+  const pm = (order.payment_method || "").toLowerCase();
+  const paypalSettings = pm === "paypal" && !(Number(order.payment_meta?.usd_base) > 0)
+    ? await loadPaypalFeeSettings(supabase)
+    : {};
+  const diterimaIdr = receivedIdr(order, paypalSettings);
+  const storeFeeIdr = (Number(order.total_idr) || 0) - feeIdr - diterimaIdr;
 
   const body = {
     action: "upsert_order",
@@ -417,10 +419,11 @@ export async function pushOrderToSheet(orderInput) {
       // store_fee_idr below so laba = total_idr − cost − fee_idr −
       // store_fee_idr stays accurate across channels.
       fee_idr: Number(order.admin_fee_idr) || 0,
-      // Merchant-absorbed fee (currently only iPaymu QRIS at 0.5%).
-      // Zero for channels where admin_fee_idr already covers the
-      // buyer-charged slice.
+      // Merchant-absorbed fee (QRIS MDR) / PayPal kurs adjustment, so
+      // that TOTAL − (fee_idr + store_fee_idr) = diterima_idr.
       store_fee_idr: storeFeeIdr,
+      // Informational (Apps Script versi sekarang mengabaikan key ini).
+      diterima_idr: diterimaIdr,
       // Modal × qty from DB; null for rows where no product_id exists
       // (joki-mlbb boost etc.) — sheet falls back to its ARRAYFORMULA
       // lookup in that case.

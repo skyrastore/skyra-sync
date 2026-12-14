@@ -9,6 +9,7 @@ import { supabase } from "./supabase.js";
 import { inquiryPayment, confirmPayment, checkOrder, getDTU, getVoucher, getPPOB } from "./uniplay.js";
 import { resolveUniplayItem } from "./uniplay-resolver.js";
 import { notifyAdmin } from "./telegram.js";
+import { collectedPerUnitIdr } from "./money.js";
 
 const PINCODE = process.env.UNIPLAY_PINCODE;
 
@@ -203,12 +204,12 @@ async function fulfillUniPlay(order) {
 
   // ─── Price safety guard ───
   // Refuse to fulfil if UniPlay's current cost (denom.price) exceeds
-  // what we're charging the buyer (product_price_idr). This would mean
-  // we'd pay UniPlay more Rupiah than we collected, i.e. sell at a loss.
-  // Pricing drift happens whenever the sheet markup is stale against a
-  // UniPlay cost bump.
-  const sellPrice = Number(order.product_price_idr || 0);
-  if (denomPrice > sellPrice && sellPrice > 0) {
+  // what the buyer actually paid per unit: total_idr after voucher, minus
+  // the buyer-paid admin fee / QRIS GoPay unique code, ÷ qty
+  // (collectedPerUnitIdr). Comparing against product_price_idr (pre-
+  // discount) let a voucher turn a loss order into a "pass".
+  const sellPrice = collectedPerUnitIdr(order);
+  if (denomPrice > sellPrice) {
     const msg = `UniPlay cost Rp ${denomPrice.toLocaleString("id-ID")} > sell price Rp ${sellPrice.toLocaleString("id-ID")}`;
     await appendLog(order.id, {
       action: "price_guard_block",
