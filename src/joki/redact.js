@@ -9,13 +9,8 @@ export const REDACTED = "[kredensial dihapus]";
 const EMAIL = /[^\s@:;,()\[\]<>"']+@[^\s@:;,()\[\]<>"']+\.[a-z]{2,}/i;
 const KW = "(?:pass(?:word|wd|nya)?|pw|pwd|sandi|kata\\s*sandi|katasandi)";
 const B = "(?:^|[^a-z])";
+// Pola tambahan di luar aturan kata-kunci+token (lihat keywordFollowedByToken):
 const RX = [
-  // kata kunci + ":"/"=" + nilai: "pw: abc", "password=xyz", "sandi : 123"
-  new RegExp(`${B}${KW}\\s*[:=]\\s*\\S+`, "i"),
-  // kata kunci + token yang memuat angka/simbol: "pw Abc123!", "passnya rahasia99"
-  new RegExp(`${B}${KW}\\s*(?:nya\\s*)?(?:adalah|is|:)?\\s*(?=\\S*[0-9!#$%^&*_.@])\\S{4,}`, "i"),
-  // kata kunci + ≤2 kata pengisi + token berangka: "kata sandi baru Sky2024", "pw nya adalah abc123"
-  new RegExp(`${B}${KW}(?:\\s+[a-z]{1,8}){0,2}\\s+(?=\\S*[0-9])\\S{4,}`, "i"),
   // pola "user/pass", "email/password", "akun / pw"
   new RegExp(`${B}(?:user(?:name)?|e-?mail|akun|id|login)\\s*/\\s*${KW}(?:[^a-z]|$)`, "i"),
   // "nama@mail.com / rahasia", "nama@mail.com | rahasia"
@@ -23,11 +18,33 @@ const RX = [
 ];
 const KW_ANY = new RegExp(`${B}${KW}(?:[^a-z]|$)`, "i");
 
+// Aturan utama (QC 14/12, utamakan aman): kata kunci sebagai kata utuh / berimbuhan "-nya"
+// (pass, passw, passwd, password, pw, pwd, sandi, kata sandi, katasandi, pin akun) yang masih
+// DIIKUTI token apa pun (≤6 kata, melewati kata pengisi) dalam kalimat yang sama → kredensial.
+// "passage", "bypass", "compass" bukan kata kunci; kata kunci di akhir kalimat tanpa token → lolos.
+const KW_WORD = /(?<![\p{L}\p{N}])(kata\s*sandi|katasandi|pin\s+akun|password|passwd|passw|pass|pwd|pw|sandi)(nya)?(?![\p{L}\p{N}])/giu;
+const FILLER = new Set(["is", "was", "nya", "adalah", "yaitu", "yakni", "akun", "account", "acc", "my", "the", "ku", "saya", "aku", "baru", "new", "lama", "old",
+  "steam", "google", "gmail", "nintendo", "twitch", "facebook", "fb", "huawei", "apple", "email", "e-mail", "login", "sky", ":", "=", "-", "–", ">", "=>", "->"]);
+const SENTENCE_END = /[.!?;\n]+(?:\s|$)|\n/;
+function keywordFollowedByToken(s) {
+  for (const m of s.matchAll(KW_WORD)) {
+    let rest = s.slice(m.index + m[0].length);
+    const end = rest.search(SENTENCE_END);
+    if (end >= 0) rest = rest.slice(0, end);
+    const words = rest.split(/\s+/).map((w) => w.replace(/^[:=\-–>"'(\[]+|["')\],]+$/g, "")).filter(Boolean).slice(0, 6);
+    if (words.some((w) => !FILLER.has(w.toLowerCase()))) return true;
+    // token menempel langsung: "pw:abc", "password=xyz"
+    if (/^\s*[:=]\s*\S/.test(s.slice(m.index + m[0].length))) return true;
+  }
+  return false;
+}
+
 /** Teks berisi (kemungkinan) kredensial akun? */
 export function looksLikeCredential(text) {
   const s = String(text ?? "");
   if (!s) return false;
   if (EMAIL.test(s) && KW_ANY.test(s)) return true; // "login gmail a@b.com pw xxx"
+  if (keywordFollowedByToken(s)) return true;
   return RX.some((r) => r.test(s));
 }
 

@@ -158,6 +158,16 @@ test("payroll: port getPayrollMonthlyJoki = hitung ulang data baru, angka manual
   assert.equal(v3.payroll.diffs.length, 0);
   assert.equal(v3.payroll.legacy.Ciel.find((x) => x.monthKey === "2026-09").pendingRefunds, 1);
   assert.equal(v3.payroll.new.Ciel.find((x) => x.monthKey === "2026-09").pendingRefunds, 1);
+  // "REFUND_REQUEST:null" → 0 persis seperti kode lama (bandingkan string utuh)
+  const s4 = snapshot();
+  s4.JOKI_ORDERS.find((r) => r[0] === "JK-JJJ-100926-0010")[11] = "REFUND_REQUEST:null";
+  const p4 = build(s4);
+  assert.deepEqual(p4.jskyOrders.find((x) => x.legacy_record_id === "JK-JJJ-100926-0010").refund_meta, { raw: "null" });
+  const v4 = M.verify(s4, p4);
+  assert.equal(v4.payroll.diffs.length, 0);
+  assert.equal(v4.payroll.legacy.Ciel.find((x) => x.monthKey === "2026-09").pendingRefunds, 0);
+  assert.equal(v4.payroll.new.Ciel.find((x) => x.monthKey === "2026-09").pendingRefunds, 0);
+  assert.deepEqual(M.mapComplaint("REFUND_REQUEST:rusak{"), { complaint: "refund_request", refund_meta: { raw: "rusak{" } });
   assert.deepEqual([m("Arta", "2026-10").withdraw, m("Arta", "2026-10").total], [2000, 0]);
   // baris finance tanpa tanggal: dilewati keduanya (dicatat sebagai flag)
   assert.equal(p.flags.skipped_finance.length, 1);
@@ -265,8 +275,13 @@ test("stagePayload: tanpa kolom bantu, seed SQL = PriceList/WorkerRates/PromoRul
 // ── QC: kredensial di teks bebas (Notes, Feedback, catatan worker/finance) ──
 import * as R from "../src/joki/redact.js";
 test("detektor kredensial: email+pw, 'pw: …', 'user/pass', token berangka; kalimat biasa lolos", () => {
-  for (const s of ["Login gmail ana@gmail.com dan pw rahasia", "email: a@b.co pass: x", "pw: abc", "Password=Abc12", "user/pass ada di DM", "a@b.com / s3cret", "kata sandi baru Sky2024!", "pw nya Rahasia99", "akun/sandi via WA"]) assert.equal(R.looksLikeCredential(s), true, s);
-  for (const s of ["kak passnya nanti aku kirim lewat wa", "tolong jangan ganti password ya kak", "main pas sore aja", "ana@gmail.com", "passage of time", "Pay:QRIS [Sched:after]", "password ya kak 2x", ""]) assert.equal(R.looksLikeCredential(s), false, s);
+  for (const s of ["Login gmail ana@gmail.com dan pw rahasia", "email: a@b.co pass: x", "pw: abc", "pw:abc", "Password=Abc12", "user/pass ada di DM", "a@b.com / s3cret", "kata sandi baru Sky2024!", "pw nya Rahasia99", "akun/sandi via WA", "pin akun 1234"]) assert.equal(R.looksLikeCredential(s), true, s);
+  // QC ulang 14/12: enam contoh yang dulu lolos
+  for (const s of ["Password akun steam: Bintang.88", "the password is: sunflowerz", "passwordnya bungamawar", "sandi kucingmanis", "username budi123 password qwerty", "my pass is sunflower"]) assert.equal(R.looksLikeCredential(s), true, s);
+  // Utamakan aman: kata kunci yang masih diikuti token apa pun ikut diredaksi (termasuk kalimat biasa)
+  for (const s of ["Idk if the password is correct", "tolong jangan ganti password ya kak", "kak passnya nanti aku kirim lewat wa"]) assert.equal(R.looksLikeCredential(s), true, s);
+  // Lolos: kata lain yang hanya mengandung hurufnya, kata kunci di akhir kalimat / hanya diikuti kata pengisi
+  for (const s of ["passage of time", "bypass the gate", "compass rose", "lupa password", "lupa password. besok main jam 5", "jangan ganti password akun", "password?", "main pas sore aja", "ana@gmail.com", "Pay:QRIS [Sched:after]", ""]) assert.equal(R.looksLikeCredential(s), false, s);
   assert.deepEqual(R.findCredentialStrings({ a: "ok", b: ["x", { c: "pw: abc123" }], legacy_url: "data:image/png;base64,9pw==" }), ["b[1].c"]);
 });
 

@@ -106,12 +106,16 @@ export function mapComplaint(v) {
   if (s === "REFUND_REJECTED") return { complaint: "refund_rejected", refund_meta: null };
   if (s === "REFUND_REQUEST") return { complaint: "refund_request", refund_meta: null };
   if (s.startsWith("REFUND_REQUEST:")) {
+    // Selalu objek (bukan null), termasuk "REFUND_REQUEST:null": kode lama (getPayrollMonthlyJoki)
+    // hanya menghitung pendingRefunds untuk "REFUND_REQUEST" persis → refund_meta null = penanda itu.
+    const raw = s.slice("REFUND_REQUEST:".length);
     let meta;
     try {
-      meta = JSON.parse(s.slice("REFUND_REQUEST:".length));
+      meta = JSON.parse(raw);
     } catch {
-      meta = { raw: s.slice("REFUND_REQUEST:".length) };
+      meta = null;
     }
+    if (!meta || typeof meta !== "object" || Array.isArray(meta)) meta = { raw };
     return { complaint: "refund_request", refund_meta: meta };
   }
   throw new Error(`Complaint lama tidak dikenal: "${s}"`);
@@ -289,6 +293,7 @@ export function buildMigration(snap, opts = {}) {
     const splitName = needWorker(c(LG.JO.SPLIT_TO), `${rec} SplitTo`);
     const st = mapStatus(c(LG.JO.PAYMENT), c(LG.JO.STATUS), !!workerName);
     const cm = mapComplaint(c(LG.JO.COMPLAINT));
+    if (cm.refund_meta) for (const [k, val] of Object.entries(cm.refund_meta)) if (typeof val === "string") cm.refund_meta[k] = redact(rec, `Complaint.${k}`, val);
     const paid = str(c(LG.JO.PAYMENT)) === "Paid";
     const refunded = cm.complaint === "refund";
     const tags = parseNotes(c(LG.JO.NOTES));
