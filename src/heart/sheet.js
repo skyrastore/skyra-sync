@@ -7,8 +7,11 @@
 //   (heart; Event = jumlah hari, sama seperti lama) · F BAYAR · G HARGA ·
 //   H DITERIMA · I MODAL · J LABA · K STATUS · L WORKER · M DIPERBARUI
 // Aturan (sama dengan tab HEART lama / ADDENDUM #7):
-//   DITERIMA: QRIS GoPay ≤ Rp100.000 → harga; > Rp100.000 → harga − ceil(0,7%);
-//             PayPal → USD paket × 17.000; Wise / Saldo → harga.
+//   DITERIMA (src/money.js receivedIdr, sama dengan ORDER WEB):
+//             QRIS GoPay ≤ Rp100.000 → harga; > Rp100.000 → harga − ceil(0,7%);
+//             iPaymu QRIS → harga − ceil(0,5% / 0,7% > Rp100.000); iPaymu VA/retail →
+//             harga − admin fee; PayPal → USD sebelum fee PayPal × 17.000
+//             (payment_meta.usd_base ?? usd_total — USD pricelist tanpa fee, ikut voucher; BUKAN price_usd paket); Wise / Saldo → harga.
 //   MODAL = qty heart × upah snapshot / 100 (snapshot Rp/100 heart saat assign).
 //   LABA = DITERIMA − MODAL. Batal / refund → DITERIMA, MODAL, LABA = 0.
 //   Belum ada worker → MODAL & LABA kosong (terisi saat di-assign).
@@ -19,14 +22,14 @@
 // ═══════════════════════════════════════════════════════════
 
 import { WIB_OFFSET_MS } from "./logic.js";
+import { receivedIdr, isIpaymuQris, PAYPAL_RATE_IDR } from "../money.js";
 
-export const PAYPAL_RATE_IDR = 17000;
-const QRIS_GOPAY_FEE_PCT = Number(process.env.QRIS_GOPAY_FEE_PCT) || 0.007;
-const QRIS_GOPAY_FEE_TIER_IDR = Number(process.env.QRIS_GOPAY_FEE_TIER_IDR) || 100000;
+export { PAYPAL_RATE_IDR };
 const COUNTED = ["paid", "fulfilling", "done"];
 
 const LABEL = { instant: "Heart Instant", special: "Heart Special", reguler: "Heart Reguler", event: "Heart Event" };
 const BAYAR = { qris_gopay: "QRIS", paypal: "PayPal", wise: "Wise", wallet: "Saldo" };
+const bayarLabel = (order, method) => (method === "ipaymu" ? (isIpaymuQris(order) ? "QRIS" : "iPaymu") : BAYAR[method] || method || "");
 const STATUS = { paid: "dibayar", fulfilling: "diproses", done: "selesai", cancelled: "batal", expired: "kedaluwarsa", failed: "gagal", refunded: "refund", pending_payment: "belum bayar" };
 
 function wibDate(iso) {
@@ -41,12 +44,7 @@ export function heartSheetRow(order, h, workerName = null) {
   const method = String(order.payment_method || "").toLowerCase();
   const refunded = !!order.refunded_at || order.status === "refunded";
   const counted = COUNTED.includes(order.status) && !refunded;
-  let diterima = total;
-  if (method === "qris_gopay") diterima = total > QRIS_GOPAY_FEE_TIER_IDR ? total - Math.ceil(total * QRIS_GOPAY_FEE_PCT) : total;
-  else if (method === "paypal") {
-    const usd = Number(h.price_usd ?? order.payment_meta?.usd_total);
-    diterima = Number.isFinite(usd) && usd > 0 ? Math.round(usd * PAYPAL_RATE_IDR) : total;
-  }
+  const diterima = receivedIdr(order, {}, { usdPriced: true }); // USD pricelist, tanpa fee PayPal
   const snap = h.worker_rate_snap == null ? null : Number(h.worker_rate_snap);
   const modal = snap == null || !Number.isFinite(snap) ? null : Math.round(((Number(h.qty) || 0) * snap) / 100);
   return {
@@ -55,7 +53,7 @@ export function heartSheetRow(order, h, workerName = null) {
     nama: h.customer_name || order.custom_data?.buyer_name || "",
     produk: LABEL[h.product_type] || order.product_name || "",
     qty: h.product_type === "event" ? Number(h.event_days) || 0 : Number(h.qty) || 0,
-    bayar: BAYAR[method] || method || "",
+    bayar: bayarLabel(order, method),
     harga: total,
     diterima: counted ? diterima : 0,
     modal: counted ? modal : 0,
@@ -87,7 +85,7 @@ export async function syncHeartSheet({ windowDays = 45, supabase, fetchImpl = fe
   const since = new Date(Date.now() - windowDays * 864e5).toISOString();
   const { data: orders, error } = await supabase
     .from("orders")
-    .select("id, order_code, status, paid_at, total_idr, payment_method, payment_meta, refunded_at, product_name, custom_data, updated_at")
+    .select("id, order_code, status, paid_at, total_idr, admin_fee_idr, doku_channel, payment_method, payment_meta, refunded_at, product_name, custom_data, updated_at")
     .eq("game_slug", "heart-sky-service")
     .not("paid_at", "is", null)
     .or(`updated_at.gte.${since},status.in.(paid,fulfilling)`)

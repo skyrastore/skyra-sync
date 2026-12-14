@@ -11,8 +11,17 @@ test("HEART WEB: DITERIMA/MODAL/LABA sama aturan tab HEART lama", () => {
   assert.deepEqual([r.tanggal, r.produk, r.qty, r.bayar, r.harga, r.diterima, r.modal, r.laba, r.status, r.worker], ["2026-12-20", "Heart Instant", 100, "QRIS", 20000, 20000, 14000, 6000, "selesai", "John"]);
   // QRIS > 100rb → potong ceil(0,7%)
   assert.equal(heartSheetRow(o({ total_idr: 115000 }), h({ product_type: "reguler", qty: 1200, worker_rate_snap: 6708 })).diterima, 115000 - 805);
-  // PayPal → USD paket × 17.000
-  assert.equal(heartSheetRow(o({ payment_method: "paypal" }), h()).diterima, 34000);
+  // PayPal → USD sebelum fee PayPal × 17.000 (payment_meta.usd_base; price_usd paket DIABAIKAN — tidak ikut voucher)
+  assert.equal(heartSheetRow(o({ payment_method: "paypal", payment_meta: { usd_base: 1.5, usd_total: 1.88 } }), h({ price_usd: 2 })).diterima, 25500);
+  // order lama tanpa usd_base: Heart dihargai USD pricelist TANPA fee → usd_total apa adanya
+  assert.equal(heartSheetRow(o({ payment_method: "paypal", payment_meta: { usd_total: 2 } }), h({ price_usd: 3 })).diterima, 34000);
+  // tanpa data USD sama sekali → harga
+  assert.equal(heartSheetRow(o({ payment_method: "paypal" }), h()).diterima, 20000);
+  // iPaymu (defensif, Heart memblok iPaymu): QRIS 0,5% ≤100rb / 0,7% >100rb; VA → − admin fee
+  assert.equal(heartSheetRow(o({ payment_method: "ipaymu", doku_channel: "IPAYMU_QRIS" }), h()).diterima, 20000 - 100);
+  assert.equal(heartSheetRow(o({ payment_method: "ipaymu", doku_channel: "IPAYMU_QRIS", total_idr: 150000 }), h()).diterima, 150000 - 1050);
+  const va = heartSheetRow(o({ payment_method: "ipaymu", doku_channel: "IPAYMU_VA", total_idr: 24500, admin_fee_idr: 4500 }), h());
+  assert.deepEqual([va.diterima, va.bayar], [20000, "iPaymu"]);
   // Event: QTY = hari, modal = heart × snap/100 (= hari × snap lama)
   const ev = heartSheetRow(o({ total_idr: 45000 }), h({ product_type: "event", qty: 700, event_days: 7, worker_rate_snap: 4500 }));
   assert.deepEqual([ev.qty, ev.modal, ev.laba], [7, 31500, 13500]);

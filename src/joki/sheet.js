@@ -6,8 +6,10 @@
 //   A TANGGAL (tanggal bayar WIB) · B RECORD ID (kode order web) · C NAMA · D PRODUK ·
 //   E WORKER · F BAYAR · G HARGA · H DITERIMA · I MODAL · J LABA · K STATUS · L DIPERBARUI
 // Aturan:
-//   DITERIMA: QRIS (GoPay) ≤ Rp100.000 → harga; > Rp100.000 → harga − ceil(0,7%) (sama tab JOKI);
-//             PayPal → USD × 17.000; Wise / Saldo / lainnya → harga.
+//   DITERIMA (src/money.js receivedIdr, sama dengan ORDER WEB / refund_fee_idr):
+//             QRIS GoPay ≤ Rp100.000 → harga; > Rp100.000 → harga − ceil(0,7%);
+//             iPaymu QRIS → harga − ceil(0,5% / 0,7% > Rp100.000); iPaymu VA/retail →
+//             harga − admin fee; PayPal → USD sebelum fee PayPal × 17.000; Wise / Saldo → harga.
 //   MODAL = worker_cost_snap (upah worker, termasuk bonus In Rush). Belum ada worker → kosong.
 //   LABA = DITERIMA − MODAL. Batal / refund → DITERIMA, MODAL, LABA = 0.
 // Order hasil migrasi (legacy_record_id) TIDAK ditulis — sudah ada di tab JOKI lama.
@@ -15,11 +17,12 @@
 // Sinkron = upsert per RECORD ID (kolom B) lewat Apps Script action "upsert_joki_orders".
 // ═══════════════════════════════════════════════════════════
 
-export const PAYPAL_RATE_IDR = 17000;
-const QRIS_FEE_PCT = Number(process.env.QRIS_GOPAY_FEE_PCT) || 0.007;
-const QRIS_FEE_TIER_IDR = Number(process.env.QRIS_GOPAY_FEE_TIER_IDR) || 100000;
+import { receivedIdr, isIpaymuQris, PAYPAL_RATE_IDR } from "../money.js";
+
+export { PAYPAL_RATE_IDR };
 const COUNTED = ["paid", "fulfilling", "done"];
-const BAYAR = { qris_gopay: "QRIS", ipaymu: "QRIS", paypal: "PayPal", wise: "Wise", wallet: "Saldo", manual: "Manual" };
+const BAYAR = { qris_gopay: "QRIS", paypal: "PayPal", wise: "Wise", wallet: "Saldo", manual: "Manual" };
+const bayarLabel = (order, method) => (method === "ipaymu" ? (isIpaymuQris(order) ? "QRIS" : "iPaymu") : BAYAR[method] || method || "");
 const STATUS = { paid: "dibayar", fulfilling: "diproses", done: "selesai", cancelled: "batal", expired: "kedaluwarsa", failed: "gagal", refunded: "refund", pending_payment: "belum bayar" };
 const wibDate = (iso) => new Date(new Date(iso).getTime() + 7 * 3600e3).toISOString().slice(0, 10);
 
@@ -30,12 +33,7 @@ export function jokiSheetRow(order, j, workerName = null, now = new Date()) {
   const method = String(order.payment_method || "").toLowerCase();
   const refunded = !!order.refunded_at || order.status === "refunded" || j.complaint === "refund";
   const counted = COUNTED.includes(order.status) && !refunded && j.queue_status !== "cancelled";
-  let diterima = total;
-  if (method === "qris_gopay" || method === "ipaymu") diterima = total > QRIS_FEE_TIER_IDR ? total - Math.ceil(total * QRIS_FEE_PCT) : total;
-  else if (method === "paypal") {
-    const usd = Number(order.payment_meta?.usd_total ?? order.payment_meta?.usd);
-    diterima = Number.isFinite(usd) && usd > 0 ? Math.round(usd * PAYPAL_RATE_IDR) : total;
-  }
+  const diterima = receivedIdr(order, {}, { usdPriced: true }); // USD pricelist, tanpa fee PayPal
   const snap = j.worker_cost_snap == null ? null : Math.round(Number(j.worker_cost_snap));
   return {
     tanggal: wibDate(order.paid_at),
@@ -43,7 +41,7 @@ export function jokiSheetRow(order, j, workerName = null, now = new Date()) {
     nama: j.customer_name || order.custom_data?.buyer_name || "",
     produk: j.product_label || order.product_name || "",
     worker: workerName || "",
-    bayar: BAYAR[method] || method || "",
+    bayar: bayarLabel(order, method),
     harga: total,
     diterima: counted ? diterima : 0,
     modal: counted ? (j.worker_id ? snap : null) : 0,
@@ -67,7 +65,7 @@ export async function syncJokiSheet({ windowDays = 45, supabase, fetchImpl = fet
   const since = new Date(Date.now() - windowDays * 864e5).toISOString();
   const { data: orders, error } = await supabase
     .from("orders")
-    .select("id, order_code, status, paid_at, total_idr, payment_method, payment_meta, refunded_at, product_name, custom_data, updated_at")
+    .select("id, order_code, status, paid_at, total_idr, admin_fee_idr, doku_channel, payment_method, payment_meta, refunded_at, product_name, custom_data, updated_at")
     .eq("game_slug", "joki-sky")
     .not("paid_at", "is", null)
     .gte("updated_at", since)
@@ -75,7 +73,7 @@ export async function syncJokiSheet({ windowDays = 45, supabase, fetchImpl = fet
     .limit(2000);
   if (error) throw new Error(`JOKI WEB: ${error.message}`);
   // Order yang masih berjalan lebih lama dari jendela tetap ikut (modal bisa berubah saat assign).
-  const { data: open } = await supabase.from("orders").select("id, order_code, status, paid_at, total_idr, payment_method, payment_meta, refunded_at, product_name, custom_data, updated_at").eq("game_slug", "joki-sky").in("status", ["paid", "fulfilling"]).limit(2000);
+  const { data: open } = await supabase.from("orders").select("id, order_code, status, paid_at, total_idr, admin_fee_idr, doku_channel, payment_method, payment_meta, refunded_at, product_name, custom_data, updated_at").eq("game_slug", "joki-sky").in("status", ["paid", "fulfilling"]).limit(2000);
   const byId = new Map([...(orders || []), ...(open || [])].map((o) => [o.id, o]));
   const all = [...byId.values()].filter((o) => o.paid_at);
   if (!all.length) return { message: "tidak ada order", pushed: 0 };
@@ -89,7 +87,7 @@ export async function syncJokiSheet({ windowDays = 45, supabase, fetchImpl = fet
   const { data: ws } = await supabase.from("jsky_workers").select("id, name");
   const wName = Object.fromEntries((ws || []).map((w) => [w.id, w.name]));
   const jBy = Object.fromEntries(js.map((j) => [j.order_id, j]));
-  const rows = all.map((o) => jokiSheetRow(o, jBy[o.id], wName[jBy[o.id]?.worker_id])).filter(Boolean);
+  const rows = all.map((o) => jokiSheetRow(o, jBy[o.id], wName[jBy[o.id]?.worker_id], new Date())).filter(Boolean);
   if (!rows.length) return { message: "tidak ada baris web", pushed: 0 };
   const res = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "upsert_joki_orders", key, rows }), redirect: "follow" });
   const data = await res.json();

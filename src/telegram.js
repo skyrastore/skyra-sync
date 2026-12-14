@@ -627,10 +627,12 @@ export async function notifyPaid(order) {
 // International payments (PayPal, Wise) are non-refundable by policy
 // and the refund_order RPC also rejects them. Suppress the REFUND
 // button + /refund entry point for those orders so admin can't tap
-// something that will error.
+// something that will error. Migrated Heart/Joki orders carry
+// legacy_paypal / legacy_wise (src/heart/migrate.js, src/joki/migrate.js).
+const INTL_METHODS = new Set(["paypal", "wise", "legacy_paypal", "legacy_wise"]);
 export function isInternationalPayment(order) {
-  const m = (order.payment_method || "").toLowerCase();
-  return m === "paypal" || m === "wise";
+  const m = String(order?.payment_method || "").toLowerCase();
+  return INTL_METHODS.has(m);
 }
 
 // Manual-confirm methods whose payment_method must survive confirm_paid

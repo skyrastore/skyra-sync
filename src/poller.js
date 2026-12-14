@@ -47,6 +47,9 @@ async function pollNewPendingOrders() {
     .from("orders")
     .select("*")
     .eq("status", "pending_payment")
+    // Order Saldo (wallet) dibuat pending_payment sesaat lalu langsung paid oleh web →
+    // jangan kirim kartu "pending" sementara ke Telegram.
+    .neq("payment_method", "wallet")
     .is("tg_pending_notified_at", null)
     .gt("created_at", lastSeenCreatedAt)
     .order("created_at", { ascending: true })
@@ -60,6 +63,7 @@ async function pollNewPendingOrders() {
 
   for (const order of data) {
     if (pendingNotified.has(order.id)) continue;
+    if (String(order.payment_method || "").toLowerCase() === "wallet") continue;
     // Claim BEFORE await so an overlapping tick sees the id and skips.
     pendingNotified.add(order.id);
 
