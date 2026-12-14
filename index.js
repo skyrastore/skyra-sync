@@ -16,6 +16,7 @@ import { startReconcile } from "./src/reconcile.js";
 import { startExpirer } from "./src/expirer.js";
 import { startManualImportPoller } from "./src/manual-order.js";
 import { startHeartCron } from "./src/heart/cron.js";
+import { startJokiCron } from "./src/joki/cron.js";
 
 const CRON_SCHEDULE = process.env.CRON_SCHEDULE || "*/15 * * * *";
 
@@ -75,6 +76,10 @@ startManualImportPoller();
 
 // 8. Heart (Sky) — cron router/pre-order/expire/payroll. Mati kecuali HEART_ENABLED=true.
 await startHeartCron();
+
+// 9. Joki (Sky) — cron router/purge kredensial/konsistensi/backup/payroll/sheet, atau
+//    sinkron mode bayangan. Mati kecuali JOKI_ENABLED=true.
+await startJokiCron();
 
 console.log("\n✅ Worker running. Press Ctrl+C to stop.");
 

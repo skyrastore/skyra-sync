@@ -14,6 +14,7 @@ import { ORDER_ACTIONS, legacyGuard } from "./order-actions.js";
 import { handleManual } from "./manual-order.js";
 import { fetchGifters } from "./sheet-sync.js";
 import { handleHeartAdmin } from "./heart/api.js";
+import { handleJokiAdmin } from "./joki/api.js";
 import { sendTestPush } from "./admin-push.js";
 import { handleOps } from "./admin-ops.js";
 
@@ -81,6 +82,8 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
 
   // Heart (Sky): action heart_* → modul src/heart (503 bila HEART_ENABLED != true).
   if (action.startsWith("heart_")) return handleHeartAdmin(action, body, actor, respond, res);
+  // Joki (Sky): action jsky_* → modul src/joki (503 bila JOKI_ENABLED != true).
+  if (action.startsWith("jsky_")) return handleJokiAdmin(action, body, actor, respond, res);
 
   // Pengganti perintah Telegram non-order (src/admin-ops.js). PIN untuk
   // ops_wallet_adjust sudah dicek di web sebelum bridge dipanggil.
