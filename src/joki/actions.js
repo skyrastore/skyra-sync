@@ -56,10 +56,10 @@ export async function getSettings(force = false) {
   const s = {};
   for (const r of data || []) s[r.key] = r.value;
   const num = (k, d) => (s[k] === undefined || s[k] === null || s[k] === "" || !Number.isFinite(Number(s[k])) ? d : Number(s[k]));
-  const rh = num("reset_hour_wib", 14);
+  const rh = num("reset_hour_wib", 15);
   settingsCache = {
     raw: s,
-    resetHour: Number.isInteger(rh) && rh >= 0 && rh <= 23 ? rh : 14,
+    resetHour: Number.isInteger(rh) && rh >= 0 && rh <= 23 ? rh : 15,
     inrushDeadline: num("inrush_deadline_hour", 11),
     inrushFee: num("inrush_fee_idr", 5000),
     rateMode: String(s.rate_mode || "perservice").toLowerCase() === "percentage" ? "percentage" : "perservice",

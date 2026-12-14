@@ -1,7 +1,8 @@
 // ═══════════════════════════════════════════════════════════
 // Joki Tahap A — KEPUTUSAN OWNER untuk data lama yang aneh.
 //
-// STATUS: USULAN (belum dikonfirmasi owner). confirmedAt = null →
+// STATUS: DIKONFIRMASI owner 14/12/2026 15:31 WIB (foto yatim tidak dipindah).
+// Sebelumnya: confirmedAt = null →
 //   dry-run & PGlite boleh memakai usulan ini, tetapi `--commit` ke Supabase
 //   DITOLAK sampai owner mengonfirmasi dan confirmedAt diisi.
 // Setiap item DIVERIFIKASI terhadap snapshot: kalau data sumber tidak sesuai
@@ -9,7 +10,7 @@
 // ═══════════════════════════════════════════════════════════
 
 export const JOKI_DECISIONS = {
-  confirmedAt: null,
+  confirmedAt: "2026-12-14T15:31:00+07:00",
 
   // Bukti foto/catatan di JOKI_PROOF yang Record-nya TIDAK ADA di JOKI_ORDERS
   // maupun Archive_JokiOrders. Payroll lama tidak pernah menghitungnya (payroll

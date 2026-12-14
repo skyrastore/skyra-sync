@@ -35,7 +35,7 @@ test("skema 1501: RLS & hak akses, seed, constraint", { skip }, async () => {
   assert.deepEqual((await db.query(`select amount, unit from public.products where supplier_sku='joki-sky-1-month-cr-grey'`)).rows[0], { amount: 30, unit: "day" });
   assert.equal(await n(db, `select count(*)::int n from public.jsky_rates`), 22);
   assert.equal(await n(db, `select count(*)::int n from public.jsky_promo_rules where active`), 4);
-  assert.deepEqual(Object.fromEntries((await db.query(`select key, value from public.jsky_settings where key in ('reset_hour_wib','rate_mode','worker_pct','auto_cancel_hours','inrush_deadline_hour')`)).rows.map((r) => [r.key, r.value])), { reset_hour_wib: "14", rate_mode: "perservice", worker_pct: "70", auto_cancel_hours: "24", inrush_deadline_hour: "11" });
+  assert.deepEqual(Object.fromEntries((await db.query(`select key, value from public.jsky_settings where key in ('reset_hour_wib','rate_mode','worker_pct','auto_cancel_hours','inrush_deadline_hour')`)).rows.map((r) => [r.key, r.value])), { reset_hour_wib: "15", rate_mode: "perservice", worker_pct: "70", auto_cancel_hours: "24", inrush_deadline_hour: "11" });
   assert.equal(await n(db, `select count(*)::int n from public.jsky_settings where key ~* '(pin|token|secret|password)'`), 0);
   // game tidak diubah; migrasi bisa di-apply ulang (idempoten), seed tidak dobel
   assert.equal((await db.query(`select external_url from public.games where slug='joki-sky'`)).rows[0].external_url, "https://situs-lama.example");

@@ -240,8 +240,8 @@ test("gagal keras: header berubah, record dobel, worker/tipe tidak dikenal, wakt
   assert.throws(() => build(s8), /status "Mogok"/);
 });
 
-test("keputusan owner: usulan belum dikonfirmasi (commit ditolak skrip), isi tercatat", () => {
-  assert.equal(JOKI_DECISIONS.confirmedAt, null);
+test("keputusan owner: dikonfirmasi 14/12, isi tercatat", () => {
+  assert.ok(JOKI_DECISIONS.confirmedAt, "dikonfirmasi owner 14/12");
   assert.deepEqual(JOKI_DECISIONS.skipOrphanProofs, [
     { record: "JK-SKYR-080526-6I1W", rows: 1 },
     { record: "JK-TEST-140526-4A5Z", rows: 2 },
