@@ -173,6 +173,24 @@ export function makeGopayNotifyHandler(deps) {
     });
   }
 
+  // Catat SETIAP notif yang terbaca ke gopay_mutations (best-effort; gagal catat
+  // tidak boleh menghentikan konfirmasi). Panel: Lainnya › Mutasi GoPay.
+  async function logMutation(n, amount, result, extra = {}) {
+    try {
+      const { error } = await supabase.from("gopay_mutations").insert({
+        amount_idr: Number.isFinite(amount) ? amount : null,
+        result,
+        order_code: extra.order_code || null,
+        candidates: extra.candidates || null,
+        notif_title: String(n?.title || "").slice(0, 200),
+        notif_text: String(n?.text || "").slice(0, 500),
+      });
+      if (error) console.warn("[gopay] catat mutasi gagal:", error.message);
+    } catch (e) {
+      console.warn("[gopay] catat mutasi gagal:", e?.message || e);
+    }
+  }
+
   return async function handleGopayNotify(req, res) {
     if (!process.env.GOPAY_NOTIFY_SECRET) return respond(res, 503, { ok: false, matched: false, message: "disabled" });
     if (!keyOk(req)) {
@@ -198,6 +216,7 @@ export function makeGopayNotifyHandler(deps) {
       return respond(res, 200, { ok: true, matched: false, duplicate: true });
     }
     if (parsed.kind === "unparsed") {
+      await logMutation(n, null, "unparsed");
       await alert(`💰 Ada notif pembayaran QRIS GoPay tapi nominalnya tidak terbaca — cek manual.\n<i>${esc(n.title)} · ${esc(n.text)}</i>`);
       return respond(res, 200, { ok: true, matched: false, reason: parsed.reason });
     }
@@ -213,6 +232,7 @@ export function makeGopayNotifyHandler(deps) {
       .limit(5);
     if (error) {
       console.error("[gopay] lookup failed:", error.message);
+      await logMutation(n, amount, "lookup_failed");
       await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — sistem gagal mencari order, cek manual.`);
       return respond(res, 200, { ok: false, matched: false, message: "lookup failed" });
     }
@@ -232,6 +252,7 @@ export function makeGopayNotifyHandler(deps) {
           .limit(1);
         if (done && done.length) {
           console.log(`[gopay] ${amount} already confirmed (${done[0].order_code}), notif ignored`);
+          await logMutation(n, amount, "already", { order_code: done[0].order_code });
           return respond(res, 200, { ok: true, matched: false, already: done[0].order_code });
         }
         // Alert HANYA bila kemungkinan pembeli web salah nominal: ada order
@@ -240,12 +261,16 @@ export function makeGopayNotifyHandler(deps) {
         const near = await nearMissOrders(amount, since);
         if (near.length) {
           const list = near.slice(0, 3).map((o) => `<code>${esc(o.order_code)}</code> ${fmtIDR(o.total_idr)}`).join(", ");
+          await logMutation(n, amount, "near", { candidates: near.slice(0, 5).map((o) => ({ order_code: o.order_code, total_idr: Number(o.total_idr) })) });
           await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — tidak cocok persis, mungkin salah nominal (${list}). Cek manual.`);
           return respond(res, 200, { ok: true, matched: false, candidates: 0, near: near.length });
         }
-        console.log(`[gopay] ${amount} received, no web order matches (manual/WA payment?) — logged only`);
+        console.log(`[gopay] ${amount} received, no web order matches (manual/WA payment?)`);
+        await logMutation(n, amount, "unmatched");
+        await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — tidak cocok dengan order web mana pun (order WA/manual?). Cek di Lainnya › Mutasi GoPay.`);
         return respond(res, 200, { ok: true, matched: false, candidates: 0 });
       }
+      await logMutation(n, amount, "ambiguous", { candidates: candidates.map((o) => ({ order_code: o.order_code, total_idr: Number(o.total_idr), status: o.status })) });
       await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — ${candidates.length} order cocok (ambigu), cek manual.`);
       return respond(res, 200, { ok: true, matched: false, candidates: candidates.length });
     }
@@ -257,14 +282,17 @@ export function makeGopayNotifyHandler(deps) {
       const { data: fresh } = await supabase.from("orders").select("status").eq("id", order.id).maybeSingle();
       if (fresh && ["paid", "fulfilling", "done"].includes(fresh.status)) {
         console.log(`[gopay] ${order.order_code} already ${fresh.status} (race), no alert`);
+        await logMutation(n, amount, "already", { order_code: order.order_code });
         return respond(res, 200, { ok: true, matched: true, order_code: order.order_code, already: fresh.status });
       }
+      await logMutation(n, amount, "confirm_failed", { order_code: order.order_code });
       await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> cocok dengan <code>${esc(order.order_code)}</code> tapi gagal dikonfirmasi (${esc(result?.message || "error")}) — cek manual.`);
       return respond(res, 200, { ok: false, matched: true, order_code: order.order_code, message: result?.message });
     }
     const name = order.custom_data?.buyer_name || order.custom_data?.nickname || order.custom_data?.username || "";
     await alert(`✅ Auto-konfirmasi QRIS GoPay <b>${fmtIDR(amount)}</b> → <code>${esc(order.order_code)}</code>${name ? " " + esc(name) : ""}`);
     console.log(`[gopay] auto-confirmed ${order.order_code} (${amount})`);
+    await logMutation(n, amount, "matched", { order_code: order.order_code });
     return respond(res, 200, { ok: true, matched: true, order_code: order.order_code });
   };
 }
