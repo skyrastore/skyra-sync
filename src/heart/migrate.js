@@ -95,7 +95,8 @@ export function mapOrderStatus(status) {
   return s;
 }
 // Status antrean lama → heart_orders.queue_status
-const QUEUE_STATUS = { completed: "done", done: "done", running: "running", "waiting bot": "running", expired: "expired", cancelled: "cancelled" };
+// "Waiting" (InstantQueue/SpecialQueue): sudah dapat worker, belum mulai kirim → tetap antrean berjalan.
+const QUEUE_STATUS = { completed: "done", done: "done", running: "running", "waiting bot": "running", waiting: "running", queued: "running", pending: "running", paused: "paused", expired: "expired", cancelled: "cancelled" };
 export function mapQueueStatus(status, paused) {
   const s = QUEUE_STATUS[str(status).toLowerCase()];
   if (!s) throw new Error(`Status antrean lama tidak dikenal: "${status}"`);
