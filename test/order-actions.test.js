@@ -119,3 +119,26 @@ test("set_product_hidden menolak produk Heart (diatur dari menu Heart)", async (
   assert.match(r.message, /menu Heart/);
   assert.equal(db.tables.products.find((p) => p.id === PID).admin_hidden, false);
 });
+
+test("confirm_paid Sky Gift 'sudah berteman' → jadwal kirim diisi (pre-order ditahan trigger DB), bukan Butuh proses", async () => {
+  db.tables.orders.length = 0;
+  db.tables.orders.push({ id: ID, order_code: "SKY-T-GIFT01", status: "pending_payment", game_slug: "sky-via-gift", custom_data: { friend_preselected: true }, payment_method: "qris_gopay", scheduled_send_at: null, friend_added_at: null });
+  const r = await ORDER_ACTIONS.confirm_paid(ID, "", actor);
+  assert.equal(r.ok, true);
+  const o = db.tables.orders[0];
+  assert.ok(o.scheduled_send_at, "scheduled_send_at harus terisi");
+  assert.ok(o.friend_added_at, "friend_added_at harus terisi");
+  await new Promise((r) => setTimeout(r, 10));
+  if (releaseSheet) releaseSheet();
+  await _drainSideEffects();
+});
+
+test("confirm_paid Sky Gift tanpa preselect → jadwal tetap kosong (tunggu Friend Added)", async () => {
+  db.tables.orders.length = 0;
+  db.tables.orders.push({ id: ID, order_code: "SKY-T-GIFT02", status: "pending_payment", game_slug: "sky-via-gift", custom_data: {}, payment_method: "qris_gopay", scheduled_send_at: null, friend_added_at: null });
+  await ORDER_ACTIONS.confirm_paid(ID, "", actor);
+  assert.equal(db.tables.orders[0].scheduled_send_at, null);
+  await new Promise((r) => setTimeout(r, 10));
+  if (releaseSheet) releaseSheet();
+  await _drainSideEffects();
+});
