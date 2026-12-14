@@ -27,6 +27,7 @@ import { notifyAdmin } from "./telegram.js";
 import { handleWaInvoice } from "./wa-invoice.js";
 import { handleAdminAction } from "./admin-api.js";
 import { handleWorkerAction } from "./heart/api.js";
+import { handleJokiWorkerAction, handleJokiBuyer } from "./joki/api.js";
 import { makeGopayNotifyHandler } from "./gopay-notify.js";
 import { ORDER_ACTIONS } from "./order-actions.js";
 
@@ -546,6 +547,13 @@ async function handleRequest(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/worker/action") {
       return handleWorkerAction(req, res, { readBody, respond });
+    }
+    // Joki (Sky): panel worker Joki & aksi pembeli (HMAC path sendiri; 503 bila JOKI_ENABLED != true).
+    if (req.method === "POST" && url.pathname === "/worker/joki/action") {
+      return handleJokiWorkerAction(req, res, { readBody, respond });
+    }
+    if (req.method === "POST" && url.pathname === "/joki/buyer") {
+      return handleJokiBuyer(req, res, { readBody, respond });
     }
     if (req.method === "POST" && url.pathname === "/gopay/notify") {
       return handleGopayNotify(req, res);

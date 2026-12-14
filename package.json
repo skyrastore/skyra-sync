@@ -11,7 +11,8 @@
     "start": "node index.js",
     "sync:once": "node src/sync.js",
     "test": "node --test --experimental-test-module-mocks test/*.test.js",
-    "vapid-keys": "node scripts/vapid-keys.mjs"
+    "vapid-keys": "node scripts/vapid-keys.mjs",
+    "joki-cred-keys": "node scripts/joki-cred-keys.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",

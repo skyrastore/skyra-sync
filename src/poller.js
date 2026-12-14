@@ -6,6 +6,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { kickHeartRouter } from "./heart/hooks.js";
+import { kickJokiRouter } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { fulfillOrder, recheckUniPlayOrder } from "./fulfill.js";
 import { notifyNewOrder, notifyPaid, notifyFulfilled, notifyFailed, notifyAdmin } from "./telegram.js";
@@ -134,6 +135,11 @@ async function pollPaidOrders() {
         if (isHeart) {
           // Heart: dikerjakan worker lewat router Heart (idempoten), bukan fulfillOrder.
           await kickHeartRouter(fullOrder, "poller");
+          return;
+        }
+        if (isJoki) {
+          // Joki Sky: router Joki (idempoten; no-op bila JOKI_ENABLED != true / mode bayangan / order lama).
+          await kickJokiRouter(fullOrder, "poller");
           return;
         }
         if (isManual) {

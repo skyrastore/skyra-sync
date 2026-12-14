@@ -8,7 +8,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
-import { isJokiOrder, jokiConfirmBlocked, JOKI_ONLY_MSG } from "./joki/hooks.js";
+import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { pushPaidOnce } from "./admin-push.js";
 import { recordAlert, isPriceGuardReason } from "./admin-alerts.js";
@@ -993,6 +993,7 @@ async function handleCallback(cb) {
       await notifyPaid(order);
       await pushOrderToSheet(order); // insert ke ORDER WEB
       kickHeartRouter(order, "tg_confirm").catch(() => {});
+      kickJokiRouter(order, "tg_confirm").catch(() => {});
     } else {
       await answerCallback(cb.id, `Can't confirm (current: ${existing.status})`);
     }

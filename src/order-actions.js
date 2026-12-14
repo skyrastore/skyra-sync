@@ -16,7 +16,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
-import { isJokiOrder, jokiConfirmBlocked, JOKI_ONLY_MSG, JOKI_PRODUCT_MSG, JOKI_SUPPLIER } from "./joki/hooks.js";
+import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG, JOKI_PRODUCT_MSG, JOKI_SUPPLIER } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
@@ -177,6 +177,7 @@ async function confirmPaid(id, _extra, actor) {
   sideEffect(id, "notifyPaid", () => notifyPaid(order));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
   sideEffect(id, "heartRouter", () => kickHeartRouter(order, "confirm_paid"));
+  sideEffect(id, "jokiRouter", () => kickJokiRouter(order, "confirm_paid"));
   return ok("Ditandai sudah bayar", order);
 }
 
