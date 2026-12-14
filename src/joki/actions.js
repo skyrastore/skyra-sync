@@ -1770,7 +1770,7 @@ async function buyerRate(p, actor) {
   if (error) return error;
   if (!verified) return refuse("Please verify with the contact used for this order.", 403);
   const rating = parseInt(p.rating, 10);
-  if (!(rating >= 1 && rating <= 5)) return refuse("1-5.", 400);
+  if (!(rating >= 1 && rating <= 5)) return refuse("Pick 1 to 5 stars.", 400);
   if (j.queue_status !== "done") return refuse("Only completed orders can be rated.");
   if (j.rating != null) return refuse("Already rated.");
   const [feedback] = redactText(String(p.feedback || "").slice(0, 500));
