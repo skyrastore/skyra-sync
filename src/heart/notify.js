@@ -2,7 +2,7 @@
 // Notifikasi bot Heart LAMA (terpisah dari bot owner skyra-sync).
 // Token hanya dari env HEART_TG_TOKEN (tidak pernah ditulis di kode/log).
 // Grup owner Heart: HEART_TG_OWNER_CHAT_ID. Grup worker: heart_workers.tg_chat_id.
-// Addendum #2: kontak pembeli (WA wajib, email bila ada) ikut di notif worker.
+// Addendum #2: WA pembeli ikut di notif worker (tidak dimask). Email TIDAK dikirim (tahap 2 #7).
 // ═══════════════════════════════════════════════════════════
 
 import { heartShadow } from "./enabled.js";
@@ -90,7 +90,7 @@ function fmtTimeWib(d = new Date()) {
 }
 
 // Port notifyWorkerAssignedTelegram (NEW/REORDER/SPLIT/EVENT). Beda: kontak
-// TIDAK dimask (addendum #2) dan email ditampilkan bila ada.
+// TIDAK dimask (addendum #2). Email pembeli tidak dikirim ke grup worker (tahap 2 #7).
 export function buildAssignMessage({ order, heart, kind = "new", qtyOverride = null, prevCode = null }) {
   const title = kind === "split" ? "<b>SPLIT ORDER</b> 🔀" : heart.product_type === "event" ? "<b>🎉 EVENT ORDER</b>" : kind === "reorder" ? "<b>REORDER</b> 🔁" : "<b>NEW ORDER</b> 🎉";
   const lines = [title, ""];
@@ -98,7 +98,6 @@ export function buildAssignMessage({ order, heart, kind = "new", qtyOverride = n
   lines.push(`Order — <code>${esc(order.order_code)}</code>${heart.legacy_record_id ? ` (lama <code>${esc(heart.legacy_record_id)}</code>)` : ""}`);
   if (prevCode) lines.push(`Previous — <code>${esc(prevCode)}</code>`);
   lines.push(`WhatsApp — ${esc(order.phone || heart.contact || "-")}`);
-  if (order.email) lines.push(`Email — ${esc(order.email)}`);
   lines.push("");
   const qty = qtyOverride ?? heart.qty;
   if (heart.product_type === "event") {

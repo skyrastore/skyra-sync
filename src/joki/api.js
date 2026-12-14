@@ -18,6 +18,9 @@ import { jokiEnabled, jokiShadow, SHADOW_REFUSE_MSG } from "./enabled.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DISABLED = { ok: false, message: "Joki belum aktif" };
+// Pesan ke pembeli (/joki/buyer) wajib bahasa Inggris (storefront English-only).
+const BUYER_DISABLED = { ok: false, message: "This service isn't available right now. Please try again later." };
+const BUYER_SHADOW_MSG = "This action isn't available yet. Please contact admin on WhatsApp.";
 export const WORKER_PATH = "/worker/joki/action";
 export const BUYER_PATH = "/joki/buyer";
 
@@ -133,20 +136,20 @@ export async function handleJokiBuyer(req, res, { readBody, respond }) {
   const auth = verifyBridgeSignature(req, bodyStr, BUYER_PATH);
   if (!auth.ok) return respond(res, 401, { ok: false, message: "unauthorized" });
   if (!rememberRequestId(String(req.headers["request-id"] || ""))) return respond(res, 401, { ok: false, message: "unauthorized" });
-  if (!jokiEnabled()) return respond(res, 503, DISABLED);
+  if (!jokiEnabled()) return respond(res, 503, BUYER_DISABLED);
   let body;
   try {
     body = JSON.parse(bodyStr);
   } catch {
-    return respond(res, 400, { ok: false, message: "invalid JSON" });
+    return respond(res, 400, { ok: false, message: "Invalid request." });
   }
   const action = String(body?.action || "");
   const { JOKI_BUYER_ACTIONS, logJokiError } = await A();
   const fn = Object.prototype.hasOwnProperty.call(JOKI_BUYER_ACTIONS, action) ? JOKI_BUYER_ACTIONS[action] : null;
-  if (!fn) return respond(res, 400, { ok: false, message: "action tidak dikenal" });
-  if (jokiShadow() && !BUYER_READ_ACTIONS.has(action)) return respond(res, 403, { ok: false, message: SHADOW_REFUSE_MSG, shadow: true });
+  if (!fn) return respond(res, 400, { ok: false, message: "Invalid request." });
+  if (jokiShadow() && !BUYER_READ_ACTIONS.has(action)) return respond(res, 403, { ok: false, message: BUYER_SHADOW_MSG, shadow: true });
   const params = cleanParams(body?.params);
-  if (!UUID_RE.test(String(params.order_id || ""))) return respond(res, 400, { ok: false, message: "order_id tidak valid" });
+  if (!UUID_RE.test(String(params.order_id || ""))) return respond(res, 400, { ok: false, message: "Invalid order." });
   params.verified = body?.params?.verified === true;
   const actor = { user_id: UUID_RE.test(String(body?.actor?.user_id || "")) ? body.actor.user_id : null, label: "buyer" };
   try {
@@ -155,6 +158,6 @@ export async function handleJokiBuyer(req, res, { readBody, respond }) {
   } catch (e) {
     console.error(`[joki/buyer] ${action} error:`, e?.message || e);
     await logJokiError("buyer", action, params.order_id, e);
-    return respond(res, 500, { ok: false, message: "server error" });
+    return respond(res, 500, { ok: false, message: "Something went wrong on our side. Please try again in a moment." });
   }
 }

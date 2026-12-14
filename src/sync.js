@@ -106,12 +106,12 @@ async function syncCategory(categoryLabel, fetcher, category) {
         // number (for Token PLN) — the number is pure digits, so the
         // mobile keyboard should open as a numeric keypad.
         gameData.input_fields = [
-          { key: "user_id", label: "Nomor Tujuan", type: "tel", required: true, placeholder: "Masukkan nomor HP atau meter", inputmode: "numeric" },
+          { key: "user_id", label: "Phone / Meter Number", type: "tel", required: true, placeholder: "Enter phone or meter number", inputmode: "numeric" },
         ];
       } else {
         gameData.input_fields = [
-          { key: "user_id", label: "User ID", type: "text", required: true, placeholder: "Masukkan User ID" },
-          { key: "server_id", label: "Server ID (opsional)", type: "text", required: false },
+          { key: "user_id", label: "User ID", type: "text", required: true, placeholder: "Enter User ID" },
+          { key: "server_id", label: "Server ID (optional)", type: "text", required: false },
         ];
       }
     }

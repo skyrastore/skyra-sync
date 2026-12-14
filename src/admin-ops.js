@@ -166,8 +166,8 @@ export async function handleOps(action, params, actor, deps = {}) {
       const label = type === "percentage" ? `${value}%` : fmtIDR(value);
       const row = {
         code,
-        title: `Diskon ${label} Min ${fmtIDR(min)}`,
-        description: `Diskon ${label} untuk belanja min ${fmtIDR(min)}, berlaku ${days} hari.`,
+        title: `${label} Off · Min ${fmtIDR(min)}`,
+        description: `${label} off orders of ${fmtIDR(min)} or more. Valid for ${days} day${days === 1 ? "" : "s"}.`,
         discount_type: type,
         discount_value: value,
         min_purchase_idr: min,

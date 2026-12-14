@@ -437,8 +437,8 @@ export function buildInvoiceWaUrl(order) {
   const digits = waDigits(order.phone);
   if (!digits) return null;
   const msg =
-    `Halo kak! Order ${order.order_code} di Skyra Store selesai ✨\n` +
-    `Detail: ${SITE_URL}/order/${order.order_code}`;
+    `Hi! Your Skyra Store order ${order.order_code} is complete ✨\n` +
+    `Details: ${SITE_URL}/order/${order.order_code}`;
   const url = `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`;
   if (url.length > 240) return `https://wa.me/${digits}`;
   return url;
@@ -1846,8 +1846,8 @@ async function handleCommand(msg) {
     if (!code || !min || !pct) return await send(`❌ Usage: <code>/voucher_new CODE min_idr percent days</code>\nContoh: <code>/voucher_new WELCOME10 100000 10 30</code>`);
     const expires = new Date(Date.now() + days * 86400000).toISOString();
     const { error } = await supabase.from("vouchers").insert({
-      code, title: `Diskon ${pct}% Min ${fmtIDR(min)}`,
-      description: `Diskon ${pct}% untuk belanja min ${fmtIDR(min)}, berlaku ${days} hari.`,
+      code, title: `${pct}% Off · Min ${fmtIDR(min)}`,
+      description: `${pct}% off orders of ${fmtIDR(min)} or more. Valid for ${days} day${days === 1 ? "" : "s"}.`,
       discount_type: "percentage", discount_value: pct,
       min_purchase_idr: min, max_discount_idr: null, max_uses: null,
       per_user_limit: 1, is_public: true, is_active: true, expires_at: expires,
