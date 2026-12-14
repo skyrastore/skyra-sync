@@ -117,6 +117,10 @@ export async function fulfillOrder(orderId) {
       message: `Order status is '${order.status}', only 'paid' can be fulfilled`,
     };
   }
+  // Sudah pernah direfund → jangan pernah beli ke supplier lagi (callback replay / revive).
+  if (order.refunded_at) {
+    return { success: false, message: "Order already refunded — not fulfilling" };
+  }
 
   // Manual supplier: DON'T auto-transition to fulfilling. Keep status='paid'
   // so Telegram notifyPaid shows DONE/PROCESSING buttons for admin to action.

@@ -370,7 +370,6 @@ function fmtOrder(o) {
   if (o.game_slug === "sky-via-gift") {
     const bits = [];
     if (cd.gifter_usd_needed != null) bits.push(`USD $${Number(cd.gifter_usd_needed).toFixed(2)}`);
-    if (cd.gifter_rate_idr_at_pick != null) bits.push(`rate ${fmtIDR(cd.gifter_rate_idr_at_pick)}`);
     if (cd.gifter_sisa_usd_at_pick != null) bits.push(`sisa $${Number(cd.gifter_sisa_usd_at_pick).toFixed(2)}`);
     if (bits.length) internal.push(bits.join(" · "));
     if (cd.friend_preselected) internal.push("buyer pilih gifter sendiri (sudah berteman)");

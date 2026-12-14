@@ -11,6 +11,7 @@
 //   ops_supplier_saldo  /saldo        (baca)
 //   ops_gifters         /gifters_debug (baca; tanpa kolom rate/modal)
 //   ops_owner_report    menu Keuangan (KHUSUS OWNER, baca; modal/laba/saldo dari LPH)
+//   ops_expense_add     tambah baris PENGELUARAN di LPH (KHUSUS OWNER)
 //   ops_gopay_list      Mutasi GoPay: semua notif uang masuk (baca)
 //   ops_gopay_resolve   Mutasi GoPay: cocokkan ke order (konfirmasi bayar) / tandai beres
 // Dipanggil dari admin-api.js setelah HMAC bridge lolos. Setiap aksi tulis
@@ -21,7 +22,7 @@ import { supabase as defaultDb } from "./supabase.js";
 import { pullPricelist, fetchGifters } from "./sheet-sync.js";
 import { getSaldo } from "./uniplay.js";
 import { postBalanceUpdate } from "./nightly-balance.js";
-import { fetchOwnerReport, isOwner } from "./owner-report.js";
+import { fetchOwnerReport, isOwner, addExpense } from "./owner-report.js";
 
 // Produk/game Heart diatur dari menu Heart (pricelist & cutover), bukan dari toggle umum.
 export const HEART_GAME_SLUG = "heart-sky-service";
@@ -47,6 +48,7 @@ export const OPS_ACTIONS = [
   "ops_supplier_saldo",
   "ops_gifters",
   "ops_owner_report",
+  "ops_expense_add",
   "ops_gopay_list",
   "ops_gopay_resolve",
 ];
@@ -267,6 +269,15 @@ export async function handleOps(action, params, actor, deps = {}) {
       return ok("ok", { ...r.data, cached: !!r.cached });
     }
 
+    case "ops_expense_add": {
+      const owner = await (deps.isOwner || isOwner)(actor, { db });
+      if (!owner) return refuse("Input pengeluaran khusus owner.", 403);
+      const r = await (deps.addExpense || addExpense)(p);
+      if (!r.ok) return refuse(r.message, r.status || 400);
+      await audit(db, actor, "expense_add", null, r.data);
+      return ok(r.data.duplicate ? "Sudah tercatat sebelumnya" : `Pengeluaran Rp${r.data.amount.toLocaleString("id-ID")} tercatat`, r.data);
+    }
+
     case "ops_gopay_list": {
       const open = p.open === true;
       let q = db
@@ -290,28 +301,43 @@ export async function handleOps(action, params, actor, deps = {}) {
       if (!Number.isInteger(id) || id <= 0) return refuse("Mutasi tidak valid");
       const { data: m } = await db.from("gopay_mutations").select("id, amount_idr, result, resolved_at").eq("id", id).maybeSingle();
       if (!m) return refuse("Mutasi tidak ditemukan", 404);
-      if (m.resolved_at) return ok("Sudah ditandai beres", m);
+      if (m.resolved_at) return refuse("Mutasi ini sudah ditangani (mungkin oleh admin lain). Muat ulang daftar.", 409);
+      if (["matched", "already"].includes(m.result)) return refuse("Mutasi ini sudah otomatis cocok dengan order, tidak perlu dicocokkan lagi.", 409);
       const code = str(p.order_code, 40).toUpperCase();
       const note = str(p.note, 200) || null;
-      let resolvedCode = null;
+      const force = p.force === true;
+      let order = null;
       if (code) {
-        const { data: order } = await db.from("orders").select("id, order_code, status, total_idr").eq("order_code", code).maybeSingle();
-        if (!order) return refuse(`Order ${code} tidak ditemukan`, 404);
-        if (!["pending_payment", "expired", "paid", "fulfilling", "done"].includes(order.status)) return refuse(`Order ${code} berstatus ${order.status}, tidak bisa dicocokkan`);
-        if (["pending_payment", "expired"].includes(order.status)) {
-          const confirm = deps.confirmPaid || (await import("./order-actions.js")).ORDER_ACTIONS.confirm_paid;
-          const r = await confirm(order.id, {}, { ...actor, source: "gopay_mutation" });
-          if (!r?.ok) return refuse(`Gagal konfirmasi ${code}: ${r?.message || "error"}`, r?.status || 400);
+        const { data: o } = await db.from("orders").select("id, order_code, status, total_idr, payment_method").eq("order_code", code).maybeSingle();
+        if (!o) return refuse(`Order ${code} tidak ditemukan`, 404);
+        if (!["pending_payment", "expired", "paid", "fulfilling", "done"].includes(o.status)) return refuse(`Order ${code} berstatus ${o.status}, tidak bisa dicocokkan`);
+        if (["pending_payment", "expired"].includes(o.status) && !force) {
+          const diff = Math.abs(Number(m.amount_idr || 0) - Number(o.total_idr || 0));
+          if (diff >= 1000) {
+            return refuse(`Nominal mutasi Rp${Number(m.amount_idr || 0).toLocaleString("id-ID")} beda dengan total order Rp${Number(o.total_idr || 0).toLocaleString("id-ID")}. Centang "paksa" kalau memang benar.`, 409);
+          }
         }
-        resolvedCode = order.order_code;
+        order = o;
       }
-      const { error } = await db
+      // Klaim mutasi DULU (atomik): dua admin bersamaan → hanya satu yang lanjut.
+      const { data: claimed, error } = await db
         .from("gopay_mutations")
-        .update({ resolved_at: new Date().toISOString(), resolved_by: actor?.user_id || null, resolved_label: actor?.label || "panel", resolved_order_code: resolvedCode, resolved_note: note })
+        .update({ resolved_at: new Date().toISOString(), resolved_by: actor?.user_id || null, resolved_label: actor?.label || "panel", resolved_order_code: order?.order_code || null, resolved_note: note })
         .eq("id", id)
-        .is("resolved_at", null);
+        .is("resolved_at", null)
+        .select("id");
       if (error) return refuse(`Gagal menandai: ${error.message}`, 502);
-      await audit(db, actor, "gopay_resolve", { mutation_id: id, amount_idr: m.amount_idr, result: m.result }, { order_code: resolvedCode, note });
+      if (!claimed || claimed.length === 0) return refuse("Mutasi ini baru saja ditangani admin lain. Muat ulang daftar.", 409);
+      if (order && ["pending_payment", "expired"].includes(order.status)) {
+        const confirm = deps.confirmPaid || (await import("./order-actions.js")).ORDER_ACTIONS.confirm_paid;
+        const r = await confirm(order.id, {}, { ...actor, source: "gopay_mutation" });
+        if (!r?.ok) {
+          await db.from("gopay_mutations").update({ resolved_at: null, resolved_by: null, resolved_label: null, resolved_order_code: null, resolved_note: null }).eq("id", id);
+          return refuse(`Gagal konfirmasi ${order.order_code}: ${r?.message || "error"}`, r?.status || 400);
+        }
+      }
+      const resolvedCode = order?.order_code || null;
+      await audit(db, actor, "gopay_resolve", { mutation_id: id, amount_idr: m.amount_idr, result: m.result }, { order_code: resolvedCode, note, force });
       return ok(resolvedCode ? `Mutasi dicocokkan ke ${resolvedCode}` : "Mutasi ditandai beres");
     }
 

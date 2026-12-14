@@ -30,6 +30,8 @@ import { handleWorkerAction } from "./heart/api.js";
 import { handleJokiWorkerAction, handleJokiBuyer } from "./joki/api.js";
 import { makeGopayNotifyHandler } from "./gopay-notify.js";
 import { ORDER_ACTIONS } from "./order-actions.js";
+import { ipaymuTransition } from "./ipaymu-transition.js";
+import { reclaimVoucherOnRevive } from "./voucher-claims.js";
 
 const PORT = Number(process.env.HTTP_PORT || 3001);
 const BRIDGE_SECRET = process.env.GATEWAY_BRIDGE_SECRET || "";
@@ -212,7 +214,7 @@ async function handleIpaymuNotify(req, res) {
 
   const { data: order, error: fetchErr } = await supabase
     .from("orders")
-    .select("id, status, order_code, game_slug, custom_data, voucher_code, voucher_discount_idr, total_idr")
+    .select("id, status, order_code, game_slug, custom_data, voucher_code, voucher_discount_idr, total_idr, refunded_at, user_id")
     .eq("order_code", orderCode)
     .single();
 
@@ -244,8 +246,23 @@ async function handleIpaymuNotify(req, res) {
     return respond(res, 409, { error: "amount mismatch" });
   }
 
-  if (["done", "fulfilling"].includes(order.status) && newStatus === "paid") {
-    return respond(res, 200, { ok: true, info: "already fulfilled" });
+  // Mesin status (audit 14/12): callback boleh diulang/di-replay siapa pun yang tahu trx_id.
+  //  - paid hanya dari belum-bayar (pending_payment/expired/cancelled) DAN belum pernah direfund;
+  //  - status gagal/expired/cancel dari iPaymu hanya menimpa pending_payment (tidak menurunkan paid).
+  const decision = ipaymuTransition(order, newStatus);
+  if (!decision.apply) {
+    if (decision.alert) {
+      try {
+        await notifyAdmin(
+          `⚠️ <b>iPaymu: callback paid untuk order ${order.status}${order.refunded_at ? " (sudah refund)" : ""}</b>\n\n` +
+            `Order: <code>${orderCode}</code>\nTrx id: <code>${trxId}</code>\n\n` +
+            `Order TIDAK diubah. Kalau ini pembayaran baru yang asli, cek dashboard iPaymu lalu tangani manual.`,
+        );
+      } catch (e) {
+        console.warn("[ipaymu/notify] notifyAdmin failed:", e?.message || e);
+      }
+    }
+    return respond(res, 200, { ok: true, info: decision.info });
   }
 
   const updates = {
@@ -264,11 +281,19 @@ async function handleIpaymuNotify(req, res) {
     }
   }
 
-  const { error: updErr } = await supabase.from("orders").update(updates).eq("id", order.id);
+  const { data: updRows, error: updErr } = await supabase
+    .from("orders")
+    .update(updates)
+    .eq("id", order.id)
+    .eq("status", order.status)
+    .is("refunded_at", null)
+    .select("id");
   if (updErr) {
     console.error("[ipaymu/notify] update failed:", updErr);
     return respond(res, 500, { error: "update failed" });
   }
+  // Status berubah di tengah jalan (poller/admin/notify paralel) → jangan efek samping dobel.
+  if (!updRows || updRows.length === 0) return respond(res, 200, { ok: true, info: "raced" });
 
   // Bump vouchers.used_count on paid transition (fixes
   // skyrastore/skyra-marketplace#13). Idempotent via the
@@ -282,6 +307,9 @@ async function handleIpaymuNotify(req, res) {
   // "cancelled" too: an admin cancel doesn't stop the buyer paying the
   // still-open iPaymu link, and that payment revives the order.
   const wasUnpaid = ["pending_payment", "expired", "cancelled"].includes(order.status);
+  if (newStatus === "paid" && (order.status === "expired" || order.status === "cancelled")) {
+    try { await reclaimVoucherOnRevive(order); } catch (e) { console.warn("[ipaymu/notify] reclaim voucher:", e?.message || e); }
+  }
   if (newStatus === "paid" && wasUnpaid && order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
     const { error: rpcErr } = await supabase.rpc("increment_voucher_usage", {
       p_code: order.voucher_code,
