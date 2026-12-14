@@ -66,7 +66,15 @@ export async function deleteHeartMessage(chatId, messageId) {
   await call("deleteMessage", { chat_id: chatId, message_id: messageId });
 }
 
-export function notifyHeartOwner(html) {
+// Peringatan owner Heart juga masuk admin panel (Lainnya › Peringatan + notif HP),
+// karena owner tidak memakai Telegram lagi. Telegram grup owner tetap dikirim kalau diisi.
+export async function notifyHeartOwner(html) {
+  try {
+    const { recordAlert } = await import("../admin-alerts.js");
+    await recordAlert(html, { kind: "heart", level: "important" });
+  } catch (e) {
+    console.warn("[heart] catat peringatan panel gagal:", e?.message || e);
+  }
   return sendHeart(process.env.HEART_TG_OWNER_CHAT_ID || "", html);
 }
 
