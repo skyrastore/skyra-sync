@@ -10,6 +10,7 @@
 //   ops_balance_update  balasan saldo real 22:00 (/saldocek)
 //   ops_supplier_saldo  /saldo        (baca)
 //   ops_gifters         /gifters_debug (baca; tanpa kolom rate/modal)
+//   ops_owner_report    menu Keuangan (KHUSUS OWNER, baca; modal/laba/saldo dari LPH)
 // Dipanggil dari admin-api.js setelah HMAC bridge lolos. Setiap aksi tulis
 // dicatat di admin_audit_log (order_id null).
 // ═══════════════════════════════════════════════════════════
@@ -18,6 +19,7 @@ import { supabase as defaultDb } from "./supabase.js";
 import { pullPricelist, fetchGifters } from "./sheet-sync.js";
 import { getSaldo } from "./uniplay.js";
 import { postBalanceUpdate } from "./nightly-balance.js";
+import { fetchOwnerReport, isOwner } from "./owner-report.js";
 
 // Produk/game Heart diatur dari menu Heart (pricelist & cutover), bukan dari toggle umum.
 export const HEART_GAME_SLUG = "heart-sky-service";
@@ -39,6 +41,7 @@ export const OPS_ACTIONS = [
   "ops_balance_update",
   "ops_supplier_saldo",
   "ops_gifters",
+  "ops_owner_report",
 ];
 
 async function audit(db, actor, action, before, after) {
@@ -244,6 +247,15 @@ export async function handleOps(action, params, actor, deps = {}) {
       const r = await (deps.fetchGifters || fetchGifters)();
       if (!r) return refuse("Gagal ambil data gifter dari Sheet", 502);
       return ok("ok", { fetched_at: r.fetched_at || null, gifters: (r.gifters || []).map(safeGifterRow) });
+    }
+
+    case "ops_owner_report": {
+      // Modal/laba hanya untuk owner: dicek ulang di sini walau web sudah menyaring.
+      const owner = await (deps.isOwner || isOwner)(actor, { db });
+      if (!owner) return refuse("Menu Keuangan khusus owner.", 403);
+      const r = await (deps.fetchOwnerReport || fetchOwnerReport)({ fresh: p.fresh === true });
+      if (!r.ok) return refuse(r.message, 502);
+      return ok("ok", { ...r.data, cached: !!r.cached });
     }
 
     default:
