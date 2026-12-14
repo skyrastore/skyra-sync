@@ -405,6 +405,8 @@ async function recordDelivery({ h, worker, amount, actor, source, requireBefore 
     const pd = L.pausedDays(logs, start, new Date());
     ({ rate, late } = L.effectiveRate({ productType: h.product_type, rate, deliveredAt: new Date(), startedAt: start, deadlineDays: deadlineDaysFor(st, h.product_type), paused: pd, penaltyPer100: st.penalty }));
   }
+  // Order lama bertipe Migrated: kiriman tidak dibayar (sama sistem lama & payrollMonthly).
+  rate = L.deliveryRateFor(h, rate);
   const args = {
     p_order: h.order_id,
     p_worker: worker.id,
@@ -766,6 +768,10 @@ async function workerHistory(worker, p) {
   const { data, error } = await q;
   if (error) return refuse(`Gagal memuat: ${String(error.message).slice(0, 120)}`, 500);
   const meta = await orderMeta((data || []).map((d) => d.order_id));
+  // Upah = aturan payroll (order Migrated tidak dibayar, kumulatif ≤ qty), bukan wage_idr mentah.
+  const eff = new Map();
+  const ordIds = [...new Set((data || []).map((d) => d.order_id))];
+  if (ordIds.length) for (const r of L.applyPayrollRules(await payrollDeliveryRows(worker.id, ordIds))) eff.set(r.id, r.wage_eff);
   const rows = (data || []).map((d) => ({
     id: d.id,
     order_id: d.order_id,
@@ -776,7 +782,7 @@ async function workerHistory(worker, p) {
     status: d.status,
     product_type: d.product_type,
     late: d.late,
-    wage_idr: Math.round(Number(d.wage_idr) || 0),
+    wage_idr: Math.round(eff.has(d.id) ? eff.get(d.id) : Number(d.wage_idr) || 0),
     reason: d.reason || null,
   }));
   return ok("history", { rows, next_before: rows.length === limit ? rows[rows.length - 1].id : null });
@@ -794,22 +800,20 @@ async function workerRatings(worker) {
 // Rincian upah satu bulan: kiriman (per order) + bonus/potongan/pembayaran. Tanpa harga jual.
 async function workerPayrollDetail(worker, p) {
   const month = /^\d{4}-\d{2}$/.test(String(p.month || "")) ? String(p.month) : L.monthKeyWib(new Date());
-  const [y, m] = month.split("-").map(Number);
-  // Batas bulan WIB → UTC.
-  const from = new Date(Date.UTC(y, m - 1, 1) - L.WIB_OFFSET_MS).toISOString();
-  const to = new Date(Date.UTC(y, m, 1) - L.WIB_OFFSET_MS).toISOString();
-  const months = await computePayroll(worker.id);
+  // Satu set baris untuk ringkasan DAN rincian → angka per order = angka payrollMonthly
+  // (order Migrated dilewati, kumulatif ≤ qty dipotong).
+  const allRows = await payrollDeliveryRows(worker.id);
+  const adjAll = await pageAll(() => supabase.from("heart_payroll_adjustments").select("month, kind, amount_idr").eq("worker_id", worker.id));
+  const months = L.payrollMonthly(allRows, adjAll);
   const summary = months.find((x) => x.monthKey === month) || null;
-  const dels = await pageAll(() =>
-    supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, status, product_type, late, wage_idr, source").eq("worker_id", worker.id).gte("delivered_at", from).lt("delivered_at", to).order("delivered_at"),
-  );
+  const dels = L.applyPayrollRules(allRows).filter((d) => d.counted && L.monthKeyWib(d.delivered_at) === month);
   const meta = await orderMeta(dels.map((d) => d.order_id));
   const byOrder = {};
   for (const d of dels) {
     const k = d.order_id;
     const r = (byOrder[k] ||= { order_code: meta[k]?.order_code || String(k).slice(0, 8).toUpperCase(), product_type: d.product_type, hearts: 0, wage_idr: 0, late: 0, count: 0 });
     r.hearts += Number(d.amount) || 0;
-    r.wage_idr += Number(d.wage_idr) || 0;
+    r.wage_idr += Number(d.wage_eff) || 0;
     if (d.late) r.late += 1;
     r.count += 1;
   }
@@ -956,8 +960,9 @@ async function reassign(p, actor, { split = false } = {}) {
 // masih "paid"/"fulfilling" → ubah dulu ke "failed" (pola Joki), kembalikan bila refund gagal
 // dan uang belum pindah (refund_order atomik → refunded_at terisi = sudah sukses).
 export async function refundHeartOrder(orderId, mode, actor) {
-  const { data: o } = await supabase.from("orders").select("id, status, refunded_at").eq("id", orderId).maybeSingle();
+  const { data: o } = await supabase.from("orders").select("id, status, refunded_at, payment_method").eq("id", orderId).maybeSingle();
   if (!o) return { ok: false, message: "Order tidak ditemukan" };
+  if (L.isInternationalPayment(o)) return { ok: false, message: "Order PayPal/Wise tidak bisa di-refund" };
   const prev = o.status;
   let flipped = false;
   if (["paid", "fulfilling"].includes(prev)) {
@@ -985,6 +990,10 @@ async function refundFull(p, actor) {
   if (!h) return refuse("Order tidak ditemukan", 404);
   const g = L.canFullRefund(h);
   if (!g.ok) return refuse(g.reason);
+  // PayPal/Wise (termasuk legacy_paypal/legacy_wise hasil migrasi) tidak bisa direfund —
+  // cek sebelum antrean dibatalkan (refund_order RPC juga menolak).
+  const { data: payOrd } = await supabase.from("orders").select("payment_method").eq("id", h.order_id).maybeSingle();
+  if (L.isInternationalPayment(payOrd)) return refuse("Order PayPal/Wise tidak bisa di-refund");
   const mode = String(p.mode || "");
   if (!["wallet", "manual"].includes(mode)) return refuse("Mode refund tidak valid", 400);
   const { data: upd } = await supabase
@@ -1011,15 +1020,28 @@ async function refundFull(p, actor) {
 // tersimpan di complaint/refund_heart/refund_idr sebagai riwayat read-only.
 
 // ═══ PAYROLL ═══════════════════════════════════════════════
-export async function computePayroll(workerId) {
-  const dels = await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).order("delivered_at"));
+// Baris kiriman worker + qty/source order (input applyPayrollRules / payrollMonthly).
+async function payrollDeliveryRows(workerId, orderIds = null) {
+  const dels = [];
+  if (orderIds) {
+    for (let i = 0; i < orderIds.length; i += 200) {
+      const chunk = orderIds.slice(i, i + 200);
+      dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).in("order_id", chunk).order("delivered_at"))));
+    }
+  } else {
+    dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).order("delivered_at"))));
+  }
   const ids = [...new Set(dels.map((d) => d.order_id))];
   const meta = {};
   for (let i = 0; i < ids.length; i += 200) {
     const { data } = await supabase.from("heart_orders").select("order_id, qty, source").in("order_id", ids.slice(i, i + 200));
     for (const h of data || []) meta[h.order_id] = h;
   }
-  const rows = dels.map((d) => ({ ...d, order_qty: meta[d.order_id]?.qty ?? null, order_source: meta[d.order_id]?.source }));
+  return dels.map((d) => ({ ...d, order_qty: meta[d.order_id]?.qty ?? null, order_source: meta[d.order_id]?.source }));
+}
+
+export async function computePayroll(workerId) {
+  const rows = await payrollDeliveryRows(workerId);
   const adj = await pageAll(() => supabase.from("heart_payroll_adjustments").select("month, kind, amount_idr").eq("worker_id", workerId));
   return L.payrollMonthly(rows, adj);
 }
@@ -1241,7 +1263,10 @@ async function resignFinalize(p, actor) {
   if (!w) return refuse("Worker tidak ditemukan", 404);
   if (w.status !== "resigning") return refuse("Mulai resign dulu.");
   const months = await computePayroll(w.id);
-  const balances = months.filter((m) => m.balance > 0).map((m) => ({ month: `${m.monthKey}-01`, balance: m.balance }));
+  // Saldo minus (potongan koreksi yang dibawa ke bulan berjalan, kelebihan bayar) menutup
+  // saldo positif dulu — tidak dibuang diam-diam (QC keuangan 14/12/2026).
+  const settle = L.resignSettlement(months);
+  const balances = settle.balances;
   const paidSeen = months.reduce((s, m) => s + m.paid, 0);
   // Atomik di DB: kunci worker, resigning→resigned dulu, cek tanpa order aktif & payroll
   // tidak berubah, lalu payment akhir + cabut role/whitelist. Klik kedua → bad_status.
@@ -1256,8 +1281,12 @@ async function resignFinalize(p, actor) {
     const msg = { bad_status: `Status ${data?.status || "?"} — sudah difinalisasi?`, active_orders: `Masih ada ${data?.count} order aktif — pindahkan dulu.`, stale: "Payroll berubah, muat ulang." }[data?.code];
     return refuse(msg || "Ditolak");
   }
-  await audit(actor, "heart_admin", "heart_resign_finalize", null, { worker: w.name, status: "resigning" }, { status: "resigned", final_payment: data.final_payment });
-  return ok(`${w.name} resigned. Pembayaran akhir Rp${Number(data.final_payment).toLocaleString("id-ID")}.`, { final_payment: data.final_payment });
+  await audit(actor, "heart_admin", "heart_resign_finalize", null, { worker: w.name, status: "resigning" }, { status: "resigned", final_payment: data.final_payment, negative_months: settle.negative_months, uncovered: settle.uncovered });
+  const minus = settle.negative_months.length
+    ? ` Saldo minus ${settle.negative_months.map((x) => `${x.month} Rp${x.balance.toLocaleString("id-ID")}`).join(", ")} sudah dipotong.` +
+      (settle.uncovered > 0 ? ` Sisa minus Rp${settle.uncovered.toLocaleString("id-ID")} tidak tertutup (worker kelebihan bayar).` : "")
+    : "";
+  return ok(`${w.name} resigned. Pembayaran akhir Rp${Number(data.final_payment).toLocaleString("id-ID")}.${minus}`, { final_payment: data.final_payment, negative_months: settle.negative_months, uncovered: settle.uncovered });
 }
 
 async function adminSetWorkStatus(p, actor) {
@@ -1297,6 +1326,10 @@ async function cancelOrder(p, actor) {
   // Sudah dibayar → cancel = refund penuh; hanya bila belum diproses sama sekali (ADDENDUM #11).
   const g = L.canFullRefund(h);
   if (!g.ok) return refuse(g.reason);
+  // PayPal/Wise (termasuk legacy_paypal/legacy_wise hasil migrasi) tidak bisa direfund —
+  // cek sebelum antrean dibatalkan (refund_order RPC juga menolak).
+  const { data: payOrd } = await supabase.from("orders").select("payment_method").eq("id", h.order_id).maybeSingle();
+  if (L.isInternationalPayment(payOrd)) return refuse("Order PayPal/Wise tidak bisa di-refund");
   const mode = String(p.mode || "");
   if (!["wallet", "manual"].includes(mode)) return refuse("Pilih mode refund (wallet/manual).", 400);
   const { data: upd } = await supabase
@@ -1559,6 +1592,7 @@ async function bulkSetReceived(p, actor) {
       const pd = L.pausedDays(logs, start, new Date());
       ({ rate, late } = L.effectiveRate({ productType: h.product_type, rate, deliveredAt: new Date(), startedAt: start, deadlineDays: deadlineDaysFor(st, h.product_type), paused: pd, penaltyPer100: st.penalty }));
     }
+    rate = L.deliveryRateFor(h, rate);
     const { data, error } = await supabase.rpc("heart_set_received", {
       p_order: id, p_worker: w.id, p_received: it.received, p_rate: rate, p_late: late,
       p_sky_day: skyDay, p_by: isUuid(actor?.user_id) ? actor.user_id : null, p_dry_run: dry,
