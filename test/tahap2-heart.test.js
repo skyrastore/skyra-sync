@@ -192,10 +192,11 @@ test("#3 adjust_delivery worker: ≤7 hari, order masih dipegang & belum selesai
   await db.query("update public.heart_orders set worker_id=$2 where order_id=$1", [o, W2]);
   const moved = await A.HEART_WORKER_ACTIONS.adjust_delivery(w, { delivery_id: id, actual: 30 }, actor);
   assert.match(moved.message, /tidak kamu pegang — minta admin/);
-  // order selesai → minta admin
-  await db.query("update public.heart_orders set worker_id=$2, queue_status='done' where order_id=$1", [o, W1]);
-  const done = await A.HEART_WORKER_ACTIONS.adjust_delivery(w, { delivery_id: id, actual: 30 }, actor);
-  assert.match(done.message, /selesai — minta admin/);
+  // order dibatalkan → minta admin (order selesai TETAP boleh dikoreksi worker, lihat pure guard)
+  await db.query("update public.heart_orders set worker_id=$2, queue_status='cancelled' where order_id=$1", [o, W1]);
+  const canc = await A.HEART_WORKER_ACTIONS.adjust_delivery(w, { delivery_id: id, actual: 30 }, actor);
+  assert.match(canc.message, /dibatalkan — minta admin/);
+  await db.query("update public.heart_orders set queue_status='done' where order_id=$1", [o]);
   // admin tanpa batas tsb.
   const adm = await A.HEART_ADMIN_ACTIONS.heart_adjust_delivery({ delivery_id: id, actual: 30 }, { user_id: U(300), label: "admin" });
   assert.equal(adm.ok, true);
@@ -203,6 +204,8 @@ test("#3 adjust_delivery worker: ≤7 hari, order masih dipegang & belum selesai
   const now = new Date("2026-12-14T00:00:00Z");
   assert.equal(A.workerAdjustGuard({ worker_id: W1, delivered_at: "2026-12-07T01:00:00Z" }, { worker_id: W1, queue_status: "running" }, { id: W1 }, now).ok, true);
   assert.equal(A.workerAdjustGuard({ worker_id: W1, delivered_at: "2026-12-06T23:00:00Z" }, { worker_id: W1, queue_status: "running" }, { id: W1 }, now).ok, false);
+  assert.equal(A.workerAdjustGuard({ worker_id: W1, delivered_at: "2026-12-10T01:00:00Z" }, { worker_id: W1, queue_status: "done" }, { id: W1 }, now).ok, true);
+  assert.equal(A.workerAdjustGuard({ worker_id: W1, delivered_at: "2026-12-10T01:00:00Z" }, { worker_id: W1, queue_status: "cancelled" }, { id: W1 }, now).ok, false);
 });
 
 // ═══ #4 catatan worker ══════════════════════════════════════

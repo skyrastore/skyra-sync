@@ -1620,8 +1620,9 @@ export async function gcOrphanProofs({ limit = 500 } = {}) {
   if (!names.length) return ok("0 file yatim", { removed: 0 });
   // Cek ulang (bila ada commit di sela RPC dan hapus): path yang kini punya baris aktif dilewati.
   const live = new Set();
-  for (let i = 0; i < names.length; i += 200) {
-    const { data: rows } = await sb().from("jsky_proofs").select("storage_path").in("storage_path", names.slice(i, i + 200)).is("deleted_at", null);
+  for (let i = 0; i < names.length; i += 50) {
+    const { data: rows, error: le } = await sb().from("jsky_proofs").select("storage_path").in("storage_path", names.slice(i, i + 50)).is("deleted_at", null);
+    if (le) throw new Error(`cek ulang orphans: ${le.message}`); // jangan hapus tanpa pengaman
     for (const r of rows || []) live.add(r.storage_path);
   }
   const gone = names.filter((n) => !live.has(n));

@@ -630,7 +630,7 @@ async function setWorkStatus(worker, p, actor, source) {
 }
 
 // Worker hanya boleh mengoreksi kirimannya sendiri yang ≤ 7 hari, pada order yang masih
-// ia pegang dan belum selesai. Di luar itu → admin (heart_adjust_delivery tanpa batas ini).
+// ia pegang (termasuk yang sudah selesai) dan tidak dibatalkan. Di luar itu → admin (heart_adjust_delivery tanpa batas ini).
 export const WORKER_ADJUST_MAX_DAYS = 7;
 export function workerAdjustGuard(d, h, worker, now = new Date()) {
   if (!d || d.worker_id !== worker.id) return { ok: false, status: 403, message: "Bukan milikmu." };
@@ -639,7 +639,9 @@ export function workerAdjustGuard(d, h, worker, now = new Date()) {
     return { ok: false, status: 409, message: `Kiriman lebih dari ${WORKER_ADJUST_MAX_DAYS} hari — minta admin untuk mengoreksi.` };
   }
   if (!h || h.worker_id !== worker.id) return { ok: false, status: 409, message: "Order ini sudah tidak kamu pegang — minta admin untuk mengoreksi." };
-  if (["done", "cancelled"].includes(h.queue_status)) return { ok: false, status: 409, message: `Order sudah ${h.queue_status === "done" ? "selesai" : "dibatalkan"} — minta admin untuk mengoreksi.` };
+  // Order "done" BOLEH dikoreksi (kasus utama: kiriman terakhir menutup order lalu pembeli lapor
+  // kurang → RPC membuka lagi order). Hanya order dibatalkan yang wajib lewat admin.
+  if (h.queue_status === "cancelled") return { ok: false, status: 409, message: "Order sudah dibatalkan — minta admin untuk mengoreksi." };
   return { ok: true };
 }
 
@@ -747,7 +749,7 @@ async function workerOrderDetail(worker, p) {
   for (const d of dels || []) if (d.adjusts_id) adj[d.adjusts_id] = (adj[d.adjusts_id] || 0) + Number(d.amount);
   const deliveries = (dels || []).map((d) => {
     const effective = d.status === "sent" ? Number(d.amount) + (adj[d.id] || 0) : null;
-    return { ...d, effective, adjustable: d.status === "sent" && effective > 0 };
+    return { ...d, effective, adjustable: d.status === "sent" && effective > 0 && workerAdjustGuard(d.worker_id ? d : { ...d, worker_id: worker.id }, h, worker).ok };
   });
   return ok("detail", { order: L.workerOrderView(h, meta[h.order_id], new Date(), st.resetHour), deliveries });
 }
