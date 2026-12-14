@@ -147,7 +147,9 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
       const { status = 409, ...rest } = legacy;
       return respond(res, status, rest);
     }
-    const result = await fn(id, extra, actor);
+    // expect = nilai lama yang dilihat admin (guard lost update antar admin, mis. change_gifter).
+    const expect = body?.expect == null ? null : String(body.expect).slice(0, 80);
+    const result = await fn(id, extra, actor, { expect });
     const { status = 200, ...rest } = result || {};
     console.log(`[admin/action] ${action} ${id} by ${actor.label || "?"} → ${status} ${rest.message || ""}`);
     return respond(res, status, rest);

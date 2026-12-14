@@ -331,6 +331,19 @@ async function markFailed(id, _extra, actor) {
   return ok("Ditandai FAILED", order);
 }
 
+// Guard lost update untuk aksi yang menulis ulang SELURUH custom_data dari snapshot `cur`:
+// update hanya lolos bila kunci yang dikelola panel (gifter, tanda joki add-on) masih sama
+// dengan yang dibaca. Admin lain mengubah di antaranya → 0 baris → "muat ulang".
+function guardCustom(q, cur) {
+  const cd = cur?.custom_data || {};
+  for (const k of ["gifter_code", "addon_joki_at"]) {
+    const v = cd[k];
+    q = v == null ? q.is(`custom_data->>${k}`, null) : q.eq(`custom_data->>${k}`, typeof v === "string" ? v : JSON.stringify(v));
+  }
+  return q;
+}
+const STALE_MSG = "Data order baru saja diubah admin lain — muat ulang dulu.";
+
 async function gifterByName(name) {
   const res = await fetchGifters();
   return res?.gifters?.find((g) => g.name === name) || null;
@@ -348,14 +361,18 @@ async function assignGifter(id, extra, actor) {
   if (!["paid", "fulfilling"].includes(cur.status)) return refuse(`Status ${cur.status}, gifter hanya untuk order dibayar`);
   if (!(await gifterByName(name))) return refuse("Gifter tidak ditemukan di sheet");
   const newCustom = { ...(cur.custom_data || {}), gifter_code: name, needs_admin_pick: false };
-  const { data: order } = await supabase
-    .from("orders")
-    .update({ custom_data: newCustom })
-    .eq("id", id)
-    .in("status", ["paid", "fulfilling"])
+  const { data: order } = await guardCustom(
+    supabase.from("orders").update({ custom_data: newCustom }).eq("id", id).in("status", ["paid", "fulfilling"]),
+    cur,
+  )
     .select()
-    .single();
-  if (!order) return refuse("Gagal menyimpan gifter (status berubah?)");
+    .maybeSingle();
+  if (!order) {
+    const fresh = (await load(id)) || cur;
+    if (fresh.custom_data?.gifter_code === name) return ok(`Sudah gifter ${name}`, fresh);
+    if (fresh.custom_data?.gifter_code) return refuse(`Gifter sudah dipilih admin lain (${fresh.custom_data.gifter_code}) — muat ulang.`, 409);
+    return refuse("Gagal menyimpan gifter (status berubah?)");
+  }
   await audit(actor, "assign_gifter", id, snap(cur), snap(order));
   sideEffect(id, "notifyPaid", () => notifyPaid(order));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
@@ -363,7 +380,7 @@ async function assignGifter(id, extra, actor) {
 }
 
 // ── change_gifter (Telegram: change_gifter_do) ──
-async function changeGifter(id, extra, actor) {
+async function changeGifter(id, extra, actor, opts = {}) {
   const name = String(extra || "").trim();
   if (!name) return refuse("Gifter kosong", 400);
   const cur = await load(id);
@@ -372,6 +389,10 @@ async function changeGifter(id, extra, actor) {
   const oldGifter = cur.custom_data?.gifter_code || null;
   if (!oldGifter) return refuse("Belum ada gifter, pakai Pilih gifter");
   if (name === oldGifter) return ok(`Sudah gifter ${name}`, cur);
+  // Panel mengirim gifter yang dilihat admin; sudah diganti admin lain → jangan timpa.
+  if (opts.expect != null && opts.expect !== "" && opts.expect !== oldGifter) {
+    return refuse(`Gifter sudah diganti admin lain (sekarang ${oldGifter}) — muat ulang.`, 409);
+  }
   const picked = await gifterByName(name);
   if (!picked) return refuse("Gifter tidak ditemukan di sheet");
   const nowIso = new Date().toISOString();
@@ -383,14 +404,17 @@ async function changeGifter(id, extra, actor) {
     gifter_changed_from: oldGifter,
     gifter_changed_at: nowIso,
   };
-  const { data: order } = await supabase
-    .from("orders")
-    .update({ custom_data: newCustom, friend_added_at: null, scheduled_send_at: null })
-    .eq("id", id)
-    .in("status", ["paid", "fulfilling"])
+  const { data: order } = await guardCustom(
+    supabase.from("orders").update({ custom_data: newCustom, friend_added_at: null, scheduled_send_at: null }).eq("id", id).in("status", ["paid", "fulfilling"]),
+    cur,
+  )
     .select()
-    .single();
-  if (!order) return refuse(`Gagal (status: ${cur.status})`);
+    .maybeSingle();
+  if (!order) {
+    const fresh = (await load(id)) || cur;
+    if (!["paid", "fulfilling"].includes(fresh.status)) return refuse(`Gagal (status: ${fresh.status})`);
+    return refuse(STALE_MSG, 409);
+  }
   await audit(actor, "change_gifter", id, snap(cur), snap(order));
   if (!isManualOrder(order)) sideEffect(id, "notifyAdmin", () => notifyAdmin(
       `🔁 <b>GIFTER DIGANTI</b> (panel)\n\n<code>${order.order_code}</code>\n` +
@@ -448,8 +472,14 @@ async function addonJoki(id, extra, actor) {
     if (!cd.addon_joki_at) return ok("Belum ditandai", cur);
     delete cd.addon_joki_at;
   }
-  const { data: order, error } = await supabase.from("orders").update({ custom_data: cd }).eq("id", id).select().single();
-  if (error || !order) return refuse("Gagal menyimpan");
+  const { data: order, error } = await guardCustom(supabase.from("orders").update({ custom_data: cd }).eq("id", id), cur).select().maybeSingle();
+  if (error) return refuse("Gagal menyimpan");
+  if (!order) {
+    const fresh = (await load(id)) || cur;
+    const isOn = !!fresh.custom_data?.addon_joki_at;
+    if (isOn === (want === "on")) return ok(want === "on" ? "Sudah ditandai order joki" : "Belum ditandai", fresh);
+    return refuse(STALE_MSG, 409);
+  }
   await audit(actor, "addon_joki", id, snap(cur), snap(order));
   return ok(want === "on" ? "Ditandai sudah order joki" : "Tanda joki dibatalkan", order);
 }

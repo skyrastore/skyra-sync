@@ -86,6 +86,12 @@ export async function findUserByEmail(db, email) {
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Angka bulat dari input panel; teks/desimal/kosong → NaN (bukan diam-diam 0).
+const intOf = (v) => {
+  const t = String(v ?? "").trim();
+  return /^-?\d+$/.test(t) ? Number(t) : NaN;
+};
+export const VOUCHER_PCT_MAX_ADMIN = 50;
 const str = (v, max = 120) => String(v ?? "").trim().slice(0, max);
 
 // Kolom gifter yang boleh tampil di panel (tanpa rate/modal/biaya).
@@ -130,25 +136,43 @@ export async function handleOps(action, params, actor, deps = {}) {
     }
 
     case "ops_voucher_create": {
-      // Sama persis dengan /voucher_new CODE min_idr percent days.
+      // /voucher_new CODE min_idr percent days (+ jenis potongan tetap & batas pemakaian).
       const code = str(p.code, 40).toUpperCase();
-      const min = parseInt(String(p.min ?? "0"), 10);
-      const pct = parseInt(String(p.pct ?? "0"), 10);
-      const days = parseInt(String(p.days ?? "30"), 10) || 30;
+      const type = p.type === "fixed" ? "fixed" : "percentage";
+      const min = intOf(p.min ?? "0");
+      const days = p.days == null || p.days === "" ? 30 : intOf(p.days);
       if (!/^[A-Z0-9_-]{3,40}$/.test(code)) return refuse("Kode voucher 3–40 huruf/angka");
-      if (!min || min < 0) return refuse("Minimal belanja wajib diisi");
-      if (!pct || pct < 1 || pct > 100) return refuse("Persen diskon 1–100");
-      if (days < 1 || days > 3650) return refuse("Masa berlaku 1–3650 hari");
+      if (!Number.isInteger(min) || min <= 0) return refuse("Minimal belanja wajib diisi");
+      if (!Number.isInteger(days) || days < 1 || days > 3650) return refuse("Masa berlaku 1–3650 hari");
+      let maxUses = null;
+      if (p.max_uses != null && p.max_uses !== "" && p.max_uses !== 0 && p.max_uses !== "0") {
+        maxUses = intOf(p.max_uses);
+        if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 100000) return refuse("Batas pemakaian 1–100.000 (kosongkan = tanpa batas)");
+      }
+      let value;
+      if (type === "percentage") {
+        value = intOf(p.pct ?? "0");
+        if (!Number.isInteger(value) || value < 1 || value > 100) return refuse("Persen diskon 1–100");
+        // Diskon besar = risiko rugi: di atas batas hanya owner (dicek ulang di VPS).
+        if (value > VOUCHER_PCT_MAX_ADMIN && !(await (deps.isOwner || isOwner)(actor, { db }))) {
+          return refuse(`Diskon di atas ${VOUCHER_PCT_MAX_ADMIN}% hanya bisa dibuat owner.`, 403);
+        }
+      } else {
+        value = intOf(p.amount ?? "0");
+        if (!Number.isInteger(value) || value < 1 || value > 50_000_000) return refuse("Potongan (Rp) tidak valid");
+        if (value > min) return refuse(`Potongan tetap ${fmtIDR(value)} tidak boleh melebihi minimal belanja ${fmtIDR(min)}`);
+      }
       const expires = new Date(Date.now() + days * 86400000).toISOString();
+      const label = type === "percentage" ? `${value}%` : fmtIDR(value);
       const row = {
         code,
-        title: `Diskon ${pct}% Min ${fmtIDR(min)}`,
-        description: `Diskon ${pct}% untuk belanja min ${fmtIDR(min)}, berlaku ${days} hari.`,
-        discount_type: "percentage",
-        discount_value: pct,
+        title: `Diskon ${label} Min ${fmtIDR(min)}`,
+        description: `Diskon ${label} untuk belanja min ${fmtIDR(min)}, berlaku ${days} hari.`,
+        discount_type: type,
+        discount_value: value,
         min_purchase_idr: min,
         max_discount_idr: null,
-        max_uses: null,
+        max_uses: maxUses,
         per_user_limit: 1,
         is_public: true,
         is_active: true,
@@ -157,7 +181,7 @@ export async function handleOps(action, params, actor, deps = {}) {
       const { error } = await db.from("vouchers").insert(row);
       if (error) return refuse(/duplicate|unique/i.test(error.message) ? "Kode voucher sudah ada" : `Gagal: ${error.message}`, 409);
       await audit(db, actor, "voucher_create", null, row);
-      return ok(`Voucher ${code} dibuat · ${pct}% · min ${fmtIDR(min)} · ${days} hari`);
+      return ok(`Voucher ${code} dibuat · ${label} · min ${fmtIDR(min)} · ${days} hari${maxUses ? ` · maks ${maxUses}x` : ""}`);
     }
 
     case "ops_voucher_off": {
@@ -225,13 +249,29 @@ export async function handleOps(action, params, actor, deps = {}) {
     }
 
     case "ops_balance_update": {
-      const gifters = Array.isArray(p.gifters)
-        ? p.gifters
-            .map((g) => ({ name: str(g?.name, 40), saldo_usd: Number(g?.saldo_usd) }))
-            .filter((g) => g.name && Number.isFinite(g.saldo_usd))
-        : [];
-      const num = (v) => (v === null || v === undefined || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null);
-      const payload = { gifters, login_usd: num(p.login_usd), roblox_usd: num(p.roblox_usd) };
+      // Input tidak valid TIDAK boleh dibuang diam-diam lalu dijawab "tercatat":
+      // sebutkan field mana yang salah dan tolak seluruh kiriman.
+      const errors = [];
+      const parseSaldo = (v, label) => {
+        if (v === null || v === undefined || (typeof v === "string" && v.trim() === "")) return null;
+        const n = typeof v === "number" ? v : Number(String(v).trim().replace(",", "."));
+        if (!Number.isFinite(n)) { errors.push(`${label}: bukan angka`); return undefined; }
+        if (n < 0) { errors.push(`${label}: tidak boleh negatif`); return undefined; }
+        if (n > 100000) { errors.push(`${label}: terlalu besar`); return undefined; }
+        return n;
+      };
+      if (p.gifters != null && !Array.isArray(p.gifters)) errors.push("Daftar gifter tidak valid");
+      const gifters = [];
+      for (const g of Array.isArray(p.gifters) ? p.gifters : []) {
+        const name = str(g?.name, 40);
+        if (!name) { errors.push("Ada gifter tanpa nama"); continue; }
+        const v = parseSaldo(g?.saldo_usd, `Saldo ${name}`);
+        if (typeof v === "number") gifters.push({ name, saldo_usd: v });
+      }
+      const login = parseSaldo(p.login_usd, "Saldo iTunes (login)");
+      const roblox = parseSaldo(p.roblox_usd, "Saldo Xbox (Roblox)");
+      if (errors.length) return refuse(`Belum disimpan — ${errors.slice(0, 5).join("; ")}`);
+      const payload = { gifters, login_usd: login ?? null, roblox_usd: roblox ?? null };
       if (!gifters.length && payload.login_usd === null && payload.roblox_usd === null) return refuse("Isi minimal satu saldo");
       const r = await (deps.postBalanceUpdate || postBalanceUpdate)(payload);
       if (!r.success) return refuse(`Gagal kirim ke Sheet: ${r.error || "unknown"}`, 502);

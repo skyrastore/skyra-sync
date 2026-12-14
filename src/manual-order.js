@@ -44,12 +44,17 @@ export const isLegacyWithRef = (o) => isLegacyManual(o) && !isLegacyNoRef(o) && 
 //   QRIS DANA, BCA, GOPAY NON POT → tanpa potongan
 export const PAY_METHODS = ["QRIS", "QRIS DANA", "BCA", "GOPAY POT 1K", "GOPAY NON POT", "PAYPAL"];
 export const PAYPAL_RATE_IDR = 17000;
+// Batas atas nominal dibayar (salah ketik nol / tempel angka lain → ditolak).
+export const MAX_NOMINAL_IDR = 50_000_000;
+export const MAX_NOMINAL_USD = 5_000;
 
 export function receivedIdr(method, amount) {
   const m = String(method || "").toUpperCase().trim();
   const n = Number(amount);
   if (!PAY_METHODS.includes(m)) throw new Error("Metode bayar tidak dikenal");
   if (!Number.isFinite(n) || n <= 0) throw new Error("Nominal harus lebih dari 0");
+  if (m === "PAYPAL" && n > MAX_NOMINAL_USD) throw new Error(`Nominal PayPal maksimal $${MAX_NOMINAL_USD.toLocaleString("en-US")}`);
+  if (m !== "PAYPAL" && n > MAX_NOMINAL_IDR) throw new Error(`Nominal maksimal Rp${MAX_NOMINAL_IDR.toLocaleString("id-ID")}`);
   if (m === "PAYPAL") return Math.round(n * PAYPAL_RATE_IDR);
   if (m === "QRIS") return n > 100000 ? Math.round(n * 0.993) : Math.round(n);
   if (m === "GOPAY POT 1K") return Math.max(0, Math.round(n) - 1000);
@@ -210,6 +215,29 @@ export async function pushManualOrderToSheet(order, opts = {}) {
   return r;
 }
 
+const REQ_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isReqId = (v) => REQ_ID_RE.test(String(v || ""));
+
+// Order panel yang sudah dibuat dengan client_req_id yang sama (klik ulang / ulang setelah timeout).
+async function findByReqId(db, reqId) {
+  const { data } = await db
+    .from("orders")
+    .select("id, order_code, status, total_idr, manual_meta")
+    .eq("order_source", "manual")
+    .eq("manual_meta->>client_req_id", String(reqId).toLowerCase())
+    .maybeSingle();
+  return data || null;
+}
+function duplicateReply(o) {
+  return {
+    status: 200,
+    ok: true,
+    message: `Order manual ${o.order_code} sudah tersimpan sebelumnya — tidak dibuat dua kali`,
+    order: { id: o.id, order_code: o.order_code, status: o.status },
+    data: { received_idr: Number(o.manual_meta?.received_idr) || 0, total_idr: Number(o.total_idr) || 0, duplicate: true },
+  };
+}
+
 // ── Validasi form panel → baris orders ──
 export function buildManualOrder(p, catalog, now = new Date(), rand = Math.random) {
   const label = String(p?.label || "").trim();
@@ -289,6 +317,7 @@ export function buildManualOrder(p, catalog, now = new Date(), rand = Math.rando
       pay_method: method,
       paid_amount: Number(p?.nominal),
       received_idr: received,
+      ...(isReqId(p?.client_req_id) ? { client_req_id: String(p.client_req_id).toLowerCase() } : {}),
       invoice: String(p?.invoice || "").trim().slice(0, 200) || null,
       note: String(p?.catatan || "").trim().slice(0, 300) || null,
     },
@@ -308,6 +337,14 @@ export async function handleManual(action, params, actor, deps = {}) {
   }
 
   if (action === "manual_create") {
+    // Idempoten: client_req_id dari form. Bila sudah tercatat → kembalikan order yang ada
+    // (tanpa insert & tanpa tulis sheet lagi).
+    const reqId = params?.client_req_id;
+    if (reqId != null && reqId !== "" && !isReqId(reqId)) return { status: 400, ok: false, message: "client_req_id tidak valid" };
+    if (reqId) {
+      const prev = await findByReqId(db, reqId);
+      if (prev) return duplicateReply(prev);
+    }
     const r = await fetchSheet();
     if (!r.success) return { status: 502, ok: false, message: `Gagal ambil etalase: ${r.message}` };
     let row;
@@ -320,6 +357,11 @@ export async function handleManual(action, params, actor, deps = {}) {
       return { status: 400, ok: false, message: "Gifter tidak ditemukan di sheet" };
     }
     const { data: order, error } = await db.from("orders").insert(row).select().single();
+    if (error && reqId && (error.code === "23505" || /duplicate key|unique/i.test(String(error.message)))) {
+      // Balapan dua permintaan dengan id sama: yang kalah mengembalikan order pemenang.
+      const prev = await findByReqId(db, reqId);
+      if (prev) return duplicateReply(prev);
+    }
     if (error || !order) return { status: 500, ok: false, message: `Gagal menyimpan: ${error?.message || "?"}` };
     await db.from("admin_audit_log").insert({
       admin_user_id: actor?.user_id || null,

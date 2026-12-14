@@ -1,5 +1,13 @@
 // Tiny in-memory stand-in for the supabase-js query builder (only what
 // order-actions.js / admin-push.js use).
+// Kolom biasa atau path JSON "kolom->>kunci" (PostgREST: hasil teks, null bila tidak ada).
+function colVal(r, c) {
+  const m = /^([a-z_0-9]+)->>([a-z_0-9]+)$/i.exec(c);
+  if (!m) return r[c];
+  const v = r[m[1]]?.[m[2]];
+  return v == null ? null : typeof v === "string" ? v : JSON.stringify(v);
+}
+
 export function makeDb(tables) {
   const calls = [];
   function from(name) {
@@ -23,10 +31,10 @@ export function makeDb(tables) {
         op = "noop";
         return q;
       },
-      eq(c, v) { filters.push((r) => r[c] === v); return q; },
-      neq(c, v) { filters.push((r) => r[c] !== v); return q; },
-      in(c, vs) { filters.push((r) => vs.includes(r[c])); return q; },
-      is(c, v) { filters.push((r) => (v === null ? r[c] == null : r[c] === v)); return q; },
+      eq(c, v) { filters.push((r) => colVal(r, c) === v); return q; },
+      neq(c, v) { filters.push((r) => colVal(r, c) !== v); return q; },
+      in(c, vs) { filters.push((r) => vs.includes(colVal(r, c))); return q; },
+      is(c, v) { filters.push((r) => (v === null ? colVal(r, c) == null : colVal(r, c) === v)); return q; },
       order() { return q; },
       limit() { return q; },
       run() {

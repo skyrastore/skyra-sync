@@ -269,7 +269,8 @@ async function workerMe(w) {
     next_reset_at: nextResetAt(now, st.resetHour).toISOString(),
     inrush_window: L.inRushWindow(now, st.resetHour, st.inrushDeadline),
     server_time: now.toISOString(),
-    shadow: await shadowStatus(sb()),
+    // Sama dengan Heart: worker hanya on + sinkron sukses terakhir (error mentah untuk admin).
+    shadow: ((x) => (x?.on ? { on: true, last_ok_at: x.last_ok_at || null } : { on: false }))(await shadowStatus(sb())),
   });
 }
 export function nextResetAt(now, resetHour) {
