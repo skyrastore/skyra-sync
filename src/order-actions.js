@@ -587,3 +587,15 @@ export const ORDER_ACTIONS = {
   set_product_hidden: setProductHidden,
   recheck,
 };
+
+// Satu pintu aksi order dari panel (POST /admin/action dan "cocokkan mutasi" GoPay):
+// legacyGuard + argumen yang sama (extra = string ≤80, opts.expect) supaya jalur lain
+// tidak melewati penjagaan order manual lama.
+export async function runOrderAction(action, id, extra, actor, opts = {}) {
+  const fn = Object.prototype.hasOwnProperty.call(ORDER_ACTIONS, action) ? ORDER_ACTIONS[action] : null;
+  if (!fn) return { status: 400, ok: false, message: "action tidak dikenal" };
+  const legacy = await legacyGuard(action, id);
+  if (legacy) return legacy;
+  const ex = extra == null ? "" : String(extra).slice(0, 80);
+  return fn(id, ex, actor, { expect: opts.expect == null ? null : String(opts.expect).slice(0, 80) });
+}

@@ -22,9 +22,9 @@ const fresh = () =>
 test("cocokkan mutasi ke order kedaluwarsa → konfirmasi bayar + tandai beres + audit", async () => {
   const db = fresh();
   const calls = [];
-  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "sky-20261214-9d01a6" }, actor, { supabase: db, confirmPaid: async (id) => { calls.push(id); return { ok: true }; } });
+  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "sky-20261214-9d01a6" }, actor, { supabase: db, runOrderAction: async (action, id, extra) => { calls.push([action, id, extra]); return { ok: true }; } });
   assert.equal(r.ok, true, r.message);
-  assert.deepEqual(calls, ["o-exp"]);
+  assert.deepEqual(calls, [["confirm_paid", "o-exp", ""]]);
   const m = db.tables.gopay_mutations[0];
   assert.ok(m.resolved_at);
   assert.equal(m.resolved_order_code, "SKY-20261214-9D01A6");
@@ -34,7 +34,7 @@ test("cocokkan mutasi ke order kedaluwarsa → konfirmasi bayar + tandai beres +
 test("tandai beres tanpa order (mis. order WA) → tidak konfirmasi apa pun", async () => {
   const db = fresh();
   let called = 0;
-  const r = await handleOps("ops_gopay_resolve", { id: 7, note: "order WA pika" }, actor, { supabase: db, confirmPaid: async () => { called++; return { ok: true }; } });
+  const r = await handleOps("ops_gopay_resolve", { id: 7, note: "order WA pika" }, actor, { supabase: db, runOrderAction: async () => { called++; return { ok: true }; } });
   assert.equal(r.ok, true);
   assert.equal(called, 0);
   assert.equal(db.tables.gopay_mutations[0].resolved_note, "order WA pika");
@@ -42,7 +42,7 @@ test("tandai beres tanpa order (mis. order WA) → tidak konfirmasi apa pun", as
 
 test("order dibatalkan ditolak, mutasi tetap terbuka", async () => {
   const db = fresh();
-  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-X" }, actor, { supabase: db, confirmPaid: async () => ({ ok: true }) });
+  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-X" }, actor, { supabase: db, runOrderAction: async () => ({ ok: true }) });
   assert.equal(r.ok, false);
   assert.equal(db.tables.gopay_mutations[0].resolved_at, null);
 });
@@ -51,11 +51,11 @@ test("nominal beda ≥ Rp1.000 ditolak kecuali dipaksa; mutasi tetap terbuka", a
   const db = fresh();
   db.tables.gopay_mutations[0].amount_idr = 10000;
   let called = 0;
-  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, confirmPaid: async () => { called++; return { ok: true }; } });
+  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, runOrderAction: async () => { called++; return { ok: true }; } });
   assert.equal(r.ok, false);
   assert.equal(called, 0);
   assert.equal(db.tables.gopay_mutations[0].resolved_at, null);
-  const r2 = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6", force: true }, actor, { supabase: db, confirmPaid: async () => { called++; return { ok: true }; } });
+  const r2 = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6", force: true }, actor, { supabase: db, runOrderAction: async () => { called++; return { ok: true }; } });
   assert.equal(r2.ok, true, r2.message);
   assert.equal(called, 1);
 });
@@ -64,18 +64,18 @@ test("mutasi yang sudah ditangani / auto-cocok ditolak, tidak konfirmasi lagi", 
   const db = fresh();
   let called = 0;
   const cp = async () => { called++; return { ok: true }; };
-  assert.equal((await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, confirmPaid: cp })).ok, true);
-  const again = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, confirmPaid: cp });
+  assert.equal((await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, runOrderAction: cp })).ok, true);
+  const again = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, runOrderAction: cp });
   assert.equal(again.ok, false);
   assert.equal(called, 1);
   const db2 = fresh();
   db2.tables.gopay_mutations[0].result = "matched";
-  assert.equal((await handleOps("ops_gopay_resolve", { id: 7, note: "x" }, actor, { supabase: db2, confirmPaid: cp })).ok, false);
+  assert.equal((await handleOps("ops_gopay_resolve", { id: 7, note: "x" }, actor, { supabase: db2, runOrderAction: cp })).ok, false);
 });
 
 test("konfirmasi gagal → klaim mutasi dilepas lagi", async () => {
   const db = fresh();
-  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, confirmPaid: async () => ({ ok: false, message: "x" }) });
+  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, runOrderAction: async () => ({ ok: false, message: "x" }) });
   assert.equal(r.ok, false);
   assert.equal(db.tables.gopay_mutations[0].resolved_at, null);
 });

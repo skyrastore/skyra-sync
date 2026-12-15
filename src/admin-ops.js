@@ -369,8 +369,9 @@ export async function handleOps(action, params, actor, deps = {}) {
       if (error) return refuse(`Gagal menandai: ${error.message}`, 502);
       if (!claimed || claimed.length === 0) return refuse("Mutasi ini baru saja ditangani admin lain. Muat ulang daftar.", 409);
       if (order && ["pending_payment", "expired"].includes(order.status)) {
-        const confirm = deps.confirmPaid || (await import("./order-actions.js")).ORDER_ACTIONS.confirm_paid;
-        const r = await confirm(order.id, {}, { ...actor, source: "gopay_mutation" });
+        // Lewat pintu yang sama dengan tombol "Konfirmasi bayar" (legacyGuard + extra string).
+        const run = deps.runOrderAction || (await import("./order-actions.js")).runOrderAction;
+        const r = await run("confirm_paid", order.id, "", { ...actor, source: "gopay_mutation" });
         if (!r?.ok) {
           await db.from("gopay_mutations").update({ resolved_at: null, resolved_by: null, resolved_label: null, resolved_order_code: null, resolved_note: null }).eq("id", id);
           return refuse(`Gagal konfirmasi ${order.order_code}: ${r?.message || "error"}`, r?.status || 400);

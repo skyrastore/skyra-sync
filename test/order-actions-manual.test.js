@@ -25,7 +25,7 @@ mock.module("../src/telegram.js", {
     refundBreakdown: () => ({ fee: 0, net: 0 }),
   },
 });
-const { ORDER_ACTIONS, _drainSideEffects, legacyGuard } = await import("../src/order-actions.js");
+const { ORDER_ACTIONS, _drainSideEffects, legacyGuard, runOrderAction } = await import("../src/order-actions.js");
 const actor = { user_id: null, label: "test" };
 
 function reset(extra = {}) {
@@ -76,4 +76,13 @@ test("order lama DENGAN ID ORDER: boleh diproses, ditandai adopted, sheet dituli
   await _drainSideEffects();
   assert.ok(calls.includes("sheet:done"));
   assert.deepEqual(calls.filter((c) => c.startsWith("tg")), []);
+});
+
+test("runOrderAction (dipakai cocokkan mutasi): confirm_paid lewat legacyGuard", async () => {
+  reset({ status: "expired", manual_ref: "LEGACY-20261205-ABC-1", order_code: "MS-LEGACY-20261205-ABC-1", manual_meta: { origin: "sheet" } });
+  const r = await runOrderAction("confirm_paid", ID, "", actor);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /hanya tampilan/);
+  assert.equal(db.tables.orders[0].status, "expired", "order legacy tidak berubah");
+  assert.equal((await runOrderAction("nope", ID, "", actor)).status, 400);
 });
