@@ -232,3 +232,101 @@ test("impor: baris tulisan panel (panel_id) tidak diimpor & manual_ref diperbaik
   assert.equal(db.tables.orders.length, 1);
   assert.equal(db.tables.orders[0].manual_ref, "NE-261213-140001-142");
 });
+
+// ── Multi-item ──
+const SHEET_DEPS = { fetchManualSheet: async () => ({ success: true, catalog: CATALOG, gifters: [{ name: "SELRA", sisa_usd: 50 }, { name: "NAT", sisa_usd: 20 }] }), awaitSheet: true };
+const GID = "11111111-2222-4333-8444-555555555555";
+
+test("splitByWeight: jumlah tepat, sisa ke item terakhir", () => {
+  assert.deepEqual(M.splitByWeight(100, [1, 1, 1]), [33, 33, 34]);
+  assert.deepEqual(M.splitByWeight(9.5, [145000, 40000], 2), [7.45, 2.05]);
+  assert.equal(M.splitByWeight(431955, [145000, 290000]).reduce((a, b) => a + b, 0), 431955);
+  assert.throws(() => M.splitByWeight(100, [0, 0]));
+});
+
+test("manual_create_multi: fee dihitung sekali dari total, dibagi sesuai harga, semua tersimpan", async () => {
+  db.tables.orders.length = 0;
+  fetchCalls.length = 0;
+  const r = await M.handleManual(
+    "manual_create_multi",
+    {
+      nama: "zizi", vip: false, metode: "GOPAY POT 1K", nominal: 201000, invoice: "INV9", client_req_id: GID, friend_code: "ABCD-1234",
+      items: [
+        { label: "SKY GIFT | Cozy Hermit Boots", qty: 1, gifter: "SELRA", friend: "sudah" },
+        { label: "Netflix | Monthly Semi Private", qty: 1 },
+        { label: "ROBLOX LOGIN | 80 Robux", qty: 1 },
+      ],
+    },
+    { user_id: null, label: "test" },
+    SHEET_DEPS,
+  );
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.orders.length, 3);
+  const rows = db.tables.orders;
+  assert.equal(rows.length, 3);
+  const recv = rows.map((o) => o.manual_meta.received_idr);
+  assert.equal(recv.reduce((a, b) => a + b, 0), 200000, "potongan GOPAY POT 1K hanya sekali");
+  assert.equal(rows.map((o) => o.manual_meta.paid_amount).reduce((a, b) => a + b, 0), 201000);
+  assert.equal(rows[0].custom_data.gifter_code, "SELRA");
+  assert.equal(rows[0].custom_data.friend_code, "ABCD-1234");
+  assert.equal(rows[1].custom_data.gifter_code, undefined, "item non-gift tanpa gifter");
+  assert.deepEqual(rows.map((o) => o.manual_meta.group.index), [1, 2, 3]);
+  assert.equal(new Set(rows.map((o) => o.manual_meta.client_req_id)).size, 3);
+  assert.deepEqual(fetchCalls, ["manual_order_upsert", "manual_order_upsert", "manual_order_upsert"]);
+
+  // Ulang dengan kunci yang sama (timeout / klik dua kali) → tidak dobel.
+  const again = await M.handleManual("manual_create_multi", { nama: "zizi", metode: "QRIS", nominal: 1, client_req_id: GID, items: [{ label: "Netflix | Monthly Semi Private" }, {}, {}] }, { label: "t" }, SHEET_DEPS);
+  assert.equal(again.ok, true);
+  assert.equal(again.data.duplicate, true);
+  assert.equal(db.tables.orders.length, 3);
+});
+
+test("manual_create_multi: QRIS >100rb dari total walau tiap item <100rb", async () => {
+  db.tables.orders.length = 0;
+  const r = await M.handleManual(
+    "manual_create_multi",
+    { nama: "a", metode: "QRIS", nominal: 120000, client_req_id: "21111111-2222-4333-8444-555555555555", items: [{ label: "Netflix | Monthly Semi Private", qty: 1 }, { label: "ROBLOX LOGIN | 80 Robux", qty: 5 }] },
+    { label: "t" },
+    SHEET_DEPS,
+  );
+  assert.equal(r.ok, true, r.message);
+  assert.equal(db.tables.orders.reduce((a, o) => a + o.manual_meta.received_idr, 0), Math.round(120000 * 0.993));
+});
+
+test("manual_create_multi: satu item salah → tidak ada yang tersimpan", async () => {
+  db.tables.orders.length = 0;
+  const bad = [
+    [{ label: "Netflix | Monthly Semi Private" }, { label: "SKY GIFT | Cozy Hermit Boots", friend: "sudah" }], // gift tanpa gifter
+    [{ label: "Netflix | Monthly Semi Private" }, { label: "TIDAK ADA | X" }],
+    [{ label: "Netflix | Monthly Semi Private", gifter: "SELRA" }],
+    [{ label: "SKY GIFT | Cozy Hermit Boots", gifter: "HANTU", friend: "sudah" }],
+    [],
+  ];
+  for (const items of bad) {
+    const r = await M.handleManual("manual_create_multi", { nama: "a", metode: "BCA", nominal: 50000, client_req_id: "31111111-2222-4333-8444-555555555555", items }, { label: "t" }, SHEET_DEPS);
+    assert.equal(r.ok, false, JSON.stringify(items));
+    assert.equal(r.status, 400);
+  }
+  assert.equal(db.tables.orders.length, 0);
+  const noKey = await M.handleManual("manual_create_multi", { nama: "a", metode: "BCA", nominal: 50000, items: [{ label: "Netflix | Monthly Semi Private" }] }, { label: "t" }, SHEET_DEPS);
+  assert.equal(noKey.status, 400);
+  const many = await M.handleManual("manual_create_multi", { nama: "a", metode: "BCA", nominal: 50000, client_req_id: "41111111-2222-4333-8444-555555555555", items: Array.from({ length: 21 }, () => ({ label: "Netflix | Monthly Semi Private" })) }, { label: "t" }, SHEET_DEPS);
+  assert.equal(many.ok, false);
+});
+
+test("splitByWeight: tidak pernah minus (largest remainder)", () => {
+  const r = M.splitByWeight(3, [1, 1, 1, 1, 1, 1]);
+  assert.equal(r.reduce((a, b) => a + b, 0), 3);
+  assert.ok(r.every((x) => x >= 0), JSON.stringify(r));
+});
+
+test("manual_create_multi: kunci bentrok tapi isian beda / sebagian → tolak, bukan 'sukses'", async () => {
+  db.tables.orders.length = 0;
+  const gid = "51111111-2222-4333-8444-555555555555";
+  // Hanya item ke-2 yang "ada" (mis. sisa percobaan lain) → 409, tidak insert apa pun.
+  db.tables.orders.push({ id: "x", order_code: "MN-X", order_source: "manual", status: "paid", total_idr: 1, manual_meta: { client_req_id: M.itemReqId(gid, 1) } });
+  const r = await M.handleManual("manual_create_multi", { nama: "a", metode: "BCA", nominal: 50000, client_req_id: gid, items: [{ label: "Netflix | Monthly Semi Private" }, { label: "ROBLOX LOGIN | 80 Robux" }] }, { label: "t" }, SHEET_DEPS);
+  assert.equal(r.ok, false);
+  assert.equal(r.status, 409);
+  assert.equal(db.tables.orders.length, 1);
+});

@@ -238,6 +238,31 @@ function duplicateReply(o) {
   };
 }
 
+async function multiDuplicateReply(db, groupId, n) {
+  const found = [];
+  for (let i = 0; i < n; i++) {
+    const o = await findByReqId(db, itemReqId(groupId, i));
+    if (o) found.push(o);
+  }
+  if (found.length !== n) {
+    return {
+      status: 409,
+      ok: false,
+      message: found.length
+        ? `Isian berbeda dari order yang sudah tersimpan (${found.map((o) => o.order_code).join(", ")}). Cek daftar order, lalu buka form baru.`
+        : "Gagal menyimpan: kode order bentrok. Coba simpan lagi.",
+      data: { found: found.length },
+    };
+  }
+  return {
+    status: 200,
+    ok: true,
+    message: `Order manual ini sudah tersimpan sebelumnya (${found.map((o) => o.order_code).join(", ")}) — tidak dibuat dua kali`,
+    orders: found.map((o) => ({ id: o.id, order_code: o.order_code, status: o.status })),
+    data: { duplicate: true, found: found.length, orders: found.map((o) => o.order_code), received_idr: found.reduce((a, o) => a + (Number(o.manual_meta?.received_idr) || 0), 0), total_idr: found.reduce((a, o) => a + (Number(o.total_idr) || 0), 0) },
+  };
+}
+
 // ── Validasi form panel → baris orders ──
 export function buildManualOrder(p, catalog, now = new Date(), rand = Math.random) {
   const label = String(p?.label || "").trim();
@@ -324,6 +349,71 @@ export function buildManualOrder(p, catalog, now = new Date(), rand = Math.rando
   };
 }
 
+// ── Multi-item: satu pembayaran, beberapa item → satu order per item ──
+export const MAX_MULTI_ITEMS = 20;
+
+// Bagi angka total ke beberapa bagian sesuai bobot (harga × qty); sisa pembulatan
+// masuk ke item terakhir supaya jumlahnya tepat sama dengan total.
+export function splitByWeight(total, weights, decimals = 0) {
+  // Largest remainder: tiap bagian dibulatkan ke bawah, sisa satuan dibagikan ke
+  // pecahan terbesar → jumlah tepat sama dengan total dan tidak ada bagian minus.
+  const f = 10 ** decimals;
+  const t = Math.round(Number(total) * f);
+  const w = weights.map((x) => Math.max(0, Number(x) || 0));
+  const sum = w.reduce((a, b) => a + b, 0);
+  if (!(sum > 0)) throw new Error("Harga item kosong");
+  const raw = w.map((x) => (t * x) / sum);
+  const out = raw.map((x) => Math.floor(x));
+  let left = t - out.reduce((a, b) => a + b, 0);
+  const order = raw.map((x, i) => [x - Math.floor(x), i]).sort((a, b) => b[0] - a[0] || b[1] - a[1]);
+  for (let k = 0; left > 0 && k < order.length; k++, left--) out[order[k][1]] += 1;
+  return out.map((x) => x / f);
+}
+
+// Kunci idempoten per item dari kunci grup: dua digit hex terakhir = urutan item.
+export function itemReqId(groupId, idx) {
+  const g = String(groupId).toLowerCase();
+  return `${g.slice(0, 34)}${idx.toString(16).padStart(2, "0")}`;
+}
+
+// Validasi SEMUA item dulu (satu salah → tidak ada yang disimpan), lalu hitung
+// diterima SEKALI dari total bayar (fee QRIS >100rb / GOPAY POT 1K tidak dobel)
+// dan bagi ke tiap item sesuai harga × qty.
+export function buildManualOrders(p, catalog, now = new Date(), rand = Math.random) {
+  const list = Array.isArray(p?.items) ? p.items : [];
+  if (list.length < 1) throw new Error("Tambahkan minimal 1 item");
+  if (list.length > MAX_MULTI_ITEMS) throw new Error(`Maksimal ${MAX_MULTI_ITEMS} item per order`);
+  const method = String(p?.metode || "").toUpperCase().trim();
+  const receivedTotal = receivedIdr(method, p?.nominal);
+  const groupId = isReqId(p?.client_req_id) ? String(p.client_req_id).toLowerCase() : null;
+  const rows = list.map((it, i) => {
+    try {
+      return buildManualOrder(
+        {
+          label: it?.label, qty: it?.qty, gifter: it?.gifter, friend_code: it?.friend_code ?? p?.friend_code,
+          friend: it?.friend, friend_at: it?.friend_at, jadwal: it?.jadwal,
+          nama: p?.nama, vip: p?.vip, metode: method, nominal: p?.nominal, invoice: p?.invoice, catatan: p?.catatan,
+          client_req_id: groupId ? itemReqId(groupId, i) : undefined,
+        },
+        catalog, now, rand,
+      );
+    } catch (e) {
+      throw new Error(list.length > 1 ? `Item ${i + 1}: ${e.message}` : e.message);
+    }
+  });
+  const weights = rows.map((r) => r.total_idr);
+  const recv = splitByWeight(receivedTotal, weights, 0);
+  const paid = splitByWeight(Number(p?.nominal), weights, method === "PAYPAL" ? 2 : 0);
+  rows.forEach((r, i) => {
+    r.manual_meta.received_idr = recv[i];
+    r.manual_meta.paid_amount = paid[i];
+    if (rows.length > 1) {
+      r.manual_meta.group = { id: groupId, index: i + 1, size: rows.length, paid_total: Number(p?.nominal), received_total: receivedTotal };
+    }
+  });
+  return { rows, receivedTotal };
+}
+
 // ── Aksi bridge (POST /admin/action { action: "manual_*", params, actor }) ──
 export async function handleManual(action, params, actor, deps = {}) {
   const db = deps.supabase || defaultDb;
@@ -380,6 +470,60 @@ export async function handleManual(action, params, actor, deps = {}) {
       message: `Order manual ${order.order_code} tersimpan`,
       order: { id: order.id, order_code: order.order_code, status: order.status },
       data: { received_idr: row.manual_meta.received_idr, total_idr: row.total_idr, sheet },
+    };
+  }
+
+  if (action === "manual_create_multi") {
+    const groupId = params?.client_req_id;
+    if (!isReqId(groupId)) return { status: 400, ok: false, message: "client_req_id wajib untuk multi-item" };
+    const n = Array.isArray(params?.items) ? params.items.length : 0;
+    // Idempoten: kalau item pertama grup ini sudah tersimpan, grup sudah dibuat (insert sekaligus).
+    // Idempoten: cek SEMUA kunci item. Lengkap → grup sudah dibuat (insert sekaligus);
+    // sebagian → isian berbeda dengan kunci sama → tolak (jangan simpan setengah).
+    if (n > 0) {
+      const dup = await multiDuplicateReply(db, groupId, n);
+      if (dup.data.found > 0) return dup;
+    }
+    const r = await fetchSheet();
+    if (!r.success) return { status: 502, ok: false, message: `Gagal ambil etalase: ${r.message}` };
+    let built;
+    try {
+      built = buildManualOrders(params || {}, r.catalog, deps.now ? deps.now() : new Date());
+    } catch (e) {
+      return { status: 400, ok: false, message: e.message };
+    }
+    for (const row of built.rows) {
+      if (row.custom_data.gifter_code && !r.gifters.some((g) => g.name === row.custom_data.gifter_code)) {
+        return { status: 400, ok: false, message: `Gifter ${row.custom_data.gifter_code} tidak ditemukan di sheet` };
+      }
+    }
+    // Satu INSERT untuk semua item = atomik: semua tersimpan atau tidak sama sekali.
+    const { data: orders, error } = await db.from("orders").insert(built.rows).select();
+    if (error && (error.code === "23505" || /duplicate key|unique/i.test(String(error.message)))) {
+      return multiDuplicateReply(db, groupId, n);
+    }
+    if (error || !orders?.length) return { status: 500, ok: false, message: `Gagal menyimpan: ${error?.message || "?"}` };
+    for (const o of orders) {
+      await db.from("admin_audit_log").insert({
+        admin_user_id: actor?.user_id || null,
+        admin_label: actor?.label || "panel",
+        source: "panel",
+        action: "manual_create",
+        order_id: o.id,
+        before: null,
+        after: { status: o.status, label: o.manual_meta?.label, total_idr: o.total_idr, received_idr: o.manual_meta?.received_idr, group: o.manual_meta?.group || null },
+      }).then(() => {}, () => {});
+    }
+    // Tulis ke sheet berurutan (Apps Script memakai lock); di latar kecuali tes.
+    const pushAll = async () => { const out = []; for (const o of orders) out.push(await push(o).catch((e) => ({ success: false, message: String(e?.message || e) }))); return out; };
+    const sheet = deps.awaitSheet ? await pushAll() : (pushAll().catch(() => {}), null);
+    const codes = orders.map((o) => o.order_code);
+    return {
+      status: 200,
+      ok: true,
+      message: `${orders.length} order manual tersimpan: ${codes.join(", ")}`,
+      orders: orders.map((o) => ({ id: o.id, order_code: o.order_code, status: o.status })),
+      data: { received_idr: built.receivedTotal, total_idr: orders.reduce((a, o) => a + (Number(o.total_idr) || 0), 0), orders: codes, sheet },
     };
   }
 
