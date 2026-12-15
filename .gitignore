@@ -9,3 +9,4 @@ backups/
 # Tahap D: snapshot & laporan migrasi Heart berisi data pembeli — jangan pernah di-commit
 heart-snapshot*/
 *.heart-report.json
+node_modules
