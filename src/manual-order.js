@@ -477,7 +477,6 @@ export async function handleManual(action, params, actor, deps = {}) {
     const groupId = params?.client_req_id;
     if (!isReqId(groupId)) return { status: 400, ok: false, message: "client_req_id wajib untuk multi-item" };
     const n = Array.isArray(params?.items) ? params.items.length : 0;
-    // Idempoten: kalau item pertama grup ini sudah tersimpan, grup sudah dibuat (insert sekaligus).
     // Idempoten: cek SEMUA kunci item. Lengkap → grup sudah dibuat (insert sekaligus);
     // sebagian → isian berbeda dengan kunci sama → tolak (jangan simpan setengah).
     if (n > 0) {
