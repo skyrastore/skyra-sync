@@ -17,6 +17,7 @@ import { startExpirer } from "./src/expirer.js";
 import { startManualImportPoller } from "./src/manual-order.js";
 import { startHeartCron } from "./src/heart/cron.js";
 import { startJokiCron } from "./src/joki/cron.js";
+import { startAdstorePrices } from "./src/adstore-prices.js";
 
 const CRON_SCHEDULE = process.env.CRON_SCHEDULE || "*/15 * * * *";
 
@@ -73,6 +74,9 @@ startReconcile(23);
 startExpirer();
 // Impor order manual lama (ORDER BY MANUAL sejak 03/12) tiap 30 menit, read-only.
 startManualImportPoller();
+
+// Cek harga publik adstore tiap jam → LPH (harga + RIWAYAT). Matikan: ADSTORE_PRICES_ENABLED=false.
+startAdstorePrices();
 
 // 8. Heart (Sky) — cron router/pre-order/expire/payroll. Mati kecuali HEART_ENABLED=true.
 await startHeartCron();
