@@ -68,3 +68,30 @@ test("notif worker berisi link panel /worker", async () => {
   assert.match(m, /🔗 Panel: https:\/\/skyra\.id\/worker/);
   assert.match(N.buildDailyReminder("John", [{ order_code: "X", customer_name: "A", sent: 0, qty: 100, daily: 25 }]), /\/worker/);
 });
+
+test("pengingat harian: order belum add bot ikut diingatkan (paling atas)", async () => {
+  const N = await import("../src/heart/notify.js");
+  const m = N.buildDailyReminder("John", [], [{ order_code: "SKY-20261214-F4293D", customer_name: "Iyan", qty: 250 }]);
+  assert.match(m, /Belum add bot: 1/);
+  assert.match(m, /SKY-20261214-F4293D/);
+  assert.ok(m.indexOf("Belum add bot") < m.indexOf("perlu dikirim hari ini"));
+  // tanpa order add-bot: format lama
+  assert.doesNotMatch(N.buildDailyReminder("John", [{ order_code: "X", customer_name: "A", sent: 0, qty: 100, daily: 25 }]), /Belum add bot/);
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/heart/actions.js", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("export async function dailyReminder"), src.indexOf("// ═══ KIRIM"));
+  assert.doesNotMatch(fn, /\.eq\("bot_added", true\)/);
+  assert.match(fn, /needBot = rows\.filter\(\(h\) => !h\.bot_added\)/);
+});
+
+test("link grup WA worker Heart (parity Joki): validasi & ikut di workerSelf", async () => {
+  assert.deepEqual(A.normWaGroupUrl(""), { value: null });
+  assert.deepEqual(A.normWaGroupUrl("  https://chat.whatsapp.com/AbC  "), { value: "https://chat.whatsapp.com/AbC" });
+  assert.deepEqual(A.normWaGroupUrl("https://wa.me/628123"), { value: "https://wa.me/628123" });
+  assert.ok(A.normWaGroupUrl("http://chat.whatsapp.com/x").error);
+  assert.ok(A.normWaGroupUrl("javascript:alert(1)").error);
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/heart/actions.js", import.meta.url), "utf8");
+  assert.match(src, /const WORKER_EDITABLE = \["tg_chat_id", "wa_group_url"/);
+  assert.match(src, /wa_group_url: w\.wa_group_url \|\| null/);
+});

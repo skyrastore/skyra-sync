@@ -17,6 +17,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import http from "node:http";
+import { reviveServiceQueue } from "./revive-service-queue.js";
 import crypto from "node:crypto";
 import { URL } from "node:url";
 import { supabase } from "./supabase.js";
@@ -309,6 +310,7 @@ async function handleIpaymuNotify(req, res) {
   const wasUnpaid = ["pending_payment", "expired", "cancelled"].includes(order.status);
   if (newStatus === "paid" && (order.status === "expired" || order.status === "cancelled")) {
     try { await reclaimVoucherOnRevive(order); } catch (e) { console.warn("[ipaymu/notify] reclaim voucher:", e?.message || e); }
+    await reviveServiceQueue(order.id);
   }
   if (newStatus === "paid" && wasUnpaid && order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
     const { error: rpcErr } = await supabase.rpc("increment_voucher_usage", {

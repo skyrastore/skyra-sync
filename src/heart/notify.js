@@ -119,8 +119,16 @@ export function buildAssignMessage({ order, heart, kind = "new", qtyOverride = n
   return lines.join("\n");
 }
 
-export function buildDailyReminder(workerName, items) {
-  const lines = [`⏰ <b>Reset Sky</b> — ${esc(workerName)}`, `Order reguler/event yang perlu dikirim hari ini: <b>${items.length}</b>`, ""];
+export function buildDailyReminder(workerName, items, addBot = []) {
+  const lines = [`⏰ <b>Reset Sky</b> — ${esc(workerName)}`];
+  if (addBot.length) {
+    // Paling atas: tanpa add bot, kiriman harian tidak bisa jalan.
+    lines.push(`🤖 <b>Belum add bot: ${addBot.length}</b> — add dulu, lalu tandai di panel`);
+    for (const it of addBot.slice(0, 20)) lines.push(`• <code>${esc(it.order_code)}</code> ${esc(it.customer_name || "")} — ${it.qty} heart`);
+    if (addBot.length > 20) lines.push(`… +${addBot.length - 20} lagi (lihat panel)`);
+    lines.push("");
+  }
+  lines.push(`Order reguler/event yang perlu dikirim hari ini: <b>${items.length}</b>`, "");
   for (const it of items.slice(0, 40)) {
     lines.push(`• <code>${esc(it.order_code)}</code> ${esc(it.customer_name || "")} — ${it.sent}/${it.qty}, kirim ${it.daily}`);
   }
