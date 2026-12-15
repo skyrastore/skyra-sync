@@ -25,6 +25,12 @@ export const MAX_PRICE_IDR = 50_000_000;
 
 const ok = (message, data) => ({ status: 200, ok: true, message, data });
 const refuse = (message, status = 400) => ({ status, ok: false, message });
+// Balasan Apps Script dianggap berhasil HANYA bila success === true dan bentuknya sesuai
+// (mis. doPost lama tanpa rute baru membalas pricelist / {} → bukan "disimpan").
+export const okList = (r) => r?.success === true && Array.isArray(r.apps);
+export const okRow = (r) => r?.success === true && Number.isInteger(Number(r.row)) && Number(r.row) > 0;
+const NOT_INSTALLED = "Sheet belum siap untuk menu ini (PRODUK-MANUAL.gs belum dipasang?). Tidak ada yang diubah.";
+
 const str = (v, max) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 
 // Sama dengan rumus APP PREMIUM H/I: REGEXREPLACE([^A-Za-z0-9]+ → "-"), buang "-" di ujung, LOWER.
@@ -165,7 +171,8 @@ export async function handleManualProducts(action, params, actor, deps = {}) {
   if (action === "manual_product_list") {
     const owner = await checkOwner(actor, { db });
     const r = await call({ action: "manual_product_list", with_modal: owner }, { timeoutMs: 45_000 });
-    if (!r.success) return refuse(`Gagal baca Sheet: ${r.message}`, 502);
+    if (r.success !== true) return refuse(`Gagal baca Sheet: ${r.message || "tidak ada balasan"}`, 502);
+    if (!okList(r)) return refuse(NOT_INSTALLED, 502);
     return ok("ok", toPanelList(r, owner));
   }
 
@@ -184,7 +191,11 @@ export async function handleManualProducts(action, params, actor, deps = {}) {
       }
     }
     const r = await call({ action: "manual_product_upsert", ...val }, { timeoutMs: 45_000 });
-    if (!r.success) return refuse(r.message, /tidak ditemukan|sudah ada|tidak bisa diubah|belum bisa/i.test(r.message) ? 409 : 502);
+    if (r.success !== true) {
+      const msg = String(r.message || "Gagal menyimpan ke Sheet");
+      return refuse(msg, /tidak ditemukan|sudah ada|tidak bisa diubah|belum bisa|sibuk/i.test(msg) ? 409 : 502);
+    }
+    if (!okRow(r)) return refuse(`Belum tersimpan: ${NOT_INSTALLED}`, 502);
     // Sinkron saklar web ke DB (produk lama yang sudah ada di web).
     const sku = String(r.sku || appSku(val.app, val.paket));
     let hiddenChanged = 0;
@@ -209,7 +220,11 @@ export async function handleManualProducts(action, params, actor, deps = {}) {
     const v = validateStatus(p);
     if (v.error) return refuse(v.error);
     const r = await call({ action: "manual_product_status", ...v.value }, { timeoutMs: 45_000 });
-    if (!r.success) return refuse(r.message, /tidak ditemukan/i.test(r.message) ? 404 : 502);
+    if (r.success !== true) {
+      const msg = String(r.message || "Gagal mengubah status di Sheet");
+      return refuse(msg, /tidak ditemukan/i.test(msg) ? 404 : /sibuk/i.test(msg) ? 409 : 502);
+    }
+    if (!okRow(r)) return refuse(`Status belum berubah: ${NOT_INSTALLED}`, 502);
     if (r.before !== r.status) await audit(db, actor, "manual_product_status", { tab: v.value.tab, label: v.value.label, status: r.before }, { status: r.status });
     return ok(`${v.value.label}: ${v.value.status}`, { before: r.before ?? null, status: r.status ?? v.value.status });
   }

@@ -146,7 +146,7 @@ test("save: pesan Apps Script diteruskan (app baru sebelum kolom web siap → 40
 });
 
 test("status: toggle diteruskan + audit hanya bila berubah", async () => {
-  const s = setup({ script: (p) => ({ success: true, before: "AKTIF", status: p.status }) });
+  const s = setup({ script: (p) => ({ success: true, row: 3, before: "AKTIF", status: p.status }) });
   const r = await M.handleManualProducts("manual_product_status", { tab: "PRODUK LAIN", label: "JOKI MLBB | Duo Boost Epic per Star", status: "HABIS" }, actor, s.deps);
   assert.equal(r.status, 200);
   assert.deepEqual(s.calls[0].payload, { action: "manual_product_status", tab: "PRODUK LAIN", label: "JOKI MLBB | Duo Boost Epic per Star", status: "HABIS" });
@@ -161,4 +161,25 @@ test("admin-api merutekan manual_product_* ke modul ini (sebelum manual_*)", () 
   const b = src.indexOf('action.startsWith("manual_")');
   assert.ok(a > 0 && b > a);
   assert.match(src, /handleManualProducts\(action, body\?\.params, actor\)/);
+});
+
+test("balasan Apps Script tanpa bentuk yang benar = gagal, bukan disimpan", async () => {
+  // doPost lama (rute belum dipasang) bisa membalas {success:true} tanpa data.
+  for (const [action, params] of [
+    ["manual_product_list", {}],
+    ["manual_product_save", { app: "Netflix", paket: "1 Day", harga: 5000 }],
+    ["manual_product_status", { tab: "SKY ID", label: "SKY ID | Single Pass", status: "HABIS" }],
+  ]) {
+    for (const reply of [{ success: true }, { items: [] }, { success: "true", apps: [], row: 2 }, { success: true, row: "x" }]) {
+      const s = setup({ script: () => reply });
+      const r = await M.handleManualProducts(action, params, actor, s.deps);
+      assert.equal(r.ok, false, `${action} ${JSON.stringify(reply)}`);
+      assert.doesNotMatch(r.message, /disimpan|ditambahkan/);
+      assert.equal(s.db.tables.admin_audit_log.length, 0);
+    }
+  }
+  const busy = setup({ script: () => ({ success: false, message: "Sheet sedang sibuk, coba lagi" }) });
+  const rb = await M.handleManualProducts("manual_product_save", { app: "Netflix", paket: "1 Day", harga: 5000 }, actor, busy.deps);
+  assert.equal(rb.status, 409);
+  assert.match(rb.message, /sibuk/);
 });
