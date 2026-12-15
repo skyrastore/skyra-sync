@@ -472,13 +472,13 @@ export function proofPathValid(path, orderId, service, day, isBonus) {
 // ── Split / refund (port splitOrderJoki, adminForceRefund, requestRefund, approveRefund) ──
 /** splitOrderJoki lama: rencana handover. rate = getOrderCost. */
 export function splitPlan({ j, slots, rate, newWorkerId }) {
-  if (!j.worker_id) return { ok: false, reason: "No worker assigned. Use Reassign instead." };
-  if (j.worker_id === newWorkerId) return { ok: false, reason: "Already assigned." };
-  if (!["running", "waiting"].includes(j.queue_status)) return { ok: false, reason: `Cannot split — status is ${j.queue_status}` };
+  if (!j.worker_id) return { ok: false, reason: "Belum ada worker. Pakai Reassign." };
+  if (j.worker_id === newWorkerId) return { ok: false, reason: "Sudah dipegang worker ini." };
+  if (!["running", "waiting"].includes(j.queue_status)) return { ok: false, reason: `Tidak bisa di-split — status ${j.queue_status}` };
   if (j.split_worker_id) return { ok: false, reason: "Sudah di-split. Tidak bisa di-split lagi." };
   const total = servicesTotal(slots);
   const done = servicesUploaded(slots);
-  if (done <= 0) return { ok: false, reason: "Belum ada slot upload. Pakai Reassign instead." };
+  if (done <= 0) return { ok: false, reason: "Belum ada slot upload. Pakai Reassign." };
   if (done >= total) return { ok: false, reason: "Semua slot udah selesai. Tidak bisa di-split." };
   const remaining = total - done;
   return { ok: true, total, done, remaining, amount: Math.round((Number(rate) * remaining) / total) };
@@ -492,12 +492,12 @@ export function resplitPlan({ slots, rate }) {
 }
 /** Refund penuh admin (adminForceRefund / approveRefund / cancel paid): alasan tolak atau null. */
 export function fullRefundBlock({ order, j, slots }) {
-  if (!order?.paid_at) return "Not paid.";
-  if (j.queue_status === "cancelled" || order.status === "cancelled") return "Order already cancelled.";
-  if (j.queue_status === "done" || order.status === "done") return "Cannot refund completed order.";
-  if (j.complaint === "refund" || order.refunded_at) return "Already refunded.";
+  if (!order?.paid_at) return "Order belum dibayar.";
+  if (j.queue_status === "cancelled" || order.status === "cancelled") return "Order sudah dibatalkan.";
+  if (j.queue_status === "done" || order.status === "done") return "Order sudah Completed, tidak bisa di-refund.";
+  if (j.complaint === "refund" || order.refunded_at) return "Sudah di-refund.";
   const done = servicesUploaded(slots);
-  if (done > 0) return `Cannot refund — worker already started (${done} slot done).`;
+  if (done > 0) return `Tidak bisa refund — worker sudah mulai (${done} slot selesai).`;
   return null;
 }
 const INTL = new Set(["paypal", "wise", "legacy_paypal", "legacy_wise"]);
