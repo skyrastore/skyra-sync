@@ -23,6 +23,7 @@
 
 import { WIB_OFFSET_MS } from "./logic.js";
 import { receivedIdr, isIpaymuQris, PAYPAL_RATE_IDR } from "../money.js";
+import { callWithLockRetry } from "../apps-script-lock-retry.js";
 
 export { PAYPAL_RATE_IDR };
 const COUNTED = ["paid", "fulfilling", "done"];
@@ -74,7 +75,7 @@ function gatewayIsProduction(env = process.env) {
  * Kirim ulang semua order Heart web yang masih bisa berubah (belum selesai/batal) atau
  * berubah dalam `windowDays` hari terakhir. Dipanggil cron (lihat cron.js).
  */
-export async function syncHeartSheet({ windowDays = 45, supabase, fetchImpl = fetch, env = process.env } = {}) {
+export async function syncHeartSheet({ windowDays = 45, supabase, fetchImpl = fetch, env = process.env, lockSleep } = {}) {
   const url = env.APPS_SCRIPT_URL;
   const key = env.APPS_SCRIPT_SECRET;
   if (!url || !key) return { message: "APPS_SCRIPT belum di-set", pushed: 0 };
@@ -108,8 +109,12 @@ export async function syncHeartSheet({ windowDays = 45, supabase, fetchImpl = fe
   const byId = Object.fromEntries(hs.map((h) => [h.order_id, h]));
   const rows = orders.map((o) => heartSheetRow(o, byId[o.id], wName[byId[o.id]?.worker_id])).filter(Boolean);
   if (!rows.length) return { message: "tidak ada baris web", pushed: 0 };
-  const res = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "upsert_heart_orders", key, rows }), redirect: "follow" });
-  const data = await res.json();
+  // Kunci script LPH sedang dipakai aksi lain → coba lagi 2× (jeda 20–40 dtk) sebelum gagal.
+  const body = JSON.stringify({ action: "upsert_heart_orders", key, rows });
+  const { data } = await callWithLockRetry(
+    async () => (await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, redirect: "follow" })).json(),
+    { label: "heart-web-sheet", sleep: lockSleep },
+  );
   if (data.error) throw new Error(`HEART WEB Apps Script: ${data.error}`);
   return { message: `HEART WEB: ${rows.length} baris (baru ${data.inserted ?? "?"}, ubah ${data.updated ?? "?"})`, pushed: rows.length, ...data };
 }

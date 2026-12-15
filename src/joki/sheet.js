@@ -18,6 +18,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { receivedIdr, isIpaymuQris, PAYPAL_RATE_IDR } from "../money.js";
+import { callWithLockRetry } from "../apps-script-lock-retry.js";
 
 export { PAYPAL_RATE_IDR };
 const COUNTED = ["paid", "fulfilling", "done"];
@@ -55,7 +56,7 @@ function gatewayIsProduction(env = process.env) {
   return (env.DOKU_ENV || "sandbox").toLowerCase() === "production" || (env.IPAYMU_ENV || "sandbox").toLowerCase() === "production";
 }
 
-export async function syncJokiSheet({ windowDays = 45, supabase, fetchImpl = fetch, env = process.env } = {}) {
+export async function syncJokiSheet({ windowDays = 45, supabase, fetchImpl = fetch, env = process.env, lockSleep } = {}) {
   const url = env.APPS_SCRIPT_URL;
   const key = env.APPS_SCRIPT_SECRET;
   if (!url || !key) return { message: "APPS_SCRIPT belum di-set", pushed: 0 };
@@ -89,8 +90,12 @@ export async function syncJokiSheet({ windowDays = 45, supabase, fetchImpl = fet
   const jBy = Object.fromEntries(js.map((j) => [j.order_id, j]));
   const rows = all.map((o) => jokiSheetRow(o, jBy[o.id], wName[jBy[o.id]?.worker_id], new Date())).filter(Boolean);
   if (!rows.length) return { message: "tidak ada baris web", pushed: 0 };
-  const res = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "upsert_joki_orders", key, rows }), redirect: "follow" });
-  const data = await res.json();
+  // Kunci script LPH sedang dipakai aksi lain → coba lagi 2× (jeda 20–40 dtk) sebelum gagal.
+  const body = JSON.stringify({ action: "upsert_joki_orders", key, rows });
+  const { data } = await callWithLockRetry(
+    async () => (await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, redirect: "follow" })).json(),
+    { label: "joki-web-sheet", sleep: lockSleep },
+  );
   if (data.error) throw new Error(`JOKI WEB Apps Script: ${data.error}`);
   return { message: `JOKI WEB: ${rows.length} baris (baru ${data.inserted ?? "?"}, ubah ${data.updated ?? "?"})`, pushed: rows.length, ...data };
 }
