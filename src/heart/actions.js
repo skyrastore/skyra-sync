@@ -381,14 +381,19 @@ export async function dailyReminder(now = new Date()) {
       .select("order_id, qty, sent, daily_limit, last_delivery_at, customer_name, bot_added")
       .eq("worker_id", w.id)
       .in("product_type", ["reguler", "event"])
-      .eq("queue_status", "running")
-      .eq("bot_added", true);
-    const due = (data || []).filter((h) => L.canSendToday(h.last_delivery_at, new Date(), st.resetHour));
-    if (!due.length) continue;
-    const { data: os } = await supabase.from("orders").select("id, order_code").in("id", due.map((h) => h.order_id));
+      .eq("queue_status", "running");
+    // Bot sudah di-add + jatah hari ini belum dikirim → kirim. Bot BELUM di-add → ikut
+    // diingatkan (keputusan owner 15/12: tanpa tunggu 24 jam), karena kiriman harian baru
+    // bisa jalan setelah bot di-add.
+    const rows = data || [];
+    const due = rows.filter((h) => h.bot_added && L.canSendToday(h.last_delivery_at, new Date(), st.resetHour));
+    const needBot = rows.filter((h) => !h.bot_added);
+    if (!due.length && !needBot.length) continue;
+    const { data: os } = await supabase.from("orders").select("id, order_code").in("id", [...due, ...needBot].map((h) => h.order_id));
     const code = Object.fromEntries((os || []).map((o) => [o.id, o.order_code]));
     const items = due.map((h) => ({ order_code: code[h.order_id] || h.order_id.slice(0, 8), customer_name: h.customer_name, sent: h.sent, qty: h.qty, daily: Math.min(h.daily_limit || 0, h.qty - h.sent) }));
-    await side(sendHeart(w.tg_chat_id, buildDailyReminder(w.name, items)), "reminder");
+    const addBot = needBot.map((h) => ({ order_code: code[h.order_id] || h.order_id.slice(0, 8), customer_name: h.customer_name, qty: h.qty }));
+    await side(sendHeart(w.tg_chat_id, buildDailyReminder(w.name, items, addBot)), "reminder");
     sent++;
   }
   return ok(`pengingat ke ${sent} worker`);
@@ -693,6 +698,7 @@ function workerSelf(w) {
     open: { instant: w.open_instant, special: w.open_special, reguler: w.open_reguler, event: w.open_event },
     limit: { instant: w.limit_instant, special: w.limit_special, reguler: w.limit_reguler },
     telegram_linked: !!w.tg_chat_id,
+    wa_group_url: w.wa_group_url || null,
   };
 }
 // Worker hanya melihat mode bayangan on/off + waktu sinkron sukses terakhir; error mentah
@@ -1176,7 +1182,15 @@ async function refundReject(p, actor) {
 }
 
 // ═══ WORKER ADMIN (tambah / ubah / resign) ═════════════════
-const WORKER_EDITABLE = ["tg_chat_id", "limit_instant", "limit_special", "limit_reguler", "open_instant", "open_special", "open_reguler", "open_event", "rate_mode", "rate_pct", "rate_instant_100", "rate_special_100", "rate_reguler_100", "rate_event_100", "sort_order"];
+const WORKER_EDITABLE = ["tg_chat_id", "wa_group_url", "limit_instant", "limit_special", "limit_reguler", "open_instant", "open_special", "open_reguler", "open_event", "rate_mode", "rate_pct", "rate_instant_100", "rate_special_100", "rate_reguler_100", "rate_event_100", "sort_order"];
+// Link grup WA worker (parity Joki 15/12; kolom heart_workers.wa_group_url, migrasi 2026121510).
+// Kosong → null (hapus). Hanya https chat.whatsapp.com / wa.me (sama dengan CHECK di DB).
+export const WA_GROUP_RE = /^https:\/\/(chat\.whatsapp\.com|wa\.me)\//;
+export function normWaGroupUrl(v) {
+  const s = String(v ?? "").trim().slice(0, 300);
+  if (!s) return { value: null };
+  return WA_GROUP_RE.test(s) ? { value: s } : { error: "Link grup WA harus diawali https://chat.whatsapp.com/ atau https://wa.me/" };
+}
 function pickWorkerFields(p) {
   const out = {};
   for (const k of WORKER_EDITABLE) if (p[k] !== undefined) out[k] = p[k];
@@ -1202,7 +1216,14 @@ async function workerCreate(p, actor) {
   if (joki) return refuse(joki);
   const { data: resigned } = await supabase.from("heart_workers").select("id").eq("name", name).maybeSingle();
   if (resigned) return refuse("Nama sudah dipakai (termasuk worker lama).");
-  const { data: w, error } = await supabase.from("heart_workers").insert({ name, email, status: "active", ...pickWorkerFields(p) }).select("*").single();
+  const fields = pickWorkerFields(p);
+  if (fields.wa_group_url !== undefined) {
+    const g = normWaGroupUrl(fields.wa_group_url);
+    if (g.error) return refuse(g.error, 400);
+    if (g.value) fields.wa_group_url = g.value;
+    else delete fields.wa_group_url;
+  }
+  const { data: w, error } = await supabase.from("heart_workers").insert({ name, email, status: "active", ...fields }).select("*").single();
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   const { error: e2 } = await supabase.from("heart_worker_whitelist").insert({ email, worker_id: w.id, created_by: isUuid(actor?.user_id) ? actor.user_id : null });
   if (e2) {
@@ -1217,6 +1238,11 @@ async function workerUpdate(p, actor) {
   const w = await loadWorker(p.worker_id);
   if (!w) return refuse("Worker tidak ditemukan", 404);
   const patch = pickWorkerFields(p);
+  if (patch.wa_group_url !== undefined) {
+    const g = normWaGroupUrl(patch.wa_group_url);
+    if (g.error) return refuse(g.error, 400);
+    patch.wa_group_url = g.value;
+  }
   if (!Object.keys(patch).length) return refuse("Tidak ada perubahan", 400);
   const { error } = await supabase.from("heart_workers").update(patch).eq("id", w.id);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
