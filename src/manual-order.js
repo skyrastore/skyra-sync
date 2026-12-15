@@ -113,7 +113,7 @@ export const LEGACY_CODE_PREFIX = "MS-";
 const codeFromRef = (ref) => `${LEGACY_CODE_PREFIX}${String(ref).replace(/[^A-Za-z0-9-]/g, "")}`.slice(0, 40);
 
 // ── Apps Script ──
-async function callScript(payload, { fetchImpl = fetch, timeoutMs = 30_000 } = {}) {
+export async function callScript(payload, { fetchImpl = fetch, timeoutMs = 30_000 } = {}) {
   const url = APPS_SCRIPT_URL();
   const key = APPS_SCRIPT_SECRET();
   if (!url || !key) return { success: false, message: "Apps Script belum dikonfigurasi" };

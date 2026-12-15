@@ -17,6 +17,7 @@ import { handleHeartAdmin } from "./heart/api.js";
 import { handleJokiAdmin } from "./joki/api.js";
 import { sendTestPush } from "./admin-push.js";
 import { handleOps } from "./admin-ops.js";
+import { handleManualProducts } from "./manual-products.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REPLAY_TTL_MS = 10 * 60 * 1000;
@@ -90,6 +91,19 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
   if (action.startsWith("ops_")) {
     try {
       const r = await handleOps(action, body?.params, actor);
+      const { status = 200, ...rest } = r || {};
+      console.log(`[admin/action] ${action} by ${actor.label || "?"} → ${status} ${rest.message || ""}`);
+      return respond(res, status, rest);
+    } catch (e) {
+      console.error(`[admin/action] ${action} error:`, e?.message || e);
+      return respond(res, 500, { ok: false, message: "server error" });
+    }
+  }
+
+  // Produk manual (panel): manual_product_list / _save / _status → Apps Script LPH.
+  if (action.startsWith("manual_product_")) {
+    try {
+      const r = await handleManualProducts(action, body?.params, actor);
       const { status = 200, ...rest } = r || {};
       console.log(`[admin/action] ${action} by ${actor.label || "?"} → ${status} ${rest.message || ""}`);
       return respond(res, status, rest);
