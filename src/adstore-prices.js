@@ -41,10 +41,24 @@ const decode = (s) =>
     .replace(/&#0?39;|&apos;/g, "'")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/\s+/g, " ")
     .trim();
 
 export const normName = (s) => decode(s).toLowerCase();
+
+// Teks harga → angka. Hanya SATU kelompok angka yang diterima ("12500", "Rp 12.500",
+// "12.500,00"); dua angka (harga coret + diskon) atau di luar Rp100–Rp50jt → null.
+export const MIN_PRICE = 100;
+export const MAX_PRICE = 50_000_000;
+export function parsePrice(text) {
+  const groups = String(text || "").match(/\d[\d.,]*/g) || [];
+  if (groups.length !== 1) return null;
+  const g = groups[0].replace(/[.,]\d{2}$/.test(groups[0]) && /[.,]\d{3}/.test(groups[0]) ? /[.,]\d{2}$/ : /$^/, "");
+  const n = Number(g.replace(/[.,]/g, ""));
+  return Number.isFinite(n) && n >= MIN_PRICE && n <= MAX_PRICE ? n : null;
+}
 
 // HTML halaman game adstore → Map(nama → harga). Produk tanpa nama ("1"/kosong)
 // dan harga bukan angka dilewati. Daftar muncul dua kali di halaman: duplikat
@@ -52,16 +66,16 @@ export const normName = (s) => decode(s).toLowerCase();
 export function parseAdstore(html) {
   const out = new Map();
   const bad = new Set();
-  const re = /<input\b[^>]*\bname=["']product["'][^>]*>\s*<label\b[^>]*>([\s\S]*?)<\/label>/gi;
+  // Nilai atribut boleh berisi ">" (mis. onchange="a=>b"): lewati string berkutip utuh.
+  const ATTRS = `(?:[^>"']|"[^"]*"|'[^']*')*`;
+  const re = new RegExp(`<input\\b${ATTRS}?\\sname=["']product["']${ATTRS}>\\s*<label\\b${ATTRS}>([\\s\\S]*?)<\\/label>`, "gi");
   let m;
   while ((m = re.exec(String(html || "")))) {
     const anchors = [...m[1].matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)].map((a) => decode(a[1]));
     if (anchors.length < 2) continue;
     const name = anchors[0];
-    const digits = anchors[1].replace(/[^\d]/g, "");
-    if (!name || /^\d+$/.test(name) || !digits) continue;
-    const price = Number(digits);
-    if (!(price > 0)) continue;
+    const price = parsePrice(anchors[1]);
+    if (!name || /^\d+$/.test(name) || price == null) continue;
     if (out.has(name) && out.get(name) !== price) bad.add(name);
     else out.set(name, price);
   }
@@ -192,9 +206,18 @@ export function startAdstorePrices(env = process.env) {
     console.log("💲 Cek harga adstore: MATI (ADSTORE_PRICES_ENABLED=false)");
     return null;
   }
-  const schedule = env.ADSTORE_PRICES_CRON || "23 * * * *";
-  console.log(`💲 Cek harga adstore: ${schedule} (WIB)`);
-  return cron.schedule(schedule, () => {
-    runAdstorePrices().catch((e) => console.error("[adstore] run error:", e?.message || e));
-  }, { timezone: "Asia/Jakarta" });
+  let schedule = env.ADSTORE_PRICES_CRON || "23 * * * *";
+  if (!cron.validate(schedule)) {
+    console.error(`[adstore] ADSTORE_PRICES_CRON tidak valid ("${schedule}") — pakai default 23 * * * *`);
+    schedule = "23 * * * *";
+  }
+  try {
+    console.log(`💲 Cek harga adstore: ${schedule} (WIB)`);
+    return cron.schedule(schedule, () => {
+      runAdstorePrices().catch((e) => console.error("[adstore] run error:", e?.message || e));
+    }, { timezone: "Asia/Jakarta" });
+  } catch (e) {
+    console.error("[adstore] gagal menjadwalkan:", e?.message || e);
+    return null;
+  }
 }

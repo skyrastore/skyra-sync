@@ -16,8 +16,8 @@ test("parseAdstore: nama + harga, duplikat digabung, entri tanpa nama dibuang, e
   assert.deepEqual(Object.fromEntries(m), { "180 Heart Diamond": 48900, "Flower + Flow pack": 243000, "Tom & Jerry": 1250 });
   assert.equal(A.parseAdstore("<html>tidak ada</html>").size, 0);
   // Nama sama, harga beda di halaman yang sama → tidak pasti → dibuang.
-  const amb = A.parseAdstore(block("X", "100", 1) + block("X", "200", 2) + block("Y", "5", 3));
-  assert.deepEqual(Object.fromEntries(amb), { Y: 5 });
+  const amb = A.parseAdstore(block("X", "1000", 1) + block("X", "2000", 2) + block("Y", "5000", 3));
+  assert.deepEqual(Object.fromEntries(amb), { Y: 5000 });
 });
 
 test("agree + robuxPer100", () => {
@@ -59,10 +59,10 @@ test("checkSource: Robux kirim per100; Heartopia kirim map harga; tanpa peringat
 test("checkSource: dua bacaan beda → produk itu tidak dikirim; halaman gagal → peringatan 1×/hari, tanpa angka harga", async () => {
   A._resetAdstoreAlerts();
   const calls = [], alerts = [];
-  const flip = (i) => ({ ok: true, html: page([["A", i % 2 ? "100" : "999"], ["B", "50"]]) });
+  const flip = (i) => ({ ok: true, html: page([["A", i % 2 ? "1000" : "9990"], ["B", "5000"]]) });
   const d = deps({ pages: { heartopia: flip, "sky-childern-of-the-light": { ok: false, reason: "HTTP 503" } }, calls, alerts });
   await A.checkSource(A.ADSTORE_SOURCES[1], d);
-  assert.deepEqual(calls[0].prices, { B: 50 });
+  assert.deepEqual(calls[0].prices, { B: 5000 });
   const r = await A.checkSource(A.ADSTORE_SOURCES[2], d);
   assert.equal(r.ok, false);
   await A.checkSource(A.ADSTORE_SOURCES[2], d); // jam berikutnya, masalah sama → tidak notif lagi
@@ -102,4 +102,27 @@ test("format halaman berubah (tidak ada harga) → peringatan, sheet tidak disen
 
 test("startAdstorePrices: bisa dimatikan lewat env", () => {
   assert.equal(A.startAdstorePrices({ ADSTORE_PRICES_ENABLED: "false" }), null);
+});
+
+test("parsePrice: satu angka saja, format Rp/titik/sen, batas wajar", () => {
+  assert.equal(A.parsePrice(" 12500 "), 12500);
+  assert.equal(A.parsePrice("Rp 12.500"), 12500);
+  assert.equal(A.parsePrice("Rp12.500,00"), 12500);
+  assert.equal(A.parsePrice("1.590.000"), 1590000);
+  assert.equal(A.parsePrice("Rp13.000 Rp12.500"), null, "harga coret + diskon → tidak pasti");
+  assert.equal(A.parsePrice("50"), null);
+  assert.equal(A.parsePrice("999999999"), null);
+  assert.equal(A.parsePrice(""), null);
+});
+
+test("parseAdstore: atribut berisi '>' dan data-name tidak mengecoh; entitas angka", () => {
+  const html = `<input data-name="product" name="x" value="1"><label><a>Salah</a><a>5000</a></label>` +
+    `<input type="radio" onchange="go(v=>v>1)" name="product" value="2"> <label for="p2"><div><a>Tom&#8217;s Pack</a><a>81500</a></div></label>`;
+  assert.deepEqual(Object.fromEntries(A.parseAdstore(html)), { "Tom\u2019s Pack": 81500 });
+});
+
+test("startAdstorePrices: jadwal env salah tidak membuat proses mati", () => {
+  const t = A.startAdstorePrices({ ADSTORE_PRICES_CRON: "bukan cron" });
+  assert.ok(t);
+  t.stop();
 });
