@@ -606,7 +606,7 @@ async function togglePause(worker, p, actor, source) {
 // setWorkerStatus (+ pauseAllRegulerForBanwave)
 async function setWorkStatus(worker, p, actor, source) {
   const status = String(p.status || "").toLowerCase();
-  if (!["running", "banwave", "update", "holiday"].includes(status)) return refuse("Invalid.", 400);
+  if (!["running", "banwave", "update", "holiday"].includes(status)) return refuse("Status tidak valid.", 400);
   const note = p.note ? String(p.note).slice(0, 200) : null;
   const prev = worker.work_status;
   await supabase.from("heart_workers").update({ work_status: status, work_note: note }).eq("id", worker.id);
@@ -1050,9 +1050,9 @@ async function financeAdd(p, actor) {
   const w = await loadWorker(p.worker_id);
   if (!w) return refuse("Worker tidak ditemukan", 404);
   const kind = String(p.kind || "").toLowerCase();
-  if (!["bonus", "deduction", "payment", "withdraw"].includes(kind)) return refuse("Invalid type. Must be: bonus, deduction, payment, withdraw", 400);
+  if (!["bonus", "deduction", "payment", "withdraw"].includes(kind)) return refuse("Jenis tidak valid. Pilih: bonus, deduction, payment, withdraw", 400);
   const amount = Math.abs(Number(p.amount));
-  if (!(amount > 0)) return refuse("Invalid.", 400);
+  if (!(amount > 0)) return refuse("Nominal tidak valid.", 400);
   const month = /^\d{4}-\d{2}$/.test(String(p.month || "")) ? `${p.month}-01` : `${L.monthKeyWib(new Date())}-01`;
   const { data } = await supabase.from("heart_payroll_adjustments").insert({ worker_id: w.id, month, kind, amount_idr: amount, note: p.note ? String(p.note).slice(0, 200) : null, created_by: isUuid(actor?.user_id) ? actor.user_id : null }).select("id").single();
   await audit(actor, "heart_admin", "heart_finance_add", null, null, { worker: w.name, kind, amount, month, id: data?.id });
@@ -1082,10 +1082,10 @@ async function financeVoid(p, actor) {
 async function markPaid(p, actor) {
   const w = await loadWorker(p.worker_id);
   if (!w) return refuse("Worker tidak ditemukan", 404);
-  if (!/^\d{4}-\d{2}$/.test(String(p.month || ""))) return refuse("month YYYY-MM", 400);
+  if (!/^\d{4}-\d{2}$/.test(String(p.month || ""))) return refuse("Format bulan harus YYYY-MM", 400);
   const months = await computePayroll(w.id);
   const m = months.find((x) => x.monthKey === p.month);
-  if (!m) return refuse(`No payroll data for ${p.month}`, 404);
+  if (!m) return refuse(`Belum ada data payroll ${p.month}`, 404);
   if (L.remainingToPay(m) <= 0) return refuse("Sudah lunas (sisa Rp 0)");
   // Atomik di DB: kunci worker + cek total dibayar belum berubah (klik ganda → 'stale').
   const { data, error } = await supabase.rpc("heart_mark_paid", {
@@ -1099,7 +1099,7 @@ async function markPaid(p, actor) {
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   if (!data?.ok) return refuse(data?.code === "already_paid" ? "Sudah lunas (sisa Rp 0)" : "Data payroll berubah (mungkin sudah dibayar) — muat ulang.");
   await audit(actor, "heart_admin", "heart_mark_paid", null, { worker: w.name, month: p.month, balance: m.balance }, { paid: data.amount });
-  return ok(`Paid Rp ${Number(data.amount).toLocaleString("id-ID")} untuk ${p.month}`, { amount: data.amount });
+  return ok(`Dibayar Rp ${Number(data.amount).toLocaleString("id-ID")} untuk ${p.month}`, { amount: data.amount });
 }
 
 // sendMonthlyFinalPayrollHeart: rekap bulan lalu → heart_payroll_months + Telegram.

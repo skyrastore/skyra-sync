@@ -555,7 +555,7 @@ async function setNote(w, p, actor) {
 // setWorkerStatus lama: Running / Holiday saja.
 async function setWorkStatus(w, p, actor, source = "jsky_worker") {
   const s = String(p.status || "").toLowerCase();
-  if (!["running", "holiday"].includes(s)) return refuse("Invalid status. Must be Running or Holiday.", 400);
+  if (!["running", "holiday"].includes(s)) return refuse("Status tidak valid. Pilih Running atau Holiday.", 400);
   if (w.work_status === s) return ok(`${w.name}: ${s}`, { unchanged: true });
   const { error } = await sb().from("jsky_workers").update({ work_status: s }).eq("id", w.id);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 120)}`);
@@ -733,12 +733,12 @@ async function reassign(p, actor) {
   if (error) return error;
   const nw = await loadWorker(p.worker_id);
   if (!nw) return refuse("Worker tidak ditemukan", 404);
-  if (j.worker_id === nw.id) return refuse("Already assigned.");
+  if (j.worker_id === nw.id) return refuse("Sudah dipegang worker ini.");
   if (!["waiting", "running"].includes(j.queue_status)) return refuse(`Status ${j.queue_status} — tidak bisa dipindah.`);
   if (j.split_worker_id) return refuse("Order sudah di-split — tidak bisa reassign (upah dihitung dari Worker asli).");
   if (!order.paid_at) return refuse("Order belum dibayar.");
   const workers = await loadWorkers();
-  if (!L.openWorkers(workers, j.product_label, false).some((w) => w.id === nw.id)) return refuse(`${nw.name} not open for this product.`);
+  if (!L.openWorkers(workers, j.product_label, false).some((w) => w.id === nw.id)) return refuse(`${nw.name} tidak membuka produk ini.`);
   const old = j.worker_id ? workers.find((w) => w.id === j.worker_id) : null;
   const ex = Array.isArray(j.ex_workers) ? [...j.ex_workers] : [];
   if (old && !ex.includes(old.name)) ex.push(old.name);
@@ -761,7 +761,7 @@ async function reassign(p, actor) {
   await audit(actor, "jsky_admin", "jsky_reassign", j.order_id, { worker: old?.name || null }, { worker: nw.name });
   await deleteNotif(j);
   await side(notifyAssigned(nw, order, upd, "new"), "notif worker baru");
-  return ok(`Reassigned to ${nw.name}`);
+  return ok(`Dipindah ke ${nw.name}`);
 }
 
 // splitOrderJoki lama: worker baru = SplitTo, Deduction worker lama + Bonus worker baru (sisa slot).
@@ -771,7 +771,7 @@ async function split(p, actor) {
   const nw = await loadWorker(p.worker_id);
   if (!nw) return refuse("Worker tidak ditemukan", 404);
   const workers = await loadWorkers();
-  if (!L.openWorkers(workers, j.product_label, false).some((w) => w.id === nw.id)) return refuse(`${nw.name} not open for this product.`);
+  if (!L.openWorkers(workers, j.product_label, false).some((w) => w.id === nw.id)) return refuse(`${nw.name} tidak membuka produk ini.`);
   const slots = await slotsFor(j);
   const rate = j.worker_cost_snap != null ? Number(j.worker_cost_snap) : LG.calcProductRate(j.product_label, await ratesMap());
   const plan = L.splitPlan({ j, slots, rate, newWorkerId: nw.id });
@@ -791,7 +791,7 @@ async function split(p, actor) {
   await deleteNotif(j);
   const fresh = await loadJ(j.order_id);
   await side(notifyAssigned(nw, order, fresh || j, "split", plan), "notif split");
-  return ok(`Split: ${nw.name} takes ${plan.remaining}/${plan.total} slot. ${old?.name || "-"} deduction Rp ${plan.amount.toLocaleString("id-ID")}`);
+  return ok(`Split: ${nw.name} mengambil ${plan.remaining}/${plan.total} slot. Potongan ${old?.name || "-"} Rp ${plan.amount.toLocaleString("id-ID")}`);
 }
 
 /** _restoreVoucherFromOrder lama: kurangi used_count voucher (tidak minus) untuk order dibayar yang dibatalkan. */
@@ -829,8 +829,8 @@ async function refundFull(p, actor, { action = "jsky_refund_full", requireReques
   // upload bukti yang masuk di antara cek di atas dan langkah ini (migrasi 2026121506).
   const { data: lock, error: lockErr } = await sb().rpc("jsky_refund_lock", { p_order: j.order_id, p_expect: j.queue_status });
   if (lockErr || !lock?.ok) {
-    if (lock?.code === "started") return refuse(`Cannot refund — worker already started (${lock.count} slot done).`);
-    if (lock?.code === "already") return refuse("Already refunded.");
+    if (lock?.code === "started") return refuse(`Tidak bisa refund — worker sudah mulai (${lock.count} slot selesai).`);
+    if (lock?.code === "already") return refuse("Sudah di-refund.");
     return refuse("Status berubah, muat ulang.");
   }
   const prevStatus = order.status;
@@ -883,7 +883,7 @@ async function refundFull(p, actor, { action = "jsky_refund_full", requireReques
   await deleteNotif(j);
   const holder = effectiveWorkerId(j) ? await loadWorker(effectiveWorkerId(j)) : null;
   if (holder?.tg_chat_id) await side(NT().sendJoki(holder.tg_chat_id, NT().buildCancelMessage(order.order_code), { env: envOf() }), "notif batal");
-  return ok(`Full refund: Rp ${Number(order.total_idr || 0).toLocaleString("id-ID")}`, r.data);
+  return ok(`Refund penuh: Rp ${Number(order.total_idr || 0).toLocaleString("id-ID")}`, r.data);
 }
 async function refundReject(p, actor) {
   const j = await loadJ(p.order_id);
@@ -895,7 +895,7 @@ async function refundReject(p, actor) {
   if (!u) return refuse("Data berubah — muat ulang.");
   await audit(actor, "jsky_admin", "jsky_refund_reject", j.order_id, { complaint: "refund_request" }, { complaint: "refund_rejected", note });
   side(runRouter({ label: "router" }), "router setelah tolak refund");
-  return ok(`Refund rejected`);
+  return ok(`Refund ditolak`);
 }
 // cancelOrder lama: Waiting Payment → batal; Pending (dibayar, belum ada worker) → batal + refund.
 async function cancelOrder(p, actor) {
@@ -911,9 +911,9 @@ async function cancelOrder(p, actor) {
     await sb().from("jsky_orders").update({ queue_status: "cancelled" }).eq("order_id", j.order_id).neq("queue_status", "cancelled");
     await sb().from("jsky_credentials").update({ purge_after: C.purgeAfter(nowDate()) }).eq("order_id", j.order_id).is("purged_at", null);
     await audit(actor, "jsky_admin", "jsky_cancel", j.order_id, { queue_status: j.queue_status, status: order.status }, { queue_status: "cancelled" });
-    return ok("Cancelled.");
+    return ok("Dibatalkan.");
   }
-  if (j.queue_status !== "waiting") return refuse("Cannot cancel — order sudah dikerjakan worker. Pakai Refund (bila belum ada slot).");
+  if (j.queue_status !== "waiting") return refuse("Tidak bisa dibatalkan — order sudah dikerjakan worker. Pakai Refund (bila belum ada slot).");
   return refundFull(p, actor, { action: "jsky_cancel" });
 }
 
@@ -921,7 +921,7 @@ async function cancelOrder(p, actor) {
 async function editOrder(p, actor) {
   const { j, error } = await loadOJ(p.order_id);
   if (error) return error;
-  if (!["running", "waiting"].includes(j.queue_status)) return refuse("Only Running/Pending can be edited.");
+  if (!["running", "waiting"].includes(j.queue_status)) return refuse("Hanya order Running/Pending yang bisa diubah.");
   const patch = {};
   if (p.customer_name !== undefined) patch.customer_name = String(p.customer_name || "").trim().slice(0, 100) || null;
   if (p.customer_note !== undefined) patch.customer_note = redactText(String(p.customer_note || "").slice(0, 200))[0] || null;
@@ -932,17 +932,17 @@ async function editOrder(p, actor) {
     patch.schedule = s;
   }
   if (p.friend_code !== undefined) {
-    if (j.login_method !== "gandeng") return refuse("Invalid field for this login method.", 400);
+    if (j.login_method !== "gandeng") return refuse("Isian tidak berlaku untuk metode login ini.", 400);
     patch.friend_code = String(p.friend_code || "").trim().slice(0, 200) || null;
   }
   if (p.login_platform !== undefined) {
-    if (j.login_method !== "login") return refuse("Invalid field for this login method.", 400);
+    if (j.login_method !== "login") return refuse("Isian tidak berlaku untuk metode login ini.", 400);
     patch.login_platform = String(p.login_platform || "").trim().slice(0, 30) || null;
   }
   const credChange = p.cred_login !== undefined || p.cred_password !== undefined || (p.login_platform !== undefined && j.login_method === "login");
   let newCipher = null;
   if (credChange && (p.cred_login !== undefined || p.cred_password !== undefined)) {
-    if (j.login_method !== "login") return refuse("Invalid field for this login method.", 400);
+    if (j.login_method !== "login") return refuse("Isian tidak berlaku untuk metode login ini.", 400);
     if (!C.credConfigured(envOf())) return refuse("Kunci kredensial belum dipasang di VPS.", 503);
     let cur = { platform: patch.login_platform ?? j.login_platform ?? "", login: "", password: "" };
     const { data: cred } = await sb().from("jsky_credentials").select("ciphertext").eq("order_id", j.order_id).maybeSingle();
@@ -974,7 +974,7 @@ async function editOrder(p, actor) {
   }
   const before = Object.fromEntries(Object.keys(patch).map((k) => [k, j[k] ?? null]));
   await audit(actor, "jsky_admin", "jsky_edit", j.order_id, before, { ...patch, ...(newCipher ? { credentials: "(diganti)" } : {}) });
-  return ok("Order updated.");
+  return ok("Order diperbarui.");
 }
 
 // ── Worker (adminAddWorker / adminEditWorker / status / whitelist) ──
@@ -991,11 +991,11 @@ async function emailTaken(email, exceptWorkerId = null) {
 }
 async function workerCreate(p, actor) {
   const name = String(p.name || "").trim().slice(0, 50);
-  if (!name || name.length < 2) return refuse("Name min 2 chars.", 400);
+  if (!name || name.length < 2) return refuse("Nama minimal 2 huruf.", 400);
   if (/\s/.test(name)) return refuse("Nama hanya boleh 1 kata (tanpa spasi).", 400);
   const all = await loadWorkers();
   const dup = all.find((w) => w.name.toLowerCase() === name.toLowerCase());
-  if (dup) return refuse(dup.status === "resigned" ? `Nama '${name}' di-blacklist (worker resigned). Pakai nama lain.` : `Worker '${name}' already exists.`);
+  if (dup) return refuse(dup.status === "resigned" ? `Nama '${name}' di-blacklist (worker resigned). Pakai nama lain.` : `Worker '${name}' sudah ada.`);
   const email = p.email ? normEmail(p.email) : "";
   if (email) {
     if (!EMAIL_RE.test(email)) return refuse("Email Google tidak valid", 400);
@@ -1022,12 +1022,12 @@ async function workerCreate(p, actor) {
     }
   }
   await audit(actor, "jsky_admin", "jsky_worker_create", null, null, { worker: name, email: email || null });
-  return ok(`Worker '${name}' added.${email ? ` Login Google dengan ${email} untuk masuk panel.` : ""}`, { worker_id: w.id });
+  return ok(`Worker '${name}' ditambahkan.${email ? ` Login Google dengan ${email} untuk masuk panel.` : ""}`, { worker_id: w.id });
 }
 const WORKER_EDITABLE = ["tg_chat_id", "wa_group_url", "open_cr", "open_other", "open_inrush", "sort_order", "work_status"];
 async function workerUpdate(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   const patch = {};
   for (const k of WORKER_EDITABLE) {
     if (p[k] === undefined) continue;
@@ -1035,27 +1035,27 @@ async function workerUpdate(p, actor) {
     else if (k === "sort_order") patch[k] = Math.round(Number(p[k]) || 0);
     else if (k === "work_status") {
       const s = String(p[k]).toLowerCase();
-      if (!["running", "holiday"].includes(s)) return refuse("Invalid status.", 400);
+      if (!["running", "holiday"].includes(s)) return refuse("Status tidak valid.", 400);
       patch[k] = s;
     } else patch[k] = String(p[k] ?? "").trim().slice(0, k === "wa_group_url" ? 300 : 50) || null;
   }
-  if (!Object.keys(patch).length) return refuse("No changes.", 400);
+  if (!Object.keys(patch).length) return refuse("Tidak ada perubahan.", 400);
   const { error } = await sb().from("jsky_workers").update(patch).eq("id", w.id);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   await audit(actor, "jsky_admin", "jsky_worker_update", null, { worker: w.name, ...Object.fromEntries(Object.keys(patch).map((k) => [k, w[k]])) }, { worker: w.name, ...patch });
   if (patch.open_cr || patch.open_other || patch.open_inrush || patch.work_status === "running") side(runRouter({ label: "router" }), "router setelah ubah worker");
-  return ok(`${w.name} updated: ${Object.keys(patch).join(", ")}`);
+  return ok(`${w.name} diperbarui: ${Object.keys(patch).join(", ")}`);
 }
 async function adminAsWorker(fn, p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   return fn(w, p, actor, "jsky_admin");
 }
 async function workerDisable(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   const held = await heldOrders(w.id, L.ACTIVE_QUEUE);
-  if (held.length) return refuse(`Cannot disable: ${held.length} active orders. Reassign first.`);
+  if (held.length) return refuse(`Tidak bisa dinonaktifkan: masih ada ${held.length} order aktif. Pindahkan (reassign) dulu.`);
   const { data: u } = await sb().from("jsky_workers").update({ status: "disabled" }).eq("id", w.id).eq("status", "active").select("id").maybeSingle();
   if (!u) return refuse(`Status ${w.status} — tidak bisa dinonaktifkan.`);
   await audit(actor, "jsky_admin", "jsky_worker_disable", null, { worker: w.name, status: w.status }, { status: "disabled" });
@@ -1063,7 +1063,7 @@ async function workerDisable(p, actor) {
 }
 async function workerEnable(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   const { data: u } = await sb().from("jsky_workers").update({ status: "active" }).eq("id", w.id).eq("status", "disabled").select("id").maybeSingle();
   if (!u) return refuse(`Status ${w.status} — hanya worker nonaktif yang bisa diaktifkan.`);
   await audit(actor, "jsky_admin", "jsky_worker_enable", null, { worker: w.name, status: "disabled" }, { status: "active" });
@@ -1072,10 +1072,10 @@ async function workerEnable(p, actor) {
 // adminDeleteWorker lama: hanya bila tidak ada order aktif; data historis membuat hapus ditolak (FK).
 async function workerDelete(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   if (String(p.confirm_name || "").trim() !== w.name) return refuse("Ketik nama worker persis untuk konfirmasi.", 400);
   const held = await heldOrders(w.id, L.ACTIVE_QUEUE);
-  if (held.length) return refuse(`Cannot delete: ${held.length} active orders. Reassign first.`);
+  if (held.length) return refuse(`Tidak bisa dihapus: masih ada ${held.length} order aktif. Pindahkan (reassign) dulu.`);
   const { count } = await sb().from("jsky_orders").select("order_id", { count: "exact", head: true }).eq("worker_id", w.id);
   const { count: c2 } = await sb().from("jsky_proofs").select("id", { count: "exact", head: true }).eq("worker_id", w.id);
   const { count: c3 } = await sb().from("jsky_finance").select("id", { count: "exact", head: true }).eq("worker_id", w.id);
@@ -1085,7 +1085,7 @@ async function workerDelete(p, actor) {
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   if (w.user_id) await dropWorkerRole(w.user_id);
   await audit(actor, "jsky_admin", "jsky_worker_delete", null, { worker: w.name }, null);
-  return ok(`Worker '${w.name}' deleted.`);
+  return ok(`Worker '${w.name}' dihapus.`);
 }
 /** Cabut role worker hanya bila akun tidak juga worker Heart. */
 async function dropWorkerRole(userId) {
@@ -1096,7 +1096,7 @@ async function dropWorkerRole(userId) {
 // Pasang/ganti/cabut email Google login worker (pola heart whitelistSet).
 async function whitelistSet(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   if (w.status !== "active") return refuse("Hanya worker aktif yang bisa diberi akses login.");
   const email = normEmail(p.email);
   const { data: cur } = await sb().from("jsky_worker_whitelist").select("email, claimed_user_id").eq("worker_id", w.id).maybeSingle();
@@ -1131,7 +1131,7 @@ async function whitelistSet(p, actor) {
 // ── Resign 3 langkah (start → migrate → finalize) ──
 async function resignStart(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   if (w.status === "resigning") return refuse(`${w.name} sudah dalam proses resign.`);
   const { data: u } = await sb().from("jsky_workers").update({ status: "resigning" }).eq("id", w.id).eq("status", "active").select("id").maybeSingle();
   if (!u) return refuse(`${w.name} tidak Active (status: ${w.status}).`);
@@ -1140,7 +1140,7 @@ async function resignStart(p, actor) {
 }
 async function resignCancel(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   const { data: u } = await sb().from("jsky_workers").update({ status: "active" }).eq("id", w.id).eq("status", "resigning").select("id").maybeSingle();
   if (!u) return refuse("Worker bukan dalam proses resign.");
   await audit(actor, "jsky_admin", "jsky_resign_cancel", null, { worker: w.name, status: "resigning" }, { status: "active" });
@@ -1148,7 +1148,7 @@ async function resignCancel(p, actor) {
 }
 async function resignPreview(p) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   const held = await heldOrders(w.id, L.ACTIVE_QUEUE);
   const meta = await orderMeta(held.map((j) => j.order_id));
   const groups = { cr: [], other: [], inrush: [] };
@@ -1162,7 +1162,7 @@ async function resignPreview(p) {
 }
 async function resignMigrate(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   if (w.status !== "resigning") return refuse("Worker harus dalam status Resigning.");
   const target = { cr: p.target_cr, other: p.target_other, inrush: p.target_inrush };
   const held = await heldOrders(w.id, L.ACTIVE_QUEUE);
@@ -1214,7 +1214,7 @@ async function resignMigrate(p, actor) {
 }
 async function resignFinalize(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   if (w.status !== "resigning") return refuse("Worker harus dalam status Resigning.");
   const months = await computePayroll(w, { force: true });
   const amount = L.totalOutstanding(months);
@@ -1227,7 +1227,7 @@ async function resignFinalize(p, actor) {
   }
   payCache = null;
   await audit(actor, "jsky_admin", "jsky_resign_finalize", null, { worker: w.name, status: "resigning" }, { status: "resigned", final_payment: data.final_payment });
-  return ok(data.final_payment > 0 ? `✅ Paid Rp ${Number(data.final_payment).toLocaleString("id-ID")} + ${w.name} resigned (nama di-blacklist).` : `✅ ${w.name} resigned (no balance owed).`, { final_payment: data.final_payment });
+  return ok(data.final_payment > 0 ? `✅ Dibayar Rp ${Number(data.final_payment).toLocaleString("id-ID")} + ${w.name} resigned (nama di-blacklist).` : `✅ ${w.name} resigned (tidak ada sisa upah).`, { final_payment: data.final_payment });
 }
 
 // ── Finance (addFinanceEntry / editFinanceEntry / deleteFinanceEntry) ──
@@ -1249,9 +1249,9 @@ const pinOk = (p) => p.pin_verified === true;
 const PIN_MSG = "PIN owner wajib untuk entri pembayaran/withdraw.";
 async function financeAdd(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
   const kind = String(p.kind || "").toLowerCase();
-  if (!FIN_KINDS.includes(kind)) return refuse("Invalid type. Must be one of: Bonus, Deduction, Payment, Withdraw", 400);
+  if (!FIN_KINDS.includes(kind)) return refuse("Jenis tidak valid. Pilih salah satu: Bonus, Deduction, Payment, Withdraw", 400);
   const amtErr = financeAmountError(p.amount);
   if (amtErr) return refuse(amtErr, 400);
   const amount = Math.round(Number(p.amount));
@@ -1268,16 +1268,16 @@ async function financeEdit(p, actor) {
   const id = Number(p.id);
   if (!Number.isInteger(id) || id <= 0) return refuse("id tidak valid", 400);
   const { data: cur } = await sb().from("jsky_finance").select("*").eq("id", id).maybeSingle();
-  if (!cur) return refuse("Not found.", 404);
+  if (!cur) return refuse("Data tidak ditemukan.", 404);
   const patch = {};
   if (p.worker_id !== undefined) {
     const w = await loadWorker(p.worker_id);
-    if (!w) return refuse("Worker not found.", 404);
+    if (!w) return refuse("Worker tidak ditemukan.", 404);
     patch.worker_id = w.id;
   }
   if (p.kind !== undefined) {
     const k = String(p.kind).toLowerCase();
-    if (!FIN_KINDS.includes(k)) return refuse("Invalid type. Must be one of: Bonus, Deduction, Payment, Withdraw", 400);
+    if (!FIN_KINDS.includes(k)) return refuse("Jenis tidak valid. Pilih salah satu: Bonus, Deduction, Payment, Withdraw", 400);
     patch.kind = k;
   }
   if (p.amount !== undefined) {
@@ -1293,20 +1293,20 @@ async function financeEdit(p, actor) {
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   payCache = null;
   await audit(actor, "jsky_admin", "jsky_finance_edit", null, { id, worker_id: cur.worker_id, kind: cur.kind, amount: Number(cur.amount_idr) }, { id, ...patch });
-  return ok("Entry updated.");
+  return ok("Entri diperbarui.");
 }
 async function financeDelete(p, actor) {
   const id = Number(p.id);
   if (!Number.isInteger(id) || id <= 0) return refuse("id tidak valid", 400);
   const { data: cur } = await sb().from("jsky_finance").select("kind").eq("id", id).maybeSingle();
-  if (!cur) return refuse("Not found.", 404);
+  if (!cur) return refuse("Data tidak ditemukan.", 404);
   // Menghapus pembayaran/withdraw menaikkan sisa upah → ikut wajib PIN.
   if (FIN_PIN_KINDS.has(cur.kind) && !pinOk(p)) return refuse(PIN_MSG, 403);
   const { data } = await sb().from("jsky_finance").delete().eq("id", id).select("*").maybeSingle();
-  if (!data) return refuse("Not found.", 404);
+  if (!data) return refuse("Data tidak ditemukan.", 404);
   payCache = null;
   await audit(actor, "jsky_admin", "jsky_finance_delete", null, { id, worker_id: data.worker_id, kind: data.kind, amount: Number(data.amount_idr), happened_at: data.happened_at }, null);
-  return ok("Entry deleted.");
+  return ok("Entri dihapus.");
 }
 async function financeList(p) {
   let rows = await pageAll(() => {
@@ -1321,24 +1321,24 @@ async function financeList(p) {
 // markWorkerPaidForMonth lama: Payment = sisa bulan itu, tanggal hari terakhir 18:00 WIB.
 async function markMonthPaid(p, actor) {
   const w = await loadWorker(p.worker_id);
-  if (!w) return refuse("Worker not found.", 404);
-  if (!/^\d{4}-\d{2}$/.test(String(p.month || ""))) return refuse("Invalid month format", 400);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
+  if (!/^\d{4}-\d{2}$/.test(String(p.month || ""))) return refuse("Format bulan tidak valid", 400);
   const months = await computePayroll(w, { force: true });
   const m = months.find((x) => x.monthKey === p.month);
-  if (!m) return refuse(`Worker not found in payroll for ${p.month}`, 404);
+  if (!m) return refuse(`Worker tidak ada di payroll ${p.month}`, 404);
   const rem = L.remainingToPay(m);
-  if (rem <= 0) return refuse(`Sudah lunas (paid Rp ${m.paid.toLocaleString("id-ID")} of Rp ${m.owed.toLocaleString("id-ID")})`);
+  if (rem <= 0) return refuse(`Sudah lunas (dibayar Rp ${m.paid.toLocaleString("id-ID")} dari Rp ${m.owed.toLocaleString("id-ID")})`);
   const { data, error } = await sb().rpc("jsky_mark_paid", { p_worker: w.id, p_month: `${p.month}-01`, p_owed: m.owed, p_paid_seen: m.paid, p_entry_at: L.monthPaymentDate(p.month).toISOString(), p_note: L.monthPaymentNote(p.month), p_by: by(actor), p_snapshot: m });
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   if (!data?.ok) return refuse(data?.code === "already_paid" ? "Sudah lunas (sisa Rp 0)" : "Data payroll berubah (mungkin sudah dibayar) — muat ulang.");
   payCache = null;
   await audit(actor, "jsky_admin", "jsky_mark_month_paid", null, { worker: w.name, month: p.month, owed: m.owed, paid: m.paid }, { amount: data.amount });
-  return ok(`Paid Rp ${Number(data.amount).toLocaleString("id-ID")} → ${w.name} (${L.monthPaymentNote(p.month).replace("Payment for ", "")})`, { amount: data.amount });
+  return ok(`Dibayar Rp ${Number(data.amount).toLocaleString("id-ID")} → ${w.name} (${L.monthPaymentNote(p.month).replace("Payment for ", "")})`, { amount: data.amount });
 }
 async function payroll(p) {
   if (isUuid(p.worker_id)) {
     const w = await loadWorker(p.worker_id);
-    if (!w) return refuse("Worker not found.", 404);
+    if (!w) return refuse("Worker tidak ditemukan.", 404);
     return ok("payroll", { worker: w.name, months: await computePayroll(w) });
   }
   const model = await payrollModel();
@@ -1356,11 +1356,11 @@ async function rateSet(p, actor) {
   const service = String(p.service || "").trim().slice(0, 100);
   if (!service) return refuse("Service wajib", 400);
   const rate = Math.round(Number(p.rate_idr));
-  if (!(rate >= 0 && rate <= 50_000_000)) return refuse("Negative values not allowed.", 400);
+  if (!(rate >= 0 && rate <= 50_000_000)) return refuse("Nilai tidak boleh negatif.", 400);
   const { data: prod } = await sb().from("products").select("price_idr").eq("supplier", JOKI_SUPPLIER).eq("name", service).maybeSingle();
-  if (prod && rate > Number(prod.price_idr)) return refuse(`Worker rate (${rate}) cannot exceed customer price (${prod.price_idr}). Negative margin blocked.`);
+  if (prod && rate > Number(prod.price_idr)) return refuse(`Tarif worker (${rate}) tidak boleh melebihi harga jual (${prod.price_idr}). Margin negatif diblokir.`);
   const { data: cur } = await sb().from("jsky_rates").select("rate_idr").eq("service", service).maybeSingle();
-  if (cur && Number(cur.rate_idr) === rate) return ok("No changes.", { unchanged: true });
+  if (cur && Number(cur.rate_idr) === rate) return ok("Tidak ada perubahan.", { unchanged: true });
   const { error } = await sb().from("jsky_rates").upsert({ service, rate_idr: rate, updated_at: nowIso(), updated_by: by(actor) });
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   payCache = null;
@@ -1373,12 +1373,12 @@ async function priceSet(p, actor) {
   const patch = {};
   if (p.price_idr !== undefined) {
     const n = Math.round(Number(p.price_idr));
-    if (!(n >= 0 && n <= 50_000_000)) return refuse("Negative values not allowed.", 400);
+    if (!(n >= 0 && n <= 50_000_000)) return refuse("Nilai tidak boleh negatif.", 400);
     patch.price_idr = n;
   }
   if (p.usd_price !== undefined) {
     const n = Number(p.usd_price);
-    if (!(n >= 0 && n <= 10000)) return refuse("Negative values not allowed.", 400);
+    if (!(n >= 0 && n <= 10000)) return refuse("Nilai tidak boleh negatif.", 400);
     patch.usd_price = n;
   }
   if (p.days !== undefined) {
@@ -1391,29 +1391,29 @@ async function priceSet(p, actor) {
   if (p.is_available !== undefined) patch.is_available = boolOf(p.is_available);
   const before = Object.fromEntries(Object.keys(patch).map((k) => [k, prod[k] ?? null]));
   const changed = Object.keys(patch).filter((k) => String(before[k]) !== String(patch[k]));
-  if (!changed.length) return ok("No changes.", { unchanged: true });
+  if (!changed.length) return ok("Tidak ada perubahan.", { unchanged: true });
   if (patch.price_idr !== undefined) {
     const { data: r } = await sb().from("jsky_rates").select("rate_idr").eq("service", prod.name).maybeSingle();
-    if (r && Number(r.rate_idr) > patch.price_idr) return refuse(`Worker rate (${r.rate_idr}) cannot exceed customer price (${patch.price_idr}). Negative margin blocked.`);
+    if (r && Number(r.rate_idr) > patch.price_idr) return refuse(`Tarif worker (${r.rate_idr}) tidak boleh melebihi harga jual (${patch.price_idr}). Margin negatif diblokir.`);
   }
   const { error } = await sb().from("products").update({ ...Object.fromEntries(changed.map((k) => [k, patch[k]])), ...(changed.includes("amount") ? { unit: patch.unit } : {}), updated_at: nowIso() }).eq("id", prod.id);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   othersCache = null;
   await audit(actor, "jsky_admin", "jsky_price_change", null, { product_id: prod.id, name: prod.name, ...Object.fromEntries(changed.map((k) => [k, before[k]])) }, { product_id: prod.id, name: prod.name, ...Object.fromEntries(changed.map((k) => [k, patch[k]])) });
-  return ok(`${prod.name} updated: ${changed.join(", ")}`);
+  return ok(`${prod.name} diperbarui: ${changed.join(", ")}`);
 }
 const CAT_IN = { candle_run: "candle_run", "candle run": "candle_run", other: "other", "other service": "other", in_rush: "in_rush", "in rush service": "in_rush" };
 async function priceAdd(p, actor) {
   const cat = CAT_IN[String(p.category || "").toLowerCase()];
   const name = String(p.name || "").trim().slice(0, 100);
-  if (!cat || !name) return refuse("Category and Name required.", 400);
+  if (!cat || !name) return refuse("Kategori dan Nama wajib diisi.", 400);
   const idr = Math.round(Number(p.price_idr) || 0);
   const usd = Number(p.usd_price) || 0;
   const rate = Math.round(Number(p.rate_idr) || 0);
-  if (idr < 0 || usd < 0 || rate < 0) return refuse("Negative values not allowed.", 400);
-  if (rate > idr) return refuse("Worker rate cannot exceed customer price.", 400);
+  if (idr < 0 || usd < 0 || rate < 0) return refuse("Nilai tidak boleh negatif.", 400);
+  if (rate > idr) return refuse("Tarif worker tidak boleh melebihi harga jual.", 400);
   const { data: all } = await sb().from("products").select("name, sort_order, game_id").eq("supplier", JOKI_SUPPLIER);
-  if ((all || []).some((x) => x.name.toLowerCase() === name.toLowerCase())) return refuse(`Item '${name}' already exists in PriceList.`);
+  if ((all || []).some((x) => x.name.toLowerCase() === name.toLowerCase())) return refuse(`Item '${name}' sudah ada di PriceList.`);
   const { data: g } = await sb().from("games").select("id").eq("slug", JOKI_SLUG).maybeSingle();
   if (!g) return refuse("Game joki-sky tidak ada", 500);
   const days = p.days === undefined || p.days === null || p.days === "" ? null : Math.round(Number(p.days));
@@ -1424,7 +1424,7 @@ async function priceAdd(p, actor) {
   if (rate > 0) await sb().from("jsky_rates").upsert({ service: name, rate_idr: rate, updated_at: nowIso(), updated_by: by(actor) });
   othersCache = null;
   await audit(actor, "jsky_admin", "jsky_price_add", null, null, { product_id: ins.id, name, category: cat, price_idr: idr, usd_price: usd, rate_idr: rate });
-  return ok(`Item '${name}' added.`, { product_id: ins.id });
+  return ok(`Item '${name}' ditambahkan.`, { product_id: ins.id });
 }
 async function rateConfigSet(p, actor) {
   const mode = String(p.mode || "").toLowerCase().trim();
@@ -1443,39 +1443,39 @@ async function promoAdd(p, actor) {
   const v = L.validateBundleRule(p);
   if (!v.ok) return refuse(v.message, 400);
   const { data: ex } = await sb().from("jsky_promo_rules").select("rule_id").eq("rule_id", v.rule_id).maybeSingle();
-  if (ex) return refuse(`RuleID ${v.rule_id} already exists`);
+  if (ex) return refuse(`RuleID ${v.rule_id} sudah ada`);
   const { ok: _o, ...row } = v;
   const { error } = await sb().from("jsky_promo_rules").insert(row);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   await audit(actor, "jsky_admin", "jsky_promo_add", null, null, row);
-  return ok(`Bundle rule ${v.rule_id} added`);
+  return ok(`Bundle rule ${v.rule_id} ditambahkan`);
 }
 async function promoUpdate(p, actor) {
   const id = String(p.rule_id || "").trim().toUpperCase();
   const { data: cur } = await sb().from("jsky_promo_rules").select("*").eq("rule_id", id).maybeSingle();
-  if (!cur) return refuse("Row not found", 404);
+  if (!cur) return refuse("Baris tidak ditemukan", 404);
   const v = L.validateBundleRule({ ...cur, ...p, rule_id: id, active: p.active === undefined ? cur.active : p.active });
   if (!v.ok) return refuse(v.message, 400);
   const { ok: _o, rule_id: _r, ...row } = v;
   const { error } = await sb().from("jsky_promo_rules").update(row).eq("rule_id", id);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   await audit(actor, "jsky_admin", "jsky_promo_update", null, cur, { rule_id: id, ...row });
-  return ok(`Bundle rule ${id} updated`);
+  return ok(`Bundle rule ${id} diperbarui`);
 }
 async function promoToggle(p, actor) {
   const id = String(p.rule_id || "").trim().toUpperCase();
   const { data: cur } = await sb().from("jsky_promo_rules").select("rule_id, active").eq("rule_id", id).maybeSingle();
-  if (!cur) return refuse("Row not found", 404);
+  if (!cur) return refuse("Baris tidak ditemukan", 404);
   await sb().from("jsky_promo_rules").update({ active: !cur.active }).eq("rule_id", id).eq("active", cur.active);
   await audit(actor, "jsky_admin", "jsky_promo_toggle", null, { rule_id: id, active: cur.active }, { rule_id: id, active: !cur.active });
-  return ok(!cur.active ? "Rule enabled" : "Rule disabled", { active: !cur.active });
+  return ok(!cur.active ? "Rule diaktifkan" : "Rule dinonaktifkan", { active: !cur.active });
 }
 async function promoDelete(p, actor) {
   const id = String(p.rule_id || "").trim().toUpperCase();
   const { data } = await sb().from("jsky_promo_rules").delete().eq("rule_id", id).select("*").maybeSingle();
-  if (!data) return refuse("Row not found", 404);
+  if (!data) return refuse("Baris tidak ditemukan", 404);
   await audit(actor, "jsky_admin", "jsky_promo_delete", null, data, null);
-  return ok("Rule deleted");
+  return ok("Rule dihapus");
 }
 
 // ── Blacklist (lama: Settings "Blacklist", dicocokkan setelah normalizeContact) ──
@@ -1485,7 +1485,7 @@ async function blacklistAdd(p, actor) {
   if (!contact && !fc) return refuse("Isi kontak atau friend code", 400);
   if (contact) {
     const { data: ex } = await sb().from("jsky_blacklist").select("id").eq("contact", contact).maybeSingle();
-    if (ex) return refuse("Already blacklisted.");
+    if (ex) return refuse("Sudah ada di blacklist.");
   }
   const { data, error } = await sb().from("jsky_blacklist").insert({ contact, friend_code: fc, reason: p.reason ? String(p.reason).slice(0, 200) : null, created_by: by(actor) }).select("id").single();
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
@@ -1496,7 +1496,7 @@ async function blacklistRemove(p, actor) {
   const id = Number(p.id);
   if (!Number.isInteger(id) || id <= 0) return refuse("id tidak valid", 400);
   const { data } = await sb().from("jsky_blacklist").delete().eq("id", id).select("id, contact, friend_code").maybeSingle();
-  if (!data) return refuse("Not found.", 404);
+  if (!data) return refuse("Data tidak ditemukan.", 404);
   await audit(actor, "jsky_admin", "jsky_blacklist_remove", null, data, null);
   return ok(`${data.contact || data.friend_code} removed.`);
 }
@@ -1549,7 +1549,7 @@ async function settingSet(p, actor) {
   const st = await getSettings(true);
   await setSetting(key, v.value);
   await audit(actor, "jsky_admin", "jsky_setting", null, { key, value: st.raw[key] ?? null }, { key, value: v.value });
-  return ok(`Updated ${key}`);
+  return ok(`${key} diperbarui`);
 }
 
 // ── Detail order admin (slot + foto bertanda tangan + status kredensial, TANPA isi kredensial) ──

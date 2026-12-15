@@ -208,11 +208,11 @@ test("split / refund / kontak / promo rule (port splitOrderJoki, adminForceRefun
   assert.deepEqual(L.splitPlan({ j: { worker_id: "a", queue_status: "running" }, slots, rate: 35000, newWorkerId: "b" }), { ok: true, total: 7, done: 3, remaining: 4, amount: 20000 });
   assert.match(L.splitPlan({ j: { worker_id: "a", queue_status: "running", split_worker_id: "c" }, slots, rate: 1, newWorkerId: "b" }).reason, /split/);
   assert.match(L.splitPlan({ j: { worker_id: "a", queue_status: "running" }, slots: { services: [{ total: 7, uploaded: 0 }] }, rate: 1, newWorkerId: "b" }).reason, /Reassign/);
-  assert.match(L.splitPlan({ j: { worker_id: null, queue_status: "running" }, slots, rate: 1 }).reason, /No worker/);
+  assert.match(L.splitPlan({ j: { worker_id: null, queue_status: "running" }, slots, rate: 1 }).reason, /Belum ada worker/);
   const order = { paid_at: "x", status: "fulfilling", payment_method: "qris_gopay" };
   assert.equal(L.fullRefundBlock({ order, j: { queue_status: "running" }, slots: { services: [{ uploaded: 0 }] } }), null);
-  assert.match(L.fullRefundBlock({ order, j: { queue_status: "running" }, slots }), /already started \(3/);
-  assert.match(L.fullRefundBlock({ order: { ...order, status: "done" }, j: { queue_status: "done" }, slots }), /completed/);
+  assert.match(L.fullRefundBlock({ order, j: { queue_status: "running" }, slots }), /sudah mulai \(3/);
+  assert.match(L.fullRefundBlock({ order: { ...order, status: "done" }, j: { queue_status: "done" }, slots }), /Completed/);
   assert.match(L.buyerRefundBlock({ order: { ...order, payment_method: "paypal" }, j: { queue_status: "running" }, slots: { services: [] } }), /non-refundable/);
   assert.match(L.buyerRefundBlock({ order: { ...order, payment_method: "legacy_wise" }, j: { queue_status: "running" }, slots: { services: [] } }), /non-refundable/);
   assert.match(L.buyerRefundBlock({ order, j: { queue_status: "running", complaint: "refund_rejected" }, slots: { services: [] } }), /already requested/);
@@ -639,7 +639,7 @@ test("reassign / split + payroll proporsional slot (logic.js = getPayrollMonthly
   await up(bayu, 1);
   t.setNow(T0.getTime() + 864e5);
   await up(bayu, 2);
-  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_reassign({ order_id: o.id, worker_id: arta.id }, adminActor)).message, /not open/);
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_reassign({ order_id: o.id, worker_id: arta.id }, adminActor)).message, /tidak membuka/);
   const r = await A.JOKI_ADMIN_ACTIONS.jsky_reassign({ order_id: o.id, worker_id: elia.id }, adminActor);
   assert.equal(r.ok, true, r.message);
   assert.deepEqual((await q1(t.db, `select ex_workers from public.jsky_orders where order_id=$1`, [o.id])).ex_workers, ["Bayu"]);
@@ -667,7 +667,7 @@ test("reassign / split + payroll proporsional slot (logic.js = getPayrollMonthly
   const s = await A.JOKI_ADMIN_ACTIONS.jsky_split({ order_id: o2.id, worker_id: elia.id }, adminActor);
   assert.equal(s.ok, true, s.message);
   assert.match(s.message, /4\/7 slot.*Rp 20\.000/);
-  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_split({ order_id: o2.id, worker_id: arta.id }, adminActor)).message, /not open|split/);
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_split({ order_id: o2.id, worker_id: arta.id }, adminActor)).message, /tidak membuka|split/);
   const fin = (await t.db.query(`select w.name, f.kind, f.amount_idr::int a from public.jsky_finance f join public.jsky_workers w on w.id=f.worker_id order by f.id`)).rows;
   assert.deepEqual(fin.map((x) => [x.name, x.kind, x.a]), [["Bayu", "deduction", 20000], ["Elia", "bonus", 20000]]);
   // setelah split, worker efektif = Elia; Bayu tidak bisa unggah, Elia bisa
@@ -740,7 +740,7 @@ test("refund penuh / approve / reject / cancel + permintaan refund pembeli + rat
   const u = await A.JOKI_WORKER_ACTIONS.proof_upload_url(bayu, { order_id: o2.id, service: "Eden Run", day: 1 }, actorOf(bayu));
   t.storage.from("joki-proof")._put(u.data.path);
   await A.JOKI_WORKER_ACTIONS.proof_commit(bayu, { order_id: o2.id, service: "Eden Run", day: 1, path: u.data.path }, actorOf(bayu));
-  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: o2.id, mode: "manual" }, adminActor)).message, /already started \(1 slot/);
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: o2.id, mode: "manual" }, adminActor)).message, /sudah mulai \(1 slot/);
   assert.match((await B.buyer_refund_request({ order_id: o2.id, verified: true, reason: "x y z" })).message, /already uploaded 1/);
   const pp = await addOrder(t.db, { services: [{ name: "Eden Run" }], method: "paypal" });
   assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: pp.id, mode: "manual" }, adminActor)).message, /PayPal\/Wise/);
@@ -867,19 +867,19 @@ test("admin lain: harga/tarif + audit, promo CRUD, blacklist, settings, finance 
   const t = await setupAll();
   const ADM = A.JOKI_ADMIN_ACTIONS;
   const prod = await q1(t.db, `select id from public.products where supplier='joki-sky' and name='Eden Run'`);
-  assert.match((await ADM.jsky_price_set({ product_id: prod.id, price_idr: 2000 }, adminActor)).message, /Negative margin/);
+  assert.match((await ADM.jsky_price_set({ product_id: prod.id, price_idr: 2000 }, adminActor)).message, /Margin negatif/);
   assert.equal((await ADM.jsky_price_set({ product_id: prod.id, price_idr: 6000, is_available: true }, adminActor)).ok, true);
-  assert.match((await ADM.jsky_rate_set({ service: "Eden Run", rate_idr: 7000 }, adminActor)).message, /cannot exceed/);
+  assert.match((await ADM.jsky_rate_set({ service: "Eden Run", rate_idr: 7000 }, adminActor)).message, /tidak boleh melebihi/);
   assert.equal((await ADM.jsky_rate_set({ service: "Eden Run", rate_idr: 3500 }, adminActor)).ok, true);
   const aud = (await t.db.query(`select action, before, after from public.admin_audit_log where action in ('jsky_price_change','jsky_rate_change') order by created_at`)).rows;
   assert.deepEqual(aud.map((a) => a.action), ["jsky_price_change", "jsky_rate_change"]);
   assert.equal(aud[0].before.price_idr, 5000);
   assert.equal(aud[1].after.rate_idr, 3500);
   assert.equal((await ADM.jsky_price_add({ category: "Other Service", name: "Moon Run", price_idr: 8000, rate_idr: 5000 }, adminActor)).ok, true);
-  assert.match((await ADM.jsky_price_add({ category: "other", name: "moon run", price_idr: 8000 }, adminActor)).message, /already exists/);
+  assert.match((await ADM.jsky_price_add({ category: "other", name: "moon run", price_idr: 8000 }, adminActor)).message, /sudah ada/);
   // promo
   assert.equal((await ADM.jsky_promo_add({ rule_id: "eden5", trigger_service: "Eden Run", trigger_qty: 5, gifts: [{ name: "Shard Run", qty: 1 }], active: true }, adminActor)).ok, true);
-  assert.match((await ADM.jsky_promo_add({ rule_id: "EDEN5", trigger_service: "Eden Run", trigger_qty: 5, gifts: [{ name: "Shard Run", qty: 1 }] }, adminActor)).message, /already exists/);
+  assert.match((await ADM.jsky_promo_add({ rule_id: "EDEN5", trigger_service: "Eden Run", trigger_qty: 5, gifts: [{ name: "Shard Run", qty: 1 }] }, adminActor)).message, /sudah ada/);
   assert.equal((await ADM.jsky_promo_toggle({ rule_id: "EDEN5" }, adminActor)).data.active, false);
   assert.equal((await ADM.jsky_promo_update({ rule_id: "EDEN5", trigger_qty: 3 }, adminActor)).ok, true);
   assert.equal((await q1(t.db, `select trigger_qty, active from public.jsky_promo_rules where rule_id='EDEN5'`)).trigger_qty, 3);
@@ -888,7 +888,7 @@ test("admin lain: harga/tarif + audit, promo CRUD, blacklist, settings, finance 
   const bl = await ADM.jsky_blacklist_add({ contact: "+0812345" }, adminActor);
   assert.equal(bl.ok, true);
   assert.equal(await A.isBlacklisted({ contact: "0812345" }), true);
-  assert.match((await ADM.jsky_blacklist_add({ contact: "812345" }, adminActor)).message, /Already/);
+  assert.match((await ADM.jsky_blacklist_add({ contact: "812345" }, adminActor)).message, /Sudah ada di blacklist/);
   assert.equal((await ADM.jsky_blacklist_remove({ id: bl.data.id }, adminActor)).ok, true);
   // settings: whitelist kunci, tanpa PIN/token
   assert.equal((await ADM.jsky_setting_set({ key: "reset_hour_wib", value: "15" }, adminActor)).ok, true);
@@ -1223,7 +1223,7 @@ test("Tahap 2 #1: refund vs upload bukti — cek slot + ubah status atomik; inse
   });
   const r = await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: o.id, mode: "manual" }, adminActor);
   assert.equal(r.ok, false);
-  assert.match(r.message, /already started \(1 slot/);
+  assert.match(r.message, /sudah mulai \(1 slot/);
   const s = await q1(t.db, `select j.queue_status q, j.complaint, o.status::text st, o.refunded_at from public.jsky_orders j join public.orders o on o.id=j.order_id where j.order_id=$1`, [o.id]);
   assert.deepEqual([s.q, s.complaint, s.st, s.refunded_at], ["running", null, "fulfilling", null]);
   // foto bonus saja (tidak dihitung fullRefundBlock JS) tetap memblokir di RPC
@@ -1231,7 +1231,7 @@ test("Tahap 2 #1: refund vs upload bukti — cek slot + ubah status atomik; inse
   await route();
   await t.db.query(`insert into public.jsky_proofs (order_id, worker_id, service, day, is_bonus, storage_path, source) values ($1,$2,'X',1,true,$3,'live')`, [ob.id, bayu.id, `${ob.id}/bonus-x/1-${uid()}.jpg`]);
   A._setDeps({ db: pgSupabase(t.db, { storage: t.storage }) });
-  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: ob.id, mode: "manual" }, adminActor)).message, /already started/);
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: ob.id, mode: "manual" }, adminActor)).message, /sudah mulai/);
   // (b) refund menang dulu → commit bukti sesudahnya ditolak RPC, file dibuang, tidak ada baris
   const o2 = await addOrder(t.db, { services: [{ name: "Eden Run" }, { name: "Shard Run" }] });
   await route();

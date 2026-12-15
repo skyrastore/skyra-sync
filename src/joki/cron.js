@@ -3,7 +3,7 @@
 // Jadwal WIB:
 //   router 5 mnt · tutup antrean order kedaluwarsa 10 mnt · purge kredensial tiap jam ·
 //   konsistensi 12 jam · backup harian 03:30 · payroll bulanan tgl 1–7 tiap jam :10
-//   (sekali per bulan, kunci jsky_cron_runs) · GC file bukti yatim tiap jam :41 · LPH JOKI WEB 15 mnt.
+//   (sekali per bulan, kunci jsky_cron_runs) · GC file bukti yatim tiap jam :41 · LPH JOKI WEB 15 mnt (:12/:27/:42/:57).
 // MODE BAYANGAN (JOKI_SHADOW=true): HANYA sinkron dari sheet lama tiap 30 menit.
 // Auto-cancel unpaid = expirer orders umum (src/expirer.js) yang berlaku untuk semua game
 // termasuk joki-sky; syncExpired menutup antrean jsky_orders-nya.
@@ -12,6 +12,8 @@
 // ═══════════════════════════════════════════════════════════
 import cron from "node-cron";
 import { jokiEnabled, jokiShadow } from "./enabled.js";
+
+export const JOKI_WEB_SHEET_CRON = "12,27,42,57 * * * *";
 
 /** Rencana jadwal (murni, dites). */
 export function cronPlan(env = process.env) {
@@ -26,7 +28,9 @@ export function cronPlan(env = process.env) {
     ["10 * 1-7 * *", "payroll"],
     ["41 * * * *", "proof-gc"],
   ];
-  if (env.JOKI_SHEET_SYNC !== "false") jobs.push(["*/15 * * * *", "joki-web-sheet"]);
+  // Menit digeser (bukan */15): tidak bareng HEART WEB (4/19/34/49) atau job :00/:05/:10/:41 lain,
+  // supaya kunci script LPH jarang bentrok.
+  if (env.JOKI_SHEET_SYNC !== "false") jobs.push([JOKI_WEB_SHEET_CRON, "joki-web-sheet"]);
   return { mode: "live", jobs };
 }
 

@@ -4,7 +4,7 @@
 //   router 5 mnt · release pre-order 5 mnt · expire tiap jam ·
 //   konsistensi 12 jam · payroll bulanan tgl 1–7 tiap jam (:05; jalan sekali,
 //   gagal → kunci dilepas → diulang jam berikutnya) · pengingat 15:05 ·
-//   backup Minggu 03:00 · LPH HEART WEB tiap 15 menit.
+//   backup Minggu 03:00 · LPH HEART WEB tiap 15 menit (:04/:19/:34/:49).
 // Notif gaji & pengingat harian dijaga heart_cron_runs (job, periode) →
 // tidak dobel walau restart / 2 instance.
 //
@@ -18,6 +18,9 @@
 
 import cron from "node-cron";
 import { heartEnabled, heartShadow } from "./enabled.js";
+
+// LPH HEART WEB tiap 15 menit di menit 4/19/34/49 (JOKI WEB di 12/27/42/57).
+export const HEART_WEB_SHEET_CRON = "4,19,34,49 * * * *";
 
 export async function startHeartCron() {
   if (!heartEnabled()) {
@@ -56,7 +59,9 @@ export async function startHeartCron() {
   cron.schedule("0 3 * * 0", run("backup", async () => (await import("./backup.js")).backupHeart()), tz);
   // Pembukuan LPH tab HEART WEB (Tahap D). HEART_SHEET_SYNC=false untuk mematikan.
   if (process.env.HEART_SHEET_SYNC !== "false") {
-    cron.schedule("*/15 * * * *", run("heart-web-sheet", async () => (await import("./sheet.js")).syncHeartSheet()), tz);
+    // Menit digeser (bukan */15) supaya tidak bareng JOKI WEB (12,27,42,57) maupun
+    // job :00/:05/:10 lain → kunci script LPH jarang bentrok.
+    cron.schedule(HEART_WEB_SHEET_CRON, run("heart-web-sheet", async () => (await import("./sheet.js")).syncHeartSheet()), tz);
   }
   const st = await A.getSettings().catch(() => ({ resetHour: 15 }));
   cron.schedule(`5 ${st.resetHour ?? 15} * * *`, run("pengingat", () => A.dailyReminder()), tz);
