@@ -1336,8 +1336,8 @@ async function financeAdd(p, actor) {
     payCache = null;
     if (error || !data?.id) return { ...refuse(`Gagal: ${String(error?.message || "tidak ada baris tersimpan").slice(0, 160)}`), uncertain: outcomeUnknown(error) };
     await audit(actor, "jsky_admin", "jsky_finance_add", null, null, { id: data.id, worker: w.name, kind, amount, at: at.toISOString() });
-    return ok(`${kind} Rp ${Math.abs(amount).toLocaleString("id-ID")} for ${w.name}`, { id: data.id });
-  });
+    return ok(`${kind} Rp ${Math.abs(amount).toLocaleString("id-ID")} untuk ${w.name}`, { id: data.id });
+  }, { worker_id: w.id, kind, amount, month: p.month, week: p.week, note });
 }
 async function financeEdit(p, actor) {
   const id = Number(p.id);
@@ -1443,7 +1443,7 @@ async function rateSet(p, actor) {
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   payCache = null;
   await audit(actor, "jsky_admin", "jsky_rate_change", null, { service, rate_idr: cur ? Number(cur.rate_idr) : null }, { service, rate_idr: rate });
-  return ok(`${service} rate: Rp ${rate.toLocaleString("id-ID")}`);
+  return ok(`Tarif ${service}: Rp ${rate.toLocaleString("id-ID")}`);
 }
 async function priceSet(p, actor) {
   const prod = await loadProduct(p.product_id);
@@ -1513,7 +1513,7 @@ async function rateConfigSet(p, actor) {
   await setSetting("rate_mode", mode);
   if (mode === "percentage") await setSetting("worker_pct", pct);
   await audit(actor, "jsky_admin", "jsky_rate_config", null, { mode: st.rateMode, pct: st.workerPct }, { mode, pct: mode === "percentage" ? pct : st.workerPct });
-  return ok(`Joki rate mode: ${mode === "percentage" ? `${pct}% dari harga jual IDR` : "per service (tarif worker)"}`);
+  return ok(`Mode tarif Joki: ${mode === "percentage" ? `${pct}% dari harga jual IDR` : "per layanan (tarif worker)"}`);
 }
 
 // ── Promo bundle ──
@@ -1568,7 +1568,7 @@ async function blacklistAdd(p, actor) {
   const { data, error } = await sb().from("jsky_blacklist").insert({ contact, friend_code: fc, reason: p.reason ? String(p.reason).slice(0, 200) : null, created_by: by(actor) }).select("id").single();
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   await audit(actor, "jsky_admin", "jsky_blacklist_add", null, null, { id: data.id, contact, friend_code: fc });
-  return ok(`${contact || fc} blacklisted.`, { id: data.id });
+  return ok(`${contact || fc} masuk blacklist.`, { id: data.id });
 }
 async function blacklistRemove(p, actor) {
   const id = Number(p.id);
@@ -1576,7 +1576,7 @@ async function blacklistRemove(p, actor) {
   const { data } = await sb().from("jsky_blacklist").delete().eq("id", id).select("id, contact, friend_code").maybeSingle();
   if (!data) return refuse("Data tidak ditemukan.", 404);
   await audit(actor, "jsky_admin", "jsky_blacklist_remove", null, data, null);
-  return ok(`${data.contact || data.friend_code} removed.`);
+  return ok(`${data.contact || data.friend_code} dihapus dari blacklist.`);
 }
 /** Dipakai checkout (Tahap C) & tes: kontak / friend code diblokir? */
 export async function isBlacklisted({ contact, friendCode }) {

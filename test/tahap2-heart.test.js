@@ -388,6 +388,12 @@ test("Audit 16/12: heart_finance_add request_id — tanpa tabel klaim tetap jala
   assert.equal(b.data.id, a.data.id);
   assert.equal(b.data.duplicate, true);
   assert.equal(await rows("rid"), 1);
+  assert.match(b.message, /Yang tersimpan: bonus Rp1\.000 untuk /);
+  // Id sama tapi nominal diubah → ditolak jelas (yang tersimpan = isian awal), tidak ada entri baru.
+  const ch = await A.HEART_ADMIN_ACTIONS.heart_finance_add({ worker_id: W2, kind: "bonus", amount: 2000, month: "2026-12", note: "rid", request_id: rid }, admin);
+  assert.equal(ch.status, 409);
+  assert.match(ch.message, /TIDAK disimpan.*bonus Rp1\.000 untuk /);
+  assert.equal(await rows("rid"), 1);
   // Gagal pasti (DB menolak) → klaim dilepas, id yang sama boleh diulang.
   const rid2 = U(9002);
   await db.exec("alter table public.heart_payroll_adjustments add constraint tmp_audit_fail check (amount_idr <> 778)");

@@ -138,7 +138,7 @@ export async function handleOps(action, params, actor, deps = {}) {
         const balance = data?.balance ?? null;
         await audit(db, actor, "wallet_adjust", { email, balance: w0?.balance_idr ?? null }, { email, user_id: u.id, mode, amount, note, balance, request_id: parseRequestId(p.request_id) || null });
         return ok(`${mode === "add" ? "+" : "−"}${fmtIDR(amount)} untuk ${email}. Saldo baru ${fmtIDR(balance)}`, { balance });
-      });
+      }, { email, mode, amount, note });
     }
 
     case "ops_voucher_create": {

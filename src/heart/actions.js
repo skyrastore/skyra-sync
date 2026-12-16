@@ -1129,14 +1129,15 @@ async function financeAdd(p, actor) {
   const amount = Math.abs(Number(p.amount));
   if (!(amount > 0)) return refuse("Nominal tidak valid.", 400);
   const month = /^\d{4}-\d{2}$/.test(String(p.month || "")) ? `${p.month}-01` : `${L.monthKeyWib(new Date())}-01`;
+  const noteTxt = p.note ? String(p.note).slice(0, 200) : null;
   // request_id (UUID per dialog panel): klik ulang / ulang setelah timeout tidak mencatat entri kedua.
   return withRequestClaim(supabase, p.request_id, "heart_finance_add", async () => {
-    const { data, error } = await supabase.from("heart_payroll_adjustments").insert({ worker_id: w.id, month, kind, amount_idr: amount, note: p.note ? String(p.note).slice(0, 200) : null, created_by: isUuid(actor?.user_id) ? actor.user_id : null }).select("id").single();
+    const { data, error } = await supabase.from("heart_payroll_adjustments").insert({ worker_id: w.id, month, kind, amount_idr: amount, note: noteTxt, created_by: isUuid(actor?.user_id) ? actor.user_id : null }).select("id").single();
     // DB menolak → jangan mengaku berhasil dan jangan tulis audit.
     if (error || !data?.id) return { ...refuse(`Gagal menyimpan: ${String(error?.message || "tidak ada baris tersimpan").slice(0, 160)}`), uncertain: outcomeUnknown(error) };
     await audit(actor, "heart_admin", "heart_finance_add", null, null, { worker: w.name, kind, amount, month, id: data.id });
     return ok(`${kind} Rp${amount.toLocaleString("id-ID")} untuk ${w.name}`, { id: data.id });
-  });
+  }, { worker_id: w.id, kind, amount, month, note: noteTxt });
 }
 
 // Batalkan (hapus) satu penyesuaian payroll. PIN dicek di web (route admin heart action).

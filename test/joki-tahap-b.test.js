@@ -1626,6 +1626,14 @@ test("Audit 16/12: jsky_finance_add request_id — tanpa tabel klaim tetap jalan
   assert.match(b.message, /Sudah diproses sebelumnya/);
   assert.equal(b.data.id, a.data.id);
   assert.equal(await n(), 2);
+  // Pesan berbahasa Indonesia dan menyebut persis apa yang tersimpan pertama kali.
+  assert.equal(a.message, "payment Rp 10.000 untuk Bayu");
+  assert.match(b.message, /Yang tersimpan: payment Rp 10\.000 untuk Bayu/);
+  // Id sama tapi nominal diubah → ditolak jelas, tidak ada entri baru.
+  const c = await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "payment", amount: 20000, request_id: rid, pin_verified: true }, adminActor);
+  assert.equal(c.status, 409);
+  assert.match(c.message, /TIDAK disimpan.*payment Rp 10\.000 untuk Bayu/);
+  assert.equal(await n(), 2);
   // Pengulangan tanpa PIN tetap ditolak sebelum menyentuh klaim.
   assert.equal((await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "payment", amount: 10000, request_id: rid }, adminActor)).status, 403);
 });
