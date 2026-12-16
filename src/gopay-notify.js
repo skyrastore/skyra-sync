@@ -12,11 +12,17 @@
 //   - Hanya notif PEMBAYARAN MASUK ke toko kita yang diproses; notif lain
 //     (pencairan, penarikan, refund, promo) diabaikan diam-diam.
 //   - Konfirmasi HANYA bila nominal sama persis dengan tepat 1 order
-//     qris_gopay (pending_payment, atau expired ≤ 24 jam). Selain itu tidak
-//     ada yang dikonfirmasi; owner dapat alert Telegram untuk cek manual.
+//     qris_gopay berstatus pending_payment. Order expired (≤ 24 jam) yang
+//     nominalnya cocok TIDAK dikonfirmasi otomatis (audit 16/12): owner dapat
+//     alert berisi kode order untuk konfirmasi manual dari panel admin.
+//     Selain itu tidak ada yang dikonfirmasi; owner dapat alert untuk cek manual.
 //   - Konfirmasi lewat ORDER_ACTIONS.confirm_paid (logika sama dengan panel
 //     dan bot): guard status, voucher, audit log, notifyPaid, push Sheet.
 //   - Dedup: notif identik (MacroDroid bisa kirim ulang) diproses sekali.
+//     Di memori (30 menit) + persisten: mutasi dengan nominal & posted_at
+//     yang sama dan sudah tercatat 'matched' tidak dikonfirmasi lagi
+//     (kolom gopay_mutations.posted_at, migrasi 2026121610; tanpa kolom itu
+//     pengaman persisten dilewati dan perilaku lama tetap jalan).
 // ═══════════════════════════════════════════════════════════
 
 import crypto from "node:crypto";
@@ -26,6 +32,10 @@ const RATE_LIMIT_PER_MIN = 30;
 const DEDUP_TTL_MS = 30 * 60 * 1000;
 const EXPIRED_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const RECENT_CONFIRM_MS = 15 * 60 * 1000;
+// Jendela dedup persisten. Dibatasi karena format posted_at dari MacroDroid
+// bisa saja hanya jam (berulang tiap hari).
+const POSTED_DEDUP_LOOKBACK_MS = 12 * 60 * 60 * 1000;
+const POSTED_AT_MAX = 100;
 
 const fmtIDR = (n) => "Rp" + Number(n || 0).toLocaleString("id-ID");
 const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
@@ -99,6 +109,28 @@ export function parseBody(raw, contentType = "") {
     posted_at: pick("posted_at", "time", "timestamp"),
   };
 }
+
+// ── Keputusan pencocokan (murni, diuji di test/gopay-mutations.test.js) ──
+// candidates = order qris_gopay dengan total sama persis (pending_payment atau expired ≤ 24 jam).
+// Aturan "tepat 1 kandidat" tetap; yang dikonfirmasi otomatis HANYA pending_payment.
+//   { action: "confirm", order }        tepat 1 kandidat, masih pending_payment
+//   { action: "expired_alert", order }  tepat 1 kandidat tapi sudah expired → alert, konfirmasi manual
+//   { action: "none" }                  tidak ada kandidat
+//   { action: "ambiguous" }             lebih dari 1 kandidat
+export function decideGopayMatch(candidates) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length === 0) return { action: "none" };
+  if (list.length > 1) return { action: "ambiguous" };
+  const order = list[0];
+  if (order.status === "pending_payment") return { action: "confirm", order };
+  if (order.status === "expired") return { action: "expired_alert", order };
+  return { action: "none" };
+}
+
+const postedAtOf = (n) => String(n?.posted_at || "").trim().slice(0, POSTED_AT_MAX);
+// Error "kolom posted_at belum ada" (migrasi 2026121610 belum di-apply).
+const isMissingPostedAt = (error) =>
+  !!error && (error.code === "PGRST204" || error.code === "42703" || /posted_at/i.test(String(error.message || "")));
 
 // ── Guards (in-memory) ──────────────────────────────────────
 const seen = new Map(); // dedup key → ms
@@ -177,17 +209,48 @@ export function makeGopayNotifyHandler(deps) {
   // tidak boleh menghentikan konfirmasi). Panel: Lainnya › Mutasi GoPay.
   async function logMutation(n, amount, result, extra = {}) {
     try {
-      const { error } = await supabase.from("gopay_mutations").insert({
+      const row = {
         amount_idr: Number.isFinite(amount) ? amount : null,
         result,
         order_code: extra.order_code || null,
         candidates: extra.candidates || null,
         notif_title: String(n?.title || "").slice(0, 200),
         notif_text: String(n?.text || "").slice(0, 500),
-      });
+      };
+      const postedAt = postedAtOf(n);
+      let { error } = await supabase.from("gopay_mutations").insert(postedAt ? { ...row, posted_at: postedAt } : row);
+      // Kolom posted_at belum ada (migrasi belum di-apply) → catat tanpa kolom itu.
+      if (error && postedAt && isMissingPostedAt(error)) ({ error } = await supabase.from("gopay_mutations").insert(row));
       if (error) console.warn("[gopay] catat mutasi gagal:", error.message);
     } catch (e) {
       console.warn("[gopay] catat mutasi gagal:", e?.message || e);
+    }
+  }
+
+  // Dedup persisten (tahan restart pm2): notif dengan nominal + posted_at yang sama
+  // sudah pernah tercatat 'matched' → kembalikan baris itu. Gagal baca / kolom belum
+  // ada / notif tanpa posted_at → null (lanjut seperti biasa).
+  async function matchedBefore(n, amount) {
+    const postedAt = postedAtOf(n);
+    if (!postedAt) return null;
+    try {
+      const since = new Date(Date.now() - POSTED_DEDUP_LOOKBACK_MS).toISOString();
+      const { data, error } = await supabase
+        .from("gopay_mutations")
+        .select("order_code")
+        .eq("amount_idr", amount)
+        .eq("posted_at", postedAt)
+        .eq("result", "matched")
+        .gte("received_at", since)
+        .limit(1);
+      if (error) {
+        if (!isMissingPostedAt(error)) console.warn("[gopay] cek dedup persisten gagal:", error.message);
+        return null;
+      }
+      return data && data.length ? data[0] : null;
+    } catch (e) {
+      console.warn("[gopay] cek dedup persisten gagal:", e?.message || e);
+      return null;
     }
   }
 
@@ -222,6 +285,30 @@ export function makeGopayNotifyHandler(deps) {
     }
 
     const amount = parsed.amount;
+    const dup = await matchedBefore(n, amount);
+    if (dup) {
+      console.log(`[gopay] ${amount} posted_at sama sudah pernah cocok (${dup.order_code || "?"}), notif ulang diabaikan`);
+      await logMutation(n, amount, "already", { order_code: dup.order_code || null });
+      // QC 16/12: kalau posted_at ternyata kasar (mis. hanya jam:menit), notif ini bisa saja
+      // pembayaran BARU. Jangan diam: bila ada order lain yang masih menunggu bayar dengan
+      // nominal sama, kabari admin supaya dicek manual (tetap tidak dikonfirmasi otomatis).
+      try {
+        const { data: other } = await supabase
+          .from("orders")
+          .select("order_code")
+          .eq("payment_method", "qris_gopay")
+          .eq("status", "pending_payment")
+          .eq("total_idr", amount)
+          .limit(3);
+        const others = (other || []).map((o) => o.order_code).filter((c) => c && c !== dup.order_code);
+        if (others.length) {
+          await alert(`💰 Notif QRIS GoPay <b>Rp${Number(amount).toLocaleString("id-ID")}</b> dianggap kiriman ulang (${esc(dup.order_code || "?")}), tapi ada order lain yang masih menunggu bayar dengan nominal sama: <code>${esc(others.join(", "))}</code>. Cek mutasi GoPay; kalau memang pembayaran baru, konfirmasi manual dari panel admin.`);
+        }
+      } catch (e) {
+        console.error("[gopay] cek order pending saat notif ulang gagal:", e?.message || e);
+      }
+      return respond(res, 200, { ok: true, matched: false, duplicate: true, already: dup.order_code || null });
+    }
     const since = new Date(Date.now() - EXPIRED_LOOKBACK_MS).toISOString();
     const { data: rows, error } = await supabase
       .from("orders")
@@ -237,9 +324,21 @@ export function makeGopayNotifyHandler(deps) {
       return respond(res, 200, { ok: false, matched: false, message: "lookup failed" });
     }
     const candidates = (rows || []).filter((r) => Number(r.total_idr) === amount);
+    const decision = decideGopayMatch(candidates);
 
-    if (candidates.length !== 1) {
-      if (candidates.length === 0) {
+    if (decision.action === "expired_alert") {
+      // Order sudah expired: JANGAN konfirmasi otomatis (uang ini bisa saja milik
+      // pembayaran lain). Owner memutuskan lewat panel (Lainnya › Mutasi GoPay atau
+      // tombol Konfirmasi bayar di order) — jalur manual tetap menerima order expired.
+      const o = decision.order;
+      console.log(`[gopay] ${amount} cocok dengan ${o.order_code} tapi order sudah expired, tidak dikonfirmasi otomatis`);
+      await logMutation(n, amount, "unmatched", { candidates: [{ order_code: o.order_code, total_idr: Number(o.total_idr), status: o.status }] });
+      await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — nominalnya cocok dengan order <code>${esc(o.order_code)}</code> yang sudah KEDALUWARSA, jadi tidak dikonfirmasi otomatis. Kalau pembayaran ini memang untuk order itu, konfirmasi manual dari panel admin (Lainnya › Mutasi GoPay).`);
+      return respond(res, 200, { ok: true, matched: false, candidates: 1, expired: o.order_code });
+    }
+
+    if (decision.action !== "confirm") {
+      if (decision.action === "none") {
         // Notif telat/ganda untuk order yang barusan sudah dikonfirmasi → diam.
         const recent = new Date(Date.now() - RECENT_CONFIRM_MS).toISOString();
         const { data: done } = await supabase
@@ -275,7 +374,7 @@ export function makeGopayNotifyHandler(deps) {
       return respond(res, 200, { ok: true, matched: false, candidates: candidates.length });
     }
 
-    const order = candidates[0];
+    const order = decision.order;
     const result = await confirmPaid(order.id, {}, { user_id: null, label: "auto-gopay", source: "auto_gopay" });
     if (!result?.ok) {
       // Race: sudah dikonfirmasi lewat panel/bot di detik yang sama → diam.
