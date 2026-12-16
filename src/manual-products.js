@@ -129,12 +129,18 @@ export function validateStockAdd(p) {
 // Stok web (products.stock_qty) ikut naik sebanyak qty — sama dengan ketikan manual
 // kolom STOK ✏️ (onEdit → DB); setValue dari script tidak memicu onEdit.
 // Optimistik: hanya menulis bila stok belum berubah sejak dibaca (order bisa masuk bersamaan).
-export async function bumpDbStock(db, sku, qty) {
+// createdSince: waktu langkah Sheet dimulai. Produk yang dibuat sheet-sync SETELAH itu sudah
+// mengambil stok awal dari kolom STOK ✏️ (yang sudah termasuk tambahan ini) → jangan naikkan
+// lagi (race: pull 5-menit jatuh di antara tulis Sheet dan langkah DB → stok dobel).
+export async function bumpDbStock(db, sku, qty, { createdSince = null } = {}) {
   for (let i = 0; i < 3; i++) {
-    const { data, error } = await db.from("products").select("id, stock_qty").eq("supplier", "manual").eq("supplier_sku", sku).limit(1);
+    const { data, error } = await db.from("products").select("id, stock_qty, created_at").eq("supplier", "manual").eq("supplier_sku", sku).limit(1);
     if (error) return { ok: false, reason: error.message };
     const cur = (data || [])[0];
     if (!cur) return { ok: false, missing: true, reason: "belum ada di web" };
+    if (createdSince && cur.created_at && new Date(cur.created_at).getTime() >= new Date(createdSince).getTime() - 5_000) {
+      return { ok: false, missing: true, fresh: true, reason: "produk baru saja dibuat dari Sheet (stok awal sudah termasuk)" };
+    }
     const before = cur.stock_qty == null ? null : Number(cur.stock_qty);
     const next = (before || 0) + qty;
     let q = db.from("products").update({ stock_qty: next }).eq("id", cur.id);
@@ -343,6 +349,7 @@ export async function handleManualProducts(action, params, actor, deps = {}) {
     if (v.error) return refuse(v.error);
     const val = v.value;
     const label = appLabel(val.app, val.paket);
+    const startedAt = new Date((deps.now ? deps.now() : new Date()).getTime()).toISOString();
     const r = await call({ action: "manual_stock_add", ...val }, { timeoutMs: 45_000 });
     if (r.success !== true) {
       const msg = String(r.message || "Gagal menambah stok di Sheet");
@@ -358,7 +365,9 @@ export async function handleManualProducts(action, params, actor, deps = {}) {
     let db_stock = null;
     let pending = false;
     if (!done && r.d_formula !== true) {
-      const bump = await bumpDbStock(db, val.sku, val.qty);
+      // Juga pada kiriman ulang: Sheet sudah memuat tambahan ini sejak kiriman pertama, jadi
+      // produk yang dibuat sheet-sync sesudah kiriman ini dimulai sudah membawanya.
+      const bump = await bumpDbStock(db, val.sku, val.qty, { createdSince: startedAt });
       if (bump.ok) {
         db_stock = bump.after;
         await audit(db, actor, "manual_stock_add", null, { label, sku: val.sku, qty: val.qty, note: val.note, row: Number(r.row), stok_sheet: sheetStok, stok_web: db_stock, request_id: val.request_id || null });

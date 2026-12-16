@@ -246,3 +246,16 @@ test("manual_stock_add: script belum terpasang → 501 pesan jelas, tanpa audit"
   assert.equal(rb.status, 400);
   assert.equal(bad.calls.length, 0);
 });
+
+test("bumpDbStock: produk yang dibuat sheet-sync setelah langkah Sheet dimulai tidak dinaikkan lagi (race stok dobel)", async () => {
+  const { bumpDbStock } = await import("../src/manual-products.js");
+  const rows = [{ id: "p1", supplier: "manual", supplier_sku: "disney--1-month", stock_qty: 10, created_at: "2026-12-16T05:00:03Z" }];
+  const db = makeDb({ products: rows });
+  const r = await bumpDbStock(db, "disney--1-month", 10, { createdSince: "2026-12-16T05:00:00Z" });
+  assert.equal(r.ok, false);
+  assert.equal(r.missing, true);
+  assert.equal(rows[0].stock_qty, 10, "stok tidak dobel");
+  const old = await bumpDbStock(db, "disney--1-month", 5, { createdSince: "2026-12-16T06:00:00Z" });
+  assert.equal(old.ok, true);
+  assert.equal(rows[0].stock_qty, 15);
+});
