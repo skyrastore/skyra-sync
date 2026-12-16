@@ -10,6 +10,7 @@ import { inquiryPayment, confirmPayment, checkOrder, getDTU, getVoucher, getPPOB
 import { resolveUniplayItem } from "./uniplay-resolver.js";
 import { notifyAdmin } from "./telegram.js";
 import { collectedPerUnitIdr } from "./money.js";
+import { pickResultCode } from "./result-code.js";
 
 const PINCODE = process.env.UNIPLAY_PINCODE;
 
@@ -317,11 +318,34 @@ async function fulfillUniPlay(order) {
   // the old pln_token keys populated for PLN so older callers keep working.
   // trx_number is UniPlay's short reference (e.g. "UPFPADW"); we save it to
   // orders.supplier_ref and show that as the Reference ID.
-  const resultCode =
-    confirmInfo.trx_resp_voucher_code ||
-    confirmInfo.trxRespVoucherCode ||
-    confirmInfo.trx_resp_vouchercode ||
-    null;
+  let resultCode = pickResultCode(confirmInfo);
+  // Voucher: UniPlay kadang belum menyertakan kodenya di jawaban confirm-payment
+  // (order pertama 16/12: status done tanpa kode, padahal kodenya ada di dashboard).
+  // Tanyakan ulang lewat check-order beberapa kali; kalau tetap tidak ada, kabari admin
+  // supaya kodenya diambil manual dari dashboard supplier — jangan diam-diam "selesai".
+  if (!resultCode && isVoucherGame && uniplayOrderId) {
+    for (let i = 0; i < VOUCHER_CODE_RETRIES && !resultCode; i++) {
+      await sleep(VOUCHER_CODE_RETRY_MS);
+      try {
+        const chk = await checkOrder(uniplayOrderId);
+        resultCode = pickResultCode(chk.info);
+        await appendLog(order.id, { action: "voucher_code_check", attempt: i + 1, found: !!resultCode, keys: Object.keys(chk.info || {}) });
+      } catch (err) {
+        await appendLog(order.id, { action: "voucher_code_check", attempt: i + 1, found: false, error: err.message });
+      }
+    }
+    if (!resultCode) {
+      try {
+        await notifyAdmin(
+          `⚠️ <b>Kode voucher belum terbaca</b>\nOrder: <code>${order.order_code}</code>\nProduk: ${order.product_name || denomName}\n` +
+          `Supplier sudah memproses (ref ${confirmInfo.trx_number || "?"}), tapi kodenya tidak ada di jawaban. ` +
+          `Ambil kodenya dari dashboard supplier (Riwayat Transaksi) dan kirim ke pembeli.`,
+        );
+      } catch (e) {
+        console.error("notifyAdmin voucher-code failed:", e?.message || e);
+      }
+    }
+  }
   const resultCustomerName = confirmInfo.username || null;
   const supplierRef =
     confirmInfo.trx_number ||
@@ -379,6 +403,11 @@ async function fulfillUniPlay(order) {
 // ─────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────
+const VOUCHER_CODE_RETRIES = 4;
+const VOUCHER_CODE_RETRY_MS = Number(process.env.VOUCHER_CODE_RETRY_MS || 2500);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+
 async function markFailed(orderId, reason) {
   await supabase
     .from("orders")
