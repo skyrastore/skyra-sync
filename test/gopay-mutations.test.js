@@ -163,7 +163,10 @@ test("notif ulang (posted_at sama) setelah restart → tidak dikonfirmasi lagi",
   assert.equal(r2.body.already, "O1");
   assert.deepEqual(confirmed, ["O1"]);
   assert.equal(sb.inserts[1].result, "already");
-  assert.equal(alerts.length, 0);
+  // QC 16/12: tidak dikonfirmasi, tapi admin dikabari karena O2 masih menunggu bayar dengan nominal sama.
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], /O2/);
+  assert.match(alerts[0], /konfirmasi manual/);
   // posted_at berbeda = pembayaran lain → tetap diproses.
   _resetGuardsForTest();
   const r3 = await h(req({ ...n, posted_at: "2026-12-16 11:40:00" }), {});

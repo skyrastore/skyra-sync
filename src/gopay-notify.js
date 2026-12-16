@@ -289,6 +289,24 @@ export function makeGopayNotifyHandler(deps) {
     if (dup) {
       console.log(`[gopay] ${amount} posted_at sama sudah pernah cocok (${dup.order_code || "?"}), notif ulang diabaikan`);
       await logMutation(n, amount, "already", { order_code: dup.order_code || null });
+      // QC 16/12: kalau posted_at ternyata kasar (mis. hanya jam:menit), notif ini bisa saja
+      // pembayaran BARU. Jangan diam: bila ada order lain yang masih menunggu bayar dengan
+      // nominal sama, kabari admin supaya dicek manual (tetap tidak dikonfirmasi otomatis).
+      try {
+        const { data: other } = await supabase
+          .from("orders")
+          .select("order_code")
+          .eq("payment_method", "qris_gopay")
+          .eq("status", "pending_payment")
+          .eq("total_idr", amount)
+          .limit(3);
+        const others = (other || []).map((o) => o.order_code).filter((c) => c && c !== dup.order_code);
+        if (others.length) {
+          await alert(`💰 Notif QRIS GoPay <b>Rp${Number(amount).toLocaleString("id-ID")}</b> dianggap kiriman ulang (${esc(dup.order_code || "?")}), tapi ada order lain yang masih menunggu bayar dengan nominal sama: <code>${esc(others.join(", "))}</code>. Cek mutasi GoPay; kalau memang pembayaran baru, konfirmasi manual dari panel admin.`);
+        }
+      } catch (e) {
+        console.error("[gopay] cek order pending saat notif ulang gagal:", e?.message || e);
+      }
       return respond(res, 200, { ok: true, matched: false, duplicate: true, already: dup.order_code || null });
     }
     const since = new Date(Date.now() - EXPIRED_LOOKBACK_MS).toISOString();
