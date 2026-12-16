@@ -161,6 +161,7 @@ test("admin-api merutekan manual_product_* ke modul ini (sebelum manual_*)", () 
   const b = src.indexOf('action.startsWith("manual_")');
   assert.ok(a > 0 && b > a);
   assert.match(src, /handleManualProducts\(action, body\?\.params, actor\)/);
+  assert.match(src, /action === "manual_stock_add"/);
 });
 
 test("balasan Apps Script tanpa bentuk yang benar = gagal, bukan disimpan", async () => {
@@ -182,4 +183,66 @@ test("balasan Apps Script tanpa bentuk yang benar = gagal, bukan disimpan", asyn
   const rb = await M.handleManualProducts("manual_product_save", { app: "Netflix", paket: "1 Day", harga: 5000 }, actor, busy.deps);
   assert.equal(rb.status, 409);
   assert.match(rb.message, /sibuk/);
+});
+
+test("validateStockAdd: angka bulat 1–10000, SKU dari app/paket, catatan baru/tambah", () => {
+  const v = M.validateStockAdd({ app: "Disney", paket: "1 Month", qty: "25", baru: true, request_id: "abcdef12-stok" });
+  assert.deepEqual(v.value, { app: "Disney", paket: "1 Month", sku: "disney--1-month", qty: 25, note: "Stok awal", request_id: "abcdef12-stok" });
+  assert.equal(M.validateStockAdd({ app: "Netflix", paket: "1 Day", qty: 3 }).value.note, "Tambah stok (panel)");
+  for (const qty of [0, -1, "1.5", "abc", "", 10_001]) assert.match(M.validateStockAdd({ app: "Netflix", paket: "1 Day", qty }).error, /1–10000/);
+  assert.match(M.validateStockAdd({ app: "=X()", paket: "1 Day", qty: 1 }).error, /tidak boleh/);
+  assert.match(M.validateStockAdd({ app: "", paket: "1 Day", qty: 1 }).error, /wajib/);
+});
+
+test("manual_stock_add: baris riwayat + stok web naik + audit + poke recompute", async () => {
+  const products = [{ id: "p1", supplier: "manual", supplier_sku: "netflix--1-day", stock_qty: 7 }];
+  const s = setup({ products, script: (p) => ({ success: true, row: 35, sku: p.sku, qty: p.qty, stok: 12, stok_row: 9 }) });
+  const pokes = [];
+  s.deps.pokeStock = async (src) => pokes.push(src);
+  const r = await M.handleManualProducts("manual_stock_add", { app: "Netflix", paket: "1 Day", qty: 5, request_id: "req-12345678" }, actor, s.deps);
+  assert.equal(r.status, 200);
+  assert.deepEqual(s.calls[0].payload, { action: "manual_stock_add", app: "Netflix", paket: "1 Day", sku: "netflix--1-day", qty: 5, note: "Tambah stok (panel)", request_id: "req-12345678" });
+  assert.equal(products[0].stock_qty, 12);
+  assert.equal(r.data.stok_web, 12);
+  assert.match(r.message, /\+5/);
+  assert.equal(s.db.tables.admin_audit_log.length, 1);
+  assert.equal(s.db.tables.admin_audit_log[0].action, "manual_stock_add");
+  await new Promise((res) => setImmediate(res));
+  assert.deepEqual(pokes, ["panel:manual_stock_add"]);
+});
+
+test("manual_stock_add: kiriman ulang / paket belum di web / STOK berupa rumus → DB tidak naik dua kali", async () => {
+  const products = [{ id: "p1", supplier: "manual", supplier_sku: "netflix--1-day", stock_qty: 7 }];
+  const dup = setup({ products, script: (p) => ({ success: true, row: 35, sku: p.sku, stok: 12, duplicate: true }) });
+  dup.deps.pokeStock = async () => {};
+  const r = await M.handleManualProducts("manual_stock_add", { app: "Netflix", paket: "1 Day", qty: 5 }, actor, dup.deps);
+  assert.equal(r.status, 200);
+  assert.equal(products[0].stock_qty, 7);
+  assert.equal(dup.db.tables.admin_audit_log.length, 0);
+  const fresh = setup({ script: (p) => ({ success: true, row: 36, sku: p.sku, stok: 10, created_row: true }) });
+  fresh.deps.pokeStock = async () => {};
+  const r2 = await M.handleManualProducts("manual_stock_add", { app: "Disney", paket: "1 Month", qty: 10, baru: true }, actor, fresh.deps);
+  assert.equal(r2.status, 200);
+  assert.equal(r2.data.stok_web, null);
+  assert.equal(fresh.calls[0].payload.note, "Stok awal");
+  const f = setup({ products, script: (p) => ({ success: true, row: 37, sku: p.sku, stok: 40, d_formula: true }) });
+  f.deps.pokeStock = async () => {};
+  await M.handleManualProducts("manual_stock_add", { app: "Netflix", paket: "1 Day", qty: 5 }, actor, f.deps);
+  assert.equal(products[0].stock_qty, 7);
+});
+
+test("manual_stock_add: script belum terpasang → 501 pesan jelas, tanpa audit", async () => {
+  for (const reply of [{ success: false, message: "Unknown action" }, { success: true }, { success: true, items: [] }, { success: true, row: 5, sku: "lain--x", stok: 1 }]) {
+    const s = setup({ script: () => reply });
+    const r = await M.handleManualProducts("manual_stock_add", { app: "Netflix", paket: "1 Day", qty: 1 }, actor, s.deps);
+    assert.equal(r.status, 501, JSON.stringify(reply));
+    assert.match(r.message, /script belum terpasang/);
+    assert.equal(s.db.tables.admin_audit_log.length, 0);
+  }
+  const busy = setup({ script: () => ({ success: false, message: "Sheet sibuk, coba lagi" }) });
+  assert.equal((await M.handleManualProducts("manual_stock_add", { app: "Netflix", paket: "1 Day", qty: 1 }, actor, busy.deps)).status, 409);
+  const bad = setup({ script: () => ({ success: true }) });
+  const rb = await M.handleManualProducts("manual_stock_add", { app: "Netflix", paket: "1 Day", qty: 0 }, actor, bad.deps);
+  assert.equal(rb.status, 400);
+  assert.equal(bad.calls.length, 0);
 });

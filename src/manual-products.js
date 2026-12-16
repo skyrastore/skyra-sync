@@ -19,15 +19,20 @@ import { supabase as defaultDb } from "./supabase.js";
 import { callScript as defaultCallScript } from "./manual-order.js";
 import { isOwner as defaultIsOwner } from "./owner-report.js";
 
-export const PRODUCT_ACTIONS = ["manual_product_list", "manual_product_save", "manual_product_status"];
+export const PRODUCT_ACTIONS = ["manual_product_list", "manual_product_save", "manual_product_status", "manual_stock_add"];
 export const STATUS_TABS = ["APP PREMIUM", "PRODUK LAIN", "SKY ID", "SKY LOGIN", "SKY GIFT"];
 export const MAX_PRICE_IDR = 50_000_000;
+export const MAX_STOCK_ADD = 10_000;
+export const STOCK_NOTES = { baru: "Stok awal", tambah: "Tambah stok (panel)" };
+export const STOCK_NOT_INSTALLED = "Stok belum bisa ditambah (script belum terpasang). Produk tetap tersimpan.";
 
 const ok = (message, data) => ({ status: 200, ok: true, message, data });
 const refuse = (message, status = 400) => ({ status, ok: false, message });
 // Balasan Apps Script dianggap berhasil HANYA bila success === true dan bentuknya sesuai
 // (mis. doPost lama tanpa rute baru membalas pricelist / {} → bukan "disimpan").
 export const okList = (r) => r?.success === true && Array.isArray(r.apps);
+// manual_stock_add (STOK MANUAL.gs): baris riwayat + SKU yang sama + stok angka.
+export const okStock = (r, sku) => r?.success === true && Number.isInteger(Number(r.row)) && Number(r.row) > 1 && r.sku === sku && Number.isFinite(Number(r.stok));
 export const okRow = (r) => r?.success === true && Number.isInteger(Number(r.row)) && Number(r.row) > 0;
 const NOT_INSTALLED = "Sheet belum siap untuk menu ini (PRODUK-MANUAL.gs belum dipasang?). Tidak ada yang diubah.";
 
@@ -104,6 +109,41 @@ export function validateStatus(p) {
   const status = String(p?.status || "").toUpperCase().trim();
   if (!["AKTIF", "HABIS"].includes(status)) return { error: "Status harus AKTIF atau HABIS" };
   return { value: { tab, label, status } };
+}
+
+// "Tambah stok" app premium: { app, paket, qty, baru, request_id } → payload Apps Script.
+export function validateStockAdd(p) {
+  const app = str(p?.app, 60);
+  const paket = str(p?.paket, 60);
+  if (!app || !paket) return { error: "Nama app/paket wajib diisi" };
+  if (badText(app) || badText(paket)) return { error: "Nama app/paket tidak boleh diawali = + - @ atau memuat |" };
+  if (!slugPart(app) || !slugPart(paket)) return { error: "Nama app/paket harus memuat huruf atau angka" };
+  const qty = intOf(p?.qty);
+  if (!Number.isFinite(qty) || qty < 1 || qty > MAX_STOCK_ADD) return { error: `Tambah stok harus angka bulat 1–${MAX_STOCK_ADD}` };
+  const requestId = /^[A-Za-z0-9-]{8,64}$/.test(String(p?.request_id || "")) ? String(p.request_id) : "";
+  return {
+    value: { app, paket, sku: appSku(app, paket), qty, note: p?.baru === true ? STOCK_NOTES.baru : STOCK_NOTES.tambah, request_id: requestId },
+  };
+}
+
+// Stok web (products.stock_qty) ikut naik sebanyak qty — sama dengan ketikan manual
+// kolom STOK ✏️ (onEdit → DB); setValue dari script tidak memicu onEdit.
+// Optimistik: hanya menulis bila stok belum berubah sejak dibaca (order bisa masuk bersamaan).
+export async function bumpDbStock(db, sku, qty) {
+  for (let i = 0; i < 3; i++) {
+    const { data, error } = await db.from("products").select("id, stock_qty").eq("supplier", "manual").eq("supplier_sku", sku).limit(1);
+    if (error) return { ok: false, reason: error.message };
+    const cur = (data || [])[0];
+    if (!cur) return { ok: false, reason: "belum ada di web" };
+    const before = cur.stock_qty == null ? null : Number(cur.stock_qty);
+    const next = (before || 0) + qty;
+    let q = db.from("products").update({ stock_qty: next }).eq("id", cur.id);
+    q = before == null ? q.is("stock_qty", null) : q.eq("stock_qty", before);
+    const { data: upd, error: e2 } = await q.select("id");
+    if (e2) return { ok: false, reason: e2.message };
+    if ((upd || []).length) return { ok: true, before, after: next };
+  }
+  return { ok: false, reason: "stok sedang berubah, coba lagi" };
 }
 
 // Balasan Apps Script → data panel. Modal hanya untuk owner.
@@ -227,6 +267,42 @@ export async function handleManualProducts(action, params, actor, deps = {}) {
     if (!okRow(r)) return refuse(`Status belum berubah: ${NOT_INSTALLED}`, 502);
     if (r.before !== r.status) await audit(db, actor, "manual_product_status", { tab: v.value.tab, label: v.value.label, status: r.before }, { status: r.status });
     return ok(`${v.value.label}: ${v.value.status}`, { before: r.before ?? null, status: r.status ?? v.value.status });
+  }
+
+  if (action === "manual_stock_add") {
+    const v = validateStockAdd(p);
+    if (v.error) return refuse(v.error);
+    const val = v.value;
+    const label = appLabel(val.app, val.paket);
+    const r = await call({ action: "manual_stock_add", ...val }, { timeoutMs: 45_000 });
+    if (r.success !== true) {
+      const msg = String(r.message || "Gagal menambah stok di Sheet");
+      if (/unknown action|action tidak dikenal|tidak didukung/i.test(msg)) return refuse(STOCK_NOT_INSTALLED, 501);
+      return refuse(`Stok belum ditambah: ${msg}`, /sibuk/i.test(msg) ? 409 : 502);
+    }
+    // doPost lama tanpa rute ini membalas pricelist / {} → bukan "ditambah".
+    if (!okStock(r, val.sku)) return refuse(STOCK_NOT_INSTALLED, 501);
+    let db_stock = null;
+    if (!r.duplicate && r.d_formula !== true) {
+      const b = await bumpDbStock(db, val.sku, val.qty);
+      db_stock = b.ok ? b.after : null;
+      if (!b.ok) console.warn(`[produk-manual] stok DB ${val.sku}: ${b.reason}`);
+      // Ketersediaan (is_available) diurus recompute Apps Script → minta hitung ulang sekarang.
+      const poke = deps.pokeStock || (async (src) => (await import("./sheet-sync.js")).pokeStockRecompute(src));
+      Promise.resolve()
+        .then(() => poke("panel:manual_stock_add"))
+        .catch((e) => console.warn("[produk-manual] poke stok gagal:", e?.message || e));
+    }
+    if (!r.duplicate) {
+      await audit(db, actor, "manual_stock_add", null, { label, sku: val.sku, qty: val.qty, note: val.note, row: Number(r.row), stok_sheet: Number(r.stok), stok_web: db_stock });
+    }
+    const web = db_stock != null ? `, stok web ${db_stock}` : "";
+    return ok(`Stok ${label} +${val.qty}${r.duplicate ? " (sudah tercatat sebelumnya)" : ""}. Sisa di Sheet ${Number(r.stok)}${web}.`, {
+      row: Number(r.row),
+      stok: Number(r.stok),
+      stok_web: db_stock,
+      duplicate: !!r.duplicate,
+    });
   }
 
   return refuse("action tidak dikenal");

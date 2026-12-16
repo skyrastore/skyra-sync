@@ -100,8 +100,8 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
     }
   }
 
-  // Produk manual (panel): manual_product_list / _save / _status → Apps Script LPH.
-  if (action.startsWith("manual_product_")) {
+  // Produk manual (panel): manual_product_list / _save / _status + manual_stock_add → Apps Script LPH.
+  if (action.startsWith("manual_product_") || action === "manual_stock_add") {
     try {
       const r = await handleManualProducts(action, body?.params, actor);
       const { status = 200, ...rest } = r || {};
