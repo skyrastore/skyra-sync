@@ -87,6 +87,9 @@ npm run sync:once
 npm start
 ```
 
+Kirim (ulang) email "Order completed" manual: `node scripts/kirim-email.mjs <ORDER_CODE> [KODE] [--dry]` (order harus `done`; KODE = kode voucher/token asli, opsional; `--dry` = hanya tampilkan isi email).
+Env yang dipakai: `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `RESEND_API_KEY`, `MAIL_FROM`, `MAIL_REPLY_TO`, `MAIL_SUPPORT_WA`.
+
 ## 📊 Margin Calculation
 
 `price_idr = ceil(cost_idr × (1 + MARKUP_PCT/100))` lalu rounded up ke kelipatan 50.
