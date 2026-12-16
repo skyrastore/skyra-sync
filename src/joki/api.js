@@ -25,7 +25,7 @@ export const WORKER_PATH = "/worker/joki/action";
 export const BUYER_PATH = "/joki/buyer";
 
 // Aksi admin yang tetap boleh di mode bayangan (sinkron dengan actions.JOKI_SHADOW_ADMIN_ALLOWED).
-export const SHADOW_ADMIN_ALLOWED = new Set(["jsky_payroll", "jsky_order_detail", "jsky_finance_list", "jsky_resign_preview", "jsky_shadow_sync", "jsky_shadow_status", "jsky_whitelist_set"]);
+export const SHADOW_ADMIN_ALLOWED = new Set(["jsky_payroll", "jsky_payroll_detail", "jsky_order_detail", "jsky_finance_list", "jsky_resign_preview", "jsky_shadow_sync", "jsky_shadow_status", "jsky_whitelist_set"]);
 export function shadowRefusesAdmin(action, shadow = jokiShadow()) {
   return shadow && !SHADOW_ADMIN_ALLOWED.has(action);
 }

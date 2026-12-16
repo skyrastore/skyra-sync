@@ -3,7 +3,7 @@
 // Jadwal WIB:
 //   router 5 mnt · tutup antrean order kedaluwarsa 10 mnt · purge kredensial tiap jam ·
 //   konsistensi 12 jam · backup harian 03:30 · payroll bulanan tgl 1–7 tiap jam :10
-//   (sekali per bulan, kunci jsky_cron_runs) · GC file bukti yatim tiap jam :41 · LPH JOKI WEB 15 mnt (:12/:27/:42/:57).
+//   (sekali per bulan, kunci jsky_cron_runs) · GC file bukti yatim tiap jam :41 · notif worker gagal → ulang tiap 15 mnt (:03/:18/:33/:48) · LPH JOKI WEB 15 mnt (:12/:27/:42/:57).
 // MODE BAYANGAN (JOKI_SHADOW=true): HANYA sinkron dari sheet lama tiap 30 menit.
 // Auto-cancel unpaid = expirer orders umum (src/expirer.js) yang berlaku untuk semua game
 // termasuk joki-sky; syncExpired menutup antrean jsky_orders-nya.
@@ -27,6 +27,8 @@ export function cronPlan(env = process.env) {
     ["30 3 * * *", "backup"],
     ["10 * 1-7 * *", "payroll"],
     ["41 * * * *", "proof-gc"],
+    // Notif "order baru" ke grup worker yang gagal terkirim → coba lagi tiap 15 menit.
+    ["3,18,33,48 * * * *", "notify-retry"],
   ];
   // Menit digeser (bukan */15): tidak bareng HEART WEB (4/19/34/49) atau job :00/:05/:10/:41 lain,
   // supaya kunci script LPH jarang bentrok.
@@ -70,6 +72,7 @@ export async function startJokiCron(env = process.env) {
     backup: async () => (await import("./backup.js")).backupJoki({ env }),
     payroll: () => A.monthlyPayroll(),
     "proof-gc": () => A.gcOrphanProofs(),
+    "notify-retry": () => A.retryAssignNotifs(),
     "joki-web-sheet": async () => (await import("./sheet.js")).syncJokiSheet({ env }),
   };
   for (const [expr, name] of plan.jobs) cron.schedule(expr, run(name, JOBS[name]), tz);

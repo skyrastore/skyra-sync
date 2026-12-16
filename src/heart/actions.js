@@ -476,9 +476,9 @@ async function sendHearts(worker, p, actor, source, { testingFilter = true } = {
   const h = await loadHeart(p.order_id);
   if (!h) return refuse("Order tidak ditemukan", 404);
   if (h.product_type !== "instant" && h.product_type !== "special") return refuse("Hanya Instant/Special", 400);
-  if (h.worker_id !== worker.id) return refuse("Not yours.", 403);
+  if (h.worker_id !== worker.id) return refuse("Bukan order milikmu.", 403);
   const st = await getSettings();
-  if (testingFilter && !passesTestingFilter(st, h)) return refuse("Testing mode: hanya order test.");
+  if (testingFilter && !passesTestingFilter(st, h)) return refuse("Mode testing: hanya order test.");
   const amount = Math.floor(Number(p.amount));
   if (!(amount > 0)) return refuse("Jumlah tidak valid", 400);
   // Pengaman kirim dobel: expected_sent = nilai "terkirim" yang dilihat di panel,
@@ -506,10 +506,10 @@ async function sendToday(worker, p, actor, source, { testingFilter = true } = {}
   const h = await loadHeart(p.order_id);
   if (!h) return refuse("Order tidak ditemukan", 404);
   if (h.product_type !== "reguler" && h.product_type !== "event") return refuse("Hanya Reguler/Event", 400);
-  if (h.worker_id !== worker.id) return refuse("Not yours.", 403);
+  if (h.worker_id !== worker.id) return refuse("Bukan order milikmu.", 403);
   if (!h.bot_added) return refuse("Bot belum di-add.");
   if (h.queue_status === "paused") return refuse("Order di-pause.");
-  if (testingFilter && !passesTestingFilter(st, h)) return refuse("Testing mode: hanya order test.");
+  if (testingFilter && !passesTestingFilter(st, h)) return refuse("Mode testing: hanya order test.");
   if (!L.canSendToday(h.last_delivery_at, new Date(), st.resetHour)) return refuse("Sudah dikirim hari Sky ini (reset 15:00 WIB).");
   const amount = Math.min(Number(h.daily_limit) || 0, h.qty - h.sent);
   if (amount <= 0) return refuse("Tidak ada sisa / daily limit 0.");
@@ -530,7 +530,7 @@ async function sendAll(worker, p, actor, source) {
   if (!st.testing) {
     const { error: claimErr } = await supabase.from("heart_sendall_claims").insert({ worker_id: worker.id, kind, sky_day: day });
     if (claimErr) {
-      if (claimErr.code === "23505") return refuse(`Send All ${kind} sudah dipakai hari Sky ini.`);
+      if (claimErr.code === "23505") return refuse(`Kirim semua ${kind} sudah dipakai hari Sky ini.`);
       return refuse(`Gagal klaim Send All: ${String(claimErr.message).slice(0, 120)}`);
     }
     claimed = true;
@@ -559,9 +559,9 @@ async function sendAll(worker, p, actor, source) {
   if (claimed && sentCount === 0) {
     const { error: relErr } = await supabase.from("heart_sendall_claims").delete().eq("worker_id", worker.id).eq("kind", kind).eq("sky_day", day);
     if (relErr) console.warn("[heart] lepas klaim Send All gagal:", relErr.message);
-    return ok(`Send All ${kind}: tidak ada order yang terkirim — kuota hari ini belum terpakai.`, { results, total, released: !relErr });
+    return ok(`Kirim semua ${kind}: tidak ada order yang terkirim — kuota hari ini belum terpakai.`, { results, total, released: !relErr });
   }
-  return ok(`Send All ${kind}: ${sentCount} order, ${total} heart`, { results, total });
+  return ok(`Kirim semua ${kind}: ${sentCount} order, ${total} heart`, { results, total });
 }
 
 async function markBotAdded(worker, p, actor, source) {
@@ -570,14 +570,14 @@ async function markBotAdded(worker, p, actor, source) {
   const h = await loadHeart(p.order_id);
   if (!h) return refuse("Order tidak ditemukan", 404);
   if (h.product_type !== "reguler" && h.product_type !== "event") return refuse("Hanya Reguler/Event", 400);
-  if (h.worker_id !== worker.id) return refuse("Not yours.", 403);
+  if (h.worker_id !== worker.id) return refuse("Bukan order milikmu.", 403);
   const bot = String(p.bot_number || "").trim().slice(0, 100);
-  if (!bot) return refuse("❌ Bot number wajib diisi (ex: 1, atau 1-25).", 400);
+  if (!bot) return refuse("❌ Nomor bot wajib diisi (mis. 1, atau 1-25).", 400);
   const cnt = L.countBots(bot);
-  if (cnt < 1) return refuse("❌ Bot number harus ada angka (ex: 1, 2, atau 1-25).", 400);
+  if (cnt < 1) return refuse("❌ Nomor bot harus berisi angka (mis. 1, 2, atau 1-25).", 400);
   if (h.product_type === "reguler") {
     const max = L.maxRegulerBots(h.daily_limit);
-    if (cnt > max) return refuse(`❌ Max ${max} bot slot untuk paket ${h.daily_limit} (qty ${h.qty}). Input kamu: ${cnt} bot slot.`, 400);
+    if (cnt > max) return refuse(`❌ Maksimal ${max} slot bot untuk paket ${h.daily_limit} (qty ${h.qty}). Isian kamu: ${cnt} slot bot.`, 400);
   }
   const { data: u } = await supabase
     .from("heart_orders")
@@ -589,7 +589,7 @@ async function markBotAdded(worker, p, actor, source) {
     .maybeSingle();
   if (!u) return refuse(`Status ${h.queue_status} — tidak bisa.`);
   await audit(actor, source, "heart_bot_added", h.order_id, { bot_number: h.bot_number }, { bot_number: bot });
-  return ok(`Bot #${bot} added!`);
+  return ok(`Bot #${bot} tersimpan.`);
 }
 
 async function togglePause(worker, p, actor, source) {
@@ -605,10 +605,11 @@ async function togglePause(worker, p, actor, source) {
   const { data: u } = await supabase.from("heart_orders").update({ queue_status: to }).eq("order_id", h.order_id).eq("queue_status", from).select("order_id").maybeSingle();
   if (!u) return refuse("Status berubah, coba lagi.");
   await audit(actor, source, "heart_pause_toggle", h.order_id, { queue_status: from }, { queue_status: to });
-  return ok(to === "paused" ? "Order paused (dikecualikan dari Send All)" : "Order resumed", { paused: to === "paused" });
+  return ok(to === "paused" ? "Order di-pause (tidak ikut Kirim semua)" : "Order dilanjutkan", { paused: to === "paused" });
 }
 
 // setWorkerStatus (+ pauseAllRegulerForBanwave)
+const WORK_STATUS_ID = { running: "Running", banwave: "Banwave", update: "Update game", holiday: "Libur" };
 async function setWorkStatus(worker, p, actor, source) {
   const status = String(p.status || "").toLowerCase();
   if (!["running", "banwave", "update", "holiday"].includes(status)) return refuse("Status tidak valid.", 400);
@@ -633,7 +634,7 @@ async function setWorkStatus(worker, p, actor, source) {
     }
   }
   await audit(actor, source, "heart_work_status", null, { worker: worker.name, status: prev }, { worker: worker.name, status, note, auto_paused: paused.length });
-  return ok(`${worker.name}: ${status}${paused.length ? ` (${paused.length} order auto-paused)` : ""}`);
+  return ok(`${worker.name}: status ${WORK_STATUS_ID[status] || status}${paused.length ? ` (${paused.length} order otomatis di-pause)` : ""}`);
 }
 
 // Worker hanya boleh mengoreksi kirimannya sendiri yang ≤ 7 hari, pada order yang masih
@@ -689,6 +690,22 @@ async function orderMeta(ids) {
   }
   return out;
 }
+// Kode order sebelumnya untuk order reorder (kode web; fallback ID lama).
+async function prevCodes(rows) {
+  const ids = [...new Set((rows || []).map((h) => h.reorder_of).filter(Boolean))];
+  const out = {};
+  for (let i = 0; i < ids.length; i += 200) {
+    const chunk = ids.slice(i, i + 200);
+    const { data } = await supabase.from("orders").select("id, order_code").in("id", chunk);
+    for (const o of data || []) if (o.order_code) out[o.id] = o.order_code;
+    const missing = chunk.filter((id) => !out[id]);
+    if (missing.length) {
+      const { data: hs } = await supabase.from("heart_orders").select("order_id, legacy_record_id").in("order_id", missing);
+      for (const x of hs || []) if (x.legacy_record_id) out[x.order_id] = x.legacy_record_id;
+    }
+  }
+  return out;
+}
 function workerSelf(w) {
   return {
     name: w.name,
@@ -729,8 +746,9 @@ async function workerQueue(worker) {
     .order("assigned_at", { ascending: true, nullsFirst: false });
   if (error) return refuse(`Gagal memuat: ${String(error.message).slice(0, 120)}`, 500);
   const meta = await orderMeta((data || []).map((h) => h.order_id));
+  const prev = await prevCodes(data);
   const now = new Date();
-  const orders = (data || []).map((h) => L.workerOrderView(h, meta[h.order_id], now, st.resetHour));
+  const orders = (data || []).map((h) => L.workerOrderView(h, meta[h.order_id], now, st.resetHour, { prevCode: prev[h.reorder_of] }));
   return ok("queue", { orders, sky_day: L.skyDay(now, st.resetHour), next_reset_at: L.nextResetAt(now, st.resetHour).toISOString(), testing: st.testing });
 }
 async function ownHeart(worker, orderId) {
@@ -759,9 +777,48 @@ async function workerOrderDetail(worker, p) {
     const effective = d.status === "sent" ? Number(d.amount) + (adj[d.id] || 0) : null;
     return { ...d, effective, adjustable: d.status === "sent" && effective > 0 && workerAdjustGuard(d.worker_id ? d : { ...d, worker_id: worker.id }, h, worker).ok };
   });
-  return ok("detail", { order: L.workerOrderView(h, meta[h.order_id], new Date(), st.resetHour), deliveries });
+  const prev = await prevCodes([h]);
+  return ok("detail", { order: L.workerOrderView(h, meta[h.order_id], new Date(), st.resetHour, { prevCode: prev[h.reorder_of] }), deliveries });
+}
+// Order selesai milik worker (tab Selesai): terbaru dulu, cari nama/kode/ID lama, paginasi offset.
+async function workerCompleted(worker, p) {
+  const limit = Math.min(Math.max(Number(p.limit) || 50, 1), 100);
+  const offset = Math.max(0, Math.floor(Number(p.offset) || 0));
+  const needle = String(p.q ?? "").trim().toLowerCase().slice(0, 80);
+  const rows = await pageAll(() =>
+    supabase.from("heart_orders").select("order_id, legacy_record_id, product_type, qty, customer_name, rating, feedback, completed_at, reorder_of, split_history, worker_id").eq("worker_id", worker.id).eq("queue_status", "done").order("order_id"),
+  );
+  rows.sort((a, b) => String(b.completed_at || "").localeCompare(String(a.completed_at || "")));
+  let list = rows;
+  let meta = {};
+  if (needle) {
+    meta = await orderMeta(rows.map((h) => h.order_id));
+    list = rows.filter((h) => [meta[h.order_id]?.order_code, h.legacy_record_id, h.customer_name].some((x) => String(x || "").toLowerCase().includes(needle)));
+  }
+  const page = list.slice(offset, offset + limit);
+  if (!needle) meta = await orderMeta(page.map((h) => h.order_id));
+  const prev = await prevCodes(page);
+  return ok("history", {
+    total: list.length,
+    next_offset: offset + page.length < list.length ? offset + page.length : null,
+    rows: page.map((h) => ({
+      order_id: h.order_id,
+      order_code: meta[h.order_id]?.order_code || String(h.order_id).slice(0, 8).toUpperCase(),
+      legacy_record_id: h.legacy_record_id || null,
+      customer_name: h.customer_name || null,
+      product_type: h.product_type,
+      qty: Number(h.qty) || 0,
+      rating: h.rating ?? null,
+      feedback: h.feedback || null,
+      completed_at: h.completed_at || null,
+      is_reorder: !!h.reorder_of,
+      reorder_code: h.reorder_of ? prev[h.reorder_of] || null : null,
+      ...L.workerSplitInfo(h),
+    })),
+  });
 }
 async function workerHistory(worker, p) {
+  if (p.view === "orders") return workerCompleted(worker, p);
   const limit = Math.min(Math.max(Number(p.limit) || 50, 1), 100);
   let q = supabase
     .from("heart_deliveries")
@@ -814,10 +871,16 @@ async function workerPayrollDetail(worker, p) {
   const summary = months.find((x) => x.monthKey === month) || null;
   const dels = L.applyPayrollRules(allRows).filter((d) => d.counted && L.monthKeyWib(d.delivered_at) === month);
   const meta = await orderMeta(dels.map((d) => d.order_id));
+  const hs = {};
+  const hIds = [...new Set(dels.map((d) => d.order_id))];
+  for (let i = 0; i < hIds.length; i += 200) {
+    const { data } = await supabase.from("heart_orders").select("order_id, legacy_record_id, customer_name").in("order_id", hIds.slice(i, i + 200));
+    for (const h of data || []) hs[h.order_id] = h;
+  }
   const byOrder = {};
   for (const d of dels) {
     const k = d.order_id;
-    const r = (byOrder[k] ||= { order_code: meta[k]?.order_code || String(k).slice(0, 8).toUpperCase(), product_type: d.product_type, hearts: 0, wage_idr: 0, late: 0, count: 0 });
+    const r = (byOrder[k] ||= { order_id: k, order_code: meta[k]?.order_code || String(k).slice(0, 8).toUpperCase(), legacy_record_id: hs[k]?.legacy_record_id || null, customer_name: hs[k]?.customer_name || null, product_type: d.product_type, hearts: 0, wage_idr: 0, late: 0, count: 0 });
     r.hearts += Number(d.amount) || 0;
     r.wage_idr += Number(d.wage_eff) || 0;
     if (d.late) r.late += 1;
@@ -866,7 +929,7 @@ async function updateDailyLimit(worker, p, actor, source) {
   const { data: product } = o?.product_id ? await supabase.from("products").select("notes").eq("id", o.product_id).maybeSingle() : { data: null };
   const v = L.validateDailyLimit(p.daily, h.qty, productDaily(product));
   if (!v.ok) return refuse(v.error, 400);
-  if (Number(h.daily_limit) === v.daily) return ok(`Daily limit updated to ${v.daily}`, { daily: v.daily, max: v.max, unchanged: true });
+  if (Number(h.daily_limit) === v.daily) return ok(`Limit harian diubah jadi ${v.daily}`, { daily: v.daily, max: v.max, unchanged: true });
   const { data: u } = await supabase
     .from("heart_orders")
     .update({ daily_limit: v.daily })
@@ -877,7 +940,7 @@ async function updateDailyLimit(worker, p, actor, source) {
     .maybeSingle();
   if (!u) return refuse("Status berubah, coba lagi.");
   await audit(actor, source, "heart_daily_limit", h.order_id, { daily_limit: h.daily_limit }, { daily_limit: v.daily });
-  return ok(`Daily limit updated to ${v.daily}`, { daily: v.daily, max: v.max });
+  return ok(`Limit harian diubah jadi ${v.daily}`, { daily: v.daily, max: v.max });
 }
 
 // Port setProductStatus: worker buka/tutup slot produknya sendiri. Router
@@ -891,12 +954,12 @@ async function setProductStatus(worker, p, actor, source) {
   if (st !== "open" && st !== "close") return refuse("Status harus Open/Close.", 400);
   const col = `open_${type}`;
   const val = st === "open";
-  if (worker[col] === val) return ok(`Heart ${type}: ${val ? "Open" : "Close"}`, { product: type, open: val, unchanged: true });
+  if (worker[col] === val) return ok(`Slot Heart ${type}: ${val ? "buka" : "tutup"}`, { product: type, open: val, unchanged: true });
   const { error } = await supabase.from("heart_workers").update({ [col]: val }).eq("id", worker.id);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
   await audit(actor, source, "heart_product_status", null, { worker: worker.name, [col]: worker[col] }, { worker: worker.name, [col]: val });
   if (val) side(runRouter({ label: "router" }), "router setelah buka slot");
-  return ok(`Heart ${type}: ${val ? "Open" : "Close"}`, { product: type, open: val });
+  return ok(`Slot Heart ${type}: ${val ? "buka" : "tutup"}`, { product: type, open: val });
 }
 
 // ═══ WORKER ACTIONS ════════════════════════════════════════
@@ -908,7 +971,7 @@ export const HEART_WORKER_ACTIONS = {
   toggle_pause: (w, p, a) => togglePause(w, p, a, "heart_worker"),
   set_status: (w, p, a) => setWorkStatus(w, p, a, "heart_worker"),
   adjust_delivery: (w, p, a) => adjustDelivery(w, p, a, "heart_worker"),
-  my_payroll: async (w) => ok("payroll", { months: await computePayroll(w.id) }),
+  my_payroll: async (w) => ok("payroll", { months: await computePayroll(w.id), pending_refund_requests: await pendingRefundRequests(w.id) }),
   set_note: (w, p, a) => workerSetNote(w, p, a, "heart_worker"),
   update_daily_limit: (w, p, a) => updateDailyLimit(w, p, a, "heart_worker"),
   set_product_status: (w, p, a) => setProductStatus(w, p, a, "heart_worker"),
@@ -1046,6 +1109,11 @@ async function payrollDeliveryRows(workerId, orderIds = null) {
   return dels.map((d) => ({ ...d, order_qty: meta[d.order_id]?.qty ?? null, order_source: meta[d.order_id]?.source }));
 }
 
+// Permintaan refund pembeli yang masih terbuka di order milik worker (info tab Upah, seperti Joki).
+async function pendingRefundRequests(workerId) {
+  const { count } = await supabase.from("heart_orders").select("order_id", { count: "exact", head: true }).eq("worker_id", workerId).like("complaint", "refund_request%").neq("queue_status", "cancelled");
+  return Number(count) || 0;
+}
 export async function computePayroll(workerId) {
   const rows = await payrollDeliveryRows(workerId);
   const adj = await pageAll(() => supabase.from("heart_payroll_adjustments").select("month, kind, amount_idr").eq("worker_id", workerId));
@@ -1692,6 +1760,12 @@ export const HEART_ADMIN_ACTIONS = {
   heart_finance_add: (p, a) => financeAdd(p, a),
   heart_finance_void: (p, a) => financeVoid(p, a),
   heart_mark_paid: (p, a) => markPaid(p, a),
+  // Rincian upah per order satu worker per bulan (admin; sama dengan tab Upah worker).
+  heart_payroll_detail: async (p) => {
+    const w = await loadWorker(p.worker_id);
+    if (!w) return refuse("Worker tidak ditemukan", 404);
+    return workerPayrollDetail(w, p);
+  },
   heart_payroll: async (p) => {
     const w = await loadWorker(p.worker_id);
     if (!w) return refuse("Worker tidak ditemukan", 404);

@@ -577,7 +577,16 @@ export function workerTask(h, now = new Date(), resetHourWib = 15) {
   const amount = Math.min(Number(h.daily_limit) || 0, left);
   return amount > 0 ? { kind: "send_today", amount } : null;
 }
-export function workerOrderView(h, order = {}, now = new Date(), resetHourWib = 15) {
+// Info split untuk worker (tanpa nama worker lain): order ini lanjutan split + sisa saat split.
+export function workerSplitInfo(h) {
+  const hist = Array.isArray(h?.split_history) ? h.split_history : [];
+  if (!hist.length) return { is_split: false, split_holder: false, split_remaining: null };
+  const last = hist[hist.length - 1] || {};
+  // Entri lama (migrasi) tanpa to_id: pemegang sekarang = lanjutan split.
+  const holder = !last.to_id || last.to_id === h.worker_id;
+  return { is_split: true, split_holder: holder, split_remaining: holder && last.remaining != null ? Number(last.remaining) || 0 : null };
+}
+export function workerOrderView(h, order = {}, now = new Date(), resetHourWib = 15, { prevCode = null } = {}) {
   const left = Math.max(0, (Number(h.qty) || 0) - (Number(h.sent) || 0));
   return {
     order_id: h.order_id,
@@ -605,6 +614,9 @@ export function workerOrderView(h, order = {}, now = new Date(), resetHourWib = 
     completed_at: h.completed_at || null,
     can_send_today: canSendToday(h.last_delivery_at, now, resetHourWib),
     task: workerTask(h, now, resetHourWib),
+    is_reorder: !!h.reorder_of,
+    reorder_code: h.reorder_of ? prevCode || null : null,
+    ...workerSplitInfo(h),
   };
 }
 export function ratingSummary(rows) {

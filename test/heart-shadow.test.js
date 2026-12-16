@@ -47,7 +47,7 @@ test("flag: shadow hanya aktif bila HEART_ENABLED dan HEART_SHADOW true", () => 
 test("shadow: SEMUA aksi tulis admin & worker ditolak, baca/sinkron/whitelist boleh", async () => {
   const { HEART_ADMIN_ACTIONS, HEART_WORKER_ACTIONS, HEART_WORKER_READ_ACTIONS } = await import("../src/heart/actions.js");
   for (const a of Object.keys(HEART_ADMIN_ACTIONS)) {
-    const allowed = ["heart_payroll", "heart_shadow_sync", "heart_shadow_status", "heart_whitelist_set"].includes(a);
+    const allowed = ["heart_payroll", "heart_payroll_detail", "heart_shadow_sync", "heart_shadow_status", "heart_whitelist_set"].includes(a);
     assert.equal(API.shadowRefusesAdmin(a, true), !allowed, `admin ${a}`);
     assert.equal(API.shadowRefusesAdmin(a, false), false, `admin ${a} saat normal`);
   }

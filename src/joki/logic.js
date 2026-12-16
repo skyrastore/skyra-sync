@@ -411,15 +411,24 @@ export function slotProgress(slots) {
  * Cek upload satu slot (port uploadSlot lama, sebelum menyimpan).
  * order {product_label, promo_gifts}, slots = slotsForOrder(...). Kembalikan pesan tolak atau null.
  */
-export function slotUploadError({ order, slots, service, day, isBonus, others, proofs = null, skyDayStartMs = null, resetHour = 15 }) {
+export function slotUploadError({ order, slots, service, day, isBonus, others, proofs = null, skyDayStartMs = null, resetHour = 15, cap = null }) {
   const why = slotUploadErrorBase({ order, slots, service, day, isBonus, others });
   if (why) return why;
-  if (proofs && skyDayStartMs != null && uploadedThisSkyDay(proofs, String(service || "").trim(), isBonus, skyDayStartMs)) return dayLimitMessage(String(service || "").trim(), isBonus, resetHour);
+  const svc = String(service || "").trim();
+  // Aturan 16/12 (owner): boleh upload susulan hari yang terlewat, tapi jumlah slot terisi per
+  // layanan (bonus terpisah) tidak boleh melebihi jumlah hari Sky sejak order diterima worker.
+  if (cap != null) {
+    if (uploadedCount(slots, svc, isBonus) >= cap) return dayCapMessage(svc, isBonus, cap, resetHour);
+    return null;
+  }
+  // Kompatibel lama (tanpa cap): maks 1 foto per layanan per hari Sky.
+  if (proofs && skyDayStartMs != null && uploadedThisSkyDay(proofs, svc, isBonus, skyDayStartMs)) return dayLimitMessage(svc, isBonus, resetHour);
   return null;
 }
 /**
- * Batas baru (tahap 2): maks 1 foto per layanan (per order, bonus terpisah) per hari Sky.
+ * Batas lama (tahap 2): maks 1 foto per layanan (per order, bonus terpisah) per hari Sky.
  * Hanya foto upload baru (source 'live', belum dihapus) yang dihitung — foto lama/migrasi tidak.
+ * Tidak dipakai lagi oleh upload (diganti batas hari berjalan), disimpan untuk kompatibilitas.
  */
 export function uploadedThisSkyDay(proofs, service, isBonus, skyDayStartMs) {
   return (proofs || []).some((p) => !p.deleted_at && (p.source || "live") === "live" && p.service === service && !!p.is_bonus === !!isBonus && new Date(p.uploaded_at).getTime() >= skyDayStartMs);
@@ -427,18 +436,47 @@ export function uploadedThisSkyDay(proofs, service, isBonus, skyDayStartMs) {
 export function dayLimitMessage(service, isBonus, resetHour = 15) {
   return `${isBonus ? "Bonus " : ""}${service} sudah di-upload hari ini. Maksimal 1 slot per layanan per hari Sky — upload berikutnya setelah reset ${String(resetHour).padStart(2, "0")}:00 WIB.`;
 }
+
+// ── Batas hari berjalan (susulan boleh) ──
+/** Nomor hari Sky (hari berganti di jam reset WIB). */
+export function skyDayIndex(t, resetHour = 15) {
+  return Math.floor((new Date(t).getTime() + WIB_OFFSET_MS - resetHour * 3600e3) / 864e5);
+}
+/**
+ * Jumlah hari Sky sejak order diterima worker (assigned_at), hari Sky saat diterima = hari ke-1
+ * (berlaku untuk jadwal "before" maupun "after"). null bila assigned_at kosong (tanpa batas).
+ */
+export function elapsedSkyDays(assignedAt, now = new Date(), resetHour = 15) {
+  if (!assignedAt || Number.isNaN(new Date(assignedAt).getTime())) return null;
+  return Math.max(1, skyDayIndex(now, resetHour) - skyDayIndex(assignedAt, resetHour) + 1);
+}
+/** Slot terisi satu layanan (bonus terpisah) dari slotsForOrder. */
+export function uploadedCount(slots, service, isBonus) {
+  const list = isBonus ? slots?.bonusServices || [] : slots?.services || [];
+  return list.find((x) => x.service === service)?.uploaded || 0;
+}
+/** Slot yang tertinggal (boleh disusul sekarang): maks per layanan dari min(total, cap) − terisi. */
+export function uploadBehind(slots, cap) {
+  if (cap == null || !slots) return 0;
+  let m = 0;
+  for (const x of [...(slots.services || []), ...(slots.bonusServices || [])]) m = Math.max(m, Math.min(x.total, cap) - x.uploaded);
+  return Math.max(0, m);
+}
+export function dayCapMessage(service, isBonus, cap, resetHour = 15) {
+  return `${isBonus ? "Bonus " : ""}${service} sudah ${cap} slot = jumlah hari Sky sejak order diterima (${cap} hari). Slot berikutnya bisa di-upload setelah reset ${String(resetHour).padStart(2, "0")}:00 WIB.`;
+}
 function slotUploadErrorBase({ order, slots, service, day, isBonus, others }) {
   const svc = String(service || "").trim();
-  if (!svc || day == null || day === "") return "Missing fields.";
-  if (String(day) === "Bonus") return "Bonus slot tidak didukung. Upload sesuai Day yang ada.";
+  if (!svc || day == null || day === "") return "Data belum lengkap (layanan/hari).";
+  if (String(day) === "Bonus") return "Slot bonus tidak didukung. Upload sesuai hari yang ada.";
   const d = Number(day);
-  if (!Number.isInteger(d) || d < 1 || d > 999) return "Day harus angka valid (1-999).";
+  if (!Number.isInteger(d) || d < 1 || d > 999) return "Hari harus angka valid (1-999).";
   if (isBonus) {
     const gift = LG.parseGiftStringForSlots(giftLabel(order.promo_gifts), others).find((g) => g.name === svc);
     if (!gift) return `Bonus service '${svc}' tidak ditemukan di order ini.`;
-    if (d > gift.totalSlots) return `Day ${d} melebihi total slot bonus (${svc} max ${gift.totalSlots}).`;
+    if (d > gift.totalSlots) return `Hari ${d} melebihi total slot bonus (${svc} max ${gift.totalSlots}).`;
     const bs = slots.bonusServices.find((b) => b.service === svc);
-    if (bs && bs.slots.some((s) => String(s.day) === String(d))) return `Day ${d} sudah ada untuk bonus ${svc}.`;
+    if (bs && bs.slots.some((s) => String(s.day) === String(d))) return `Hari ${d} sudah ada untuk bonus ${svc}.`;
     if (bs && bs.uploaded >= gift.totalSlots) return `Bonus ${svc} sudah penuh (${bs.uploaded}/${gift.totalSlots}).`;
     return null;
   }
@@ -447,9 +485,9 @@ function slotUploadErrorBase({ order, slots, service, day, isBonus, others }) {
   if (!total) return `Service '${svc}' tidak cocok dengan product order ini.`;
   const s = slots.services.find((x) => x.service === svc);
   const used = s ? s.uploaded : 0;
-  if (d > total) return `Day ${d} melebihi total slot (${svc} max ${total}).`;
+  if (d > total) return `Hari ${d} melebihi total slot (${svc} max ${total}).`;
   if (used >= total) return `Sudah penuh: ${svc} ${used}/${total} slot.`;
-  if (s && s.slots.some((x) => String(x.day) === String(d))) return `Day ${d} sudah ada untuk ${svc}.`;
+  if (s && s.slots.some((x) => String(x.day) === String(d))) return `Hari ${d} sudah ada untuk ${svc}.`;
   return null;
 }
 
@@ -535,7 +573,6 @@ export function maskContact(contact) {
   if (clean.length <= 5) return s;
   return `+${clean.slice(0, 2)}*****${clean.slice(clean.length - 3)}`;
 }
-const maskContactOrNull = (c) => (c ? maskContact(c) : null);
 /** Nama depan worker untuk pembeli. */
 export const workerDisplayName = (n) => String(n || "").trim().split(/\s+/)[0] || null;
 
@@ -573,15 +610,24 @@ const TAG_RE = /\[(Instagram|WhatsApp|Telegram|Facebook|Discord|Twitter|TikTok|E
 export const cleanNotes = (s) => String(s || "").replace(TAG_RE, "").trim();
 
 /** Kartu order untuk panel worker — kolom whitelist (TANPA harga jual / voucher / kredensial). */
-export function workerOrderView(j, order, { slots, isSplitHolder = false, workerNames = {}, payrollEarned = null } = {}) {
+// Kontak untuk worker (sama dengan Heart workerContact): WA / handle utuh, email pembeli TIDAK
+// pernah dikirim ke worker. Notif Telegram tetap memakai maskContact.
+const EMAIL_LIKE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export function workerContact(j, order = {}) {
+  for (const v of [j?.contact, order?.phone]) {
+    const c = String(v || "").trim();
+    if (c && !EMAIL_LIKE.test(c)) return c;
+  }
+  return null;
+}
+export function workerOrderView(j, order, { slots, isSplitHolder = false, workerNames = {}, payrollEarned = null, prevCode = null } = {}) {
   return {
     order_id: j.order_id,
     order_code: order?.order_code || null,
     legacy_record_id: j.legacy_record_id || null,
     customer_name: j.customer_name || null,
-    // Kontak pembeli DIMASK untuk worker (pola notif Telegram _jokiTgMaskContact); komunikasi
-    // lewat grup WA worker. Kontak utuh hanya di panel admin.
-    contact: maskContactOrNull(j.contact || order?.phone || order?.email || null),
+    // Kontak utuh (WA/IG) seperti sistem lama & panel Heart; email tidak pernah (keputusan owner 16/12).
+    contact: workerContact(j, order),
     contact_type: j.contact_type || null,
     product_label: j.product_label,
     items: (j.items || []).map((i) => ({ service: i.service, category: i.category, qty: i.qty, days: i.days ?? null })),
@@ -598,6 +644,7 @@ export function workerOrderView(j, order, { slots, isSplitHolder = false, worker
     rush_bonus_idr: Number(j.rush_bonus_idr) || 0,
     promo_gifts: j.promo_gifts || [],
     is_reorder: !!j.reorder_of,
+    reorder_code: j.reorder_of ? prevCode || null : null,
     is_split: !!j.split_worker_id,
     split_holder: isSplitHolder,
     worker: workerNames[j.worker_id] || null,
