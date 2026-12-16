@@ -1,16 +1,35 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
-import { makeGopayNotifyHandler, _resetGuardsForTest } from "../src/gopay-notify.js";
+import { makeGopayNotifyHandler, _resetGuardsForTest, decideGopayMatch } from "../src/gopay-notify.js";
 
 process.env.GOPAY_NOTIFY_SECRET = "s3cret";
 process.env.GOPAY_STORE_NAME = "Skyra Store";
 
 // Stub supabase: query builder yang mengembalikan data dari `orders` sesuai filter kasar.
-function makeSupabase(orders) {
+function makeSupabase(orders, opts = {}) {
   const inserts = [];
   const from = (table) => {
-    if (table === "gopay_mutations") return { insert: async (row) => { inserts.push(row); return { error: null }; } };
+    if (table === "gopay_mutations") {
+      // opts.noPostedAt = DB sebelum migrasi 2026121610 (kolom posted_at belum ada).
+      const missing = { code: "PGRST204", message: "Could not find the 'posted_at' column of 'gopay_mutations' in the schema cache" };
+      const sel = { _eq: [] };
+      for (const m of ["select", "gte", "limit"]) sel[m] = () => sel;
+      sel.eq = (k, v) => { sel._eq.push([k, v]); return sel; };
+      sel.then = (res) => {
+        if (opts.noPostedAt) return Promise.resolve({ data: null, error: missing }).then(res);
+        const rows = inserts.filter((r) => sel._eq.every(([k, v]) => String(r[k]) === String(v)));
+        return Promise.resolve({ data: rows, error: null }).then(res);
+      };
+      return {
+        insert: async (row) => {
+          if (opts.noPostedAt && "posted_at" in row) return { error: missing };
+          inserts.push(row);
+          return { error: null };
+        },
+        select: () => sel,
+      };
+    }
     const q = { _f: [] };
     const chain = ["select", "eq", "gte", "lte", "or", "limit", "in", "maybeSingle"];
     for (const m of chain) q[m] = (...a) => { q._f.push([m, a]); return q; };
@@ -36,9 +55,9 @@ function req(body) {
 }
 const notif = (amount) => ({ title: "Pembayaran QRIS diterima", text: `Rp${amount.toLocaleString("id-ID")} di Skyra Store`, app: "GoPay Merchant", posted_at: String(Math.random()) });
 
-function setup(orders) {
+function setup(orders, opts = {}) {
   _resetGuardsForTest();
-  const sb = makeSupabase(orders);
+  const sb = makeSupabase(orders, opts);
   const alerts = [];
   const confirmed = [];
   const h = makeGopayNotifyHandler({
@@ -85,4 +104,79 @@ test("gagal mencatat tidak menghentikan konfirmasi", async () => {
   const r = await h(req(notif(10001)), {});
   assert.equal(r.body.matched, true);
   assert.deepEqual(confirmed, ["o2"]);
+});
+
+// ── Audit 16/12: order expired tidak dikonfirmasi otomatis ──
+test("decideGopayMatch: hanya pending_payment yang dikonfirmasi, tepat 1 kandidat", () => {
+  const p = { id: "p", order_code: "P", status: "pending_payment" };
+  const e = { id: "e", order_code: "E", status: "expired" };
+  assert.deepEqual(decideGopayMatch([]), { action: "none" });
+  assert.deepEqual(decideGopayMatch(null), { action: "none" });
+  assert.deepEqual(decideGopayMatch([p]), { action: "confirm", order: p });
+  assert.deepEqual(decideGopayMatch([e]), { action: "expired_alert", order: e });
+  assert.deepEqual(decideGopayMatch([p, e]), { action: "ambiguous" });
+  assert.deepEqual(decideGopayMatch([p, { ...p, id: "p2" }]), { action: "ambiguous" });
+  assert.deepEqual(decideGopayMatch([{ id: "x", status: "paid" }]), { action: "none" });
+});
+
+test("order expired cocok nominal → TIDAK dikonfirmasi, alert berisi kode order + nominal", async () => {
+  const { h, sb, alerts, confirmed } = setup([{ id: "e1", order_code: "SKY-20261216-EXP001", status: "expired", total_idr: 45123, payment_method: "qris_gopay", custom_data: {} }]);
+  const r = await h(req(notif(45123)), {});
+  assert.equal(r.body.matched, false);
+  assert.equal(r.body.expired, "SKY-20261216-EXP001");
+  assert.deepEqual(confirmed, []);
+  assert.equal(sb.inserts.length, 1);
+  assert.equal(sb.inserts[0].result, "unmatched");
+  assert.deepEqual(sb.inserts[0].candidates, [{ order_code: "SKY-20261216-EXP001", total_idr: 45123, status: "expired" }]);
+  const text = alerts.join("\n");
+  assert.match(text, /SKY-20261216-EXP001/);
+  assert.match(text, /Rp45\.123/);
+  assert.match(text, /KEDALUWARSA/);
+  assert.match(text, /konfirmasi manual dari panel admin/);
+});
+
+test("pending + expired dengan nominal sama → ambigu, tidak ada yang dikonfirmasi", async () => {
+  const o = (id, status) => ({ id, order_code: id, status, total_idr: 30007, payment_method: "qris_gopay", custom_data: {} });
+  const { h, sb, confirmed } = setup([o("A", "pending_payment"), o("B", "expired")]);
+  await h(req(notif(30007)), {});
+  assert.deepEqual(confirmed, []);
+  assert.equal(sb.inserts[0].result, "ambiguous");
+});
+
+// ── Audit 16/12: dedup persisten (nominal + posted_at sudah 'matched') ──
+test("notif ulang (posted_at sama) setelah restart → tidak dikonfirmasi lagi", async () => {
+  const mk = (id) => ({ id, order_code: id, status: "pending_payment", total_idr: 27015, payment_method: "qris_gopay", custom_data: {} });
+  const orders = [mk("O1")];
+  const { h, sb, confirmed, alerts } = setup(orders);
+  const n = { ...notif(27015), posted_at: "2026-12-16 10:15:03" };
+  const r1 = await h(req(n), {});
+  assert.equal(r1.body.matched, true);
+  assert.equal(sb.inserts[0].posted_at, "2026-12-16 10:15:03");
+  // Restart pm2: dedup di memori hilang; order lain dengan nominal sama kini pending.
+  _resetGuardsForTest();
+  orders[0].status = "paid";
+  orders.push(mk("O2"));
+  alerts.length = 0;
+  const r2 = await h(req(n), {});
+  assert.equal(r2.body.matched, false);
+  assert.equal(r2.body.duplicate, true);
+  assert.equal(r2.body.already, "O1");
+  assert.deepEqual(confirmed, ["O1"]);
+  assert.equal(sb.inserts[1].result, "already");
+  assert.equal(alerts.length, 0);
+  // posted_at berbeda = pembayaran lain → tetap diproses.
+  _resetGuardsForTest();
+  const r3 = await h(req({ ...n, posted_at: "2026-12-16 11:40:00" }), {});
+  assert.equal(r3.body.matched, true);
+  assert.deepEqual(confirmed, ["O1", "O2"]);
+});
+
+test("kolom posted_at belum ada (migrasi belum di-apply) → tetap konfirmasi & tetap tercatat", async () => {
+  const { h, sb, confirmed } = setup([{ id: "o9", order_code: "SKY-9", status: "pending_payment", total_idr: 18004, payment_method: "qris_gopay", custom_data: {} }], { noPostedAt: true });
+  const r = await h(req({ ...notif(18004), posted_at: "2026-12-16 09:00:00" }), {});
+  assert.equal(r.body.matched, true);
+  assert.deepEqual(confirmed, ["o9"]);
+  assert.equal(sb.inserts.length, 1);
+  assert.equal(sb.inserts[0].result, "matched");
+  assert.equal("posted_at" in sb.inserts[0], false);
 });

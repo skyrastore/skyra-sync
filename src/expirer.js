@@ -17,6 +17,7 @@
 import cron from "node-cron";
 import { supabase } from "./supabase.js";
 import { pushOrderToSheet } from "./sheet-sync.js";
+import { recoverStuckWalletOrders, walletSpendState } from "./wallet-recovery.js";
 
 const EXPIRY_HOURS = Number(process.env.ORDER_EXPIRY_HOURS) || 24;
 // iPaymu payment links are created with expired=60 minutes (ipaymu.js),
@@ -34,7 +35,7 @@ export async function expireStaleOrders() {
   const cutoff = new Date(Date.now() - EXPIRY_HOURS * 60 * 60 * 1000).toISOString();
   const ipaymuCutoff = new Date(Date.now() - IPAYMU_EXPIRY_MINUTES * 60 * 1000).toISOString();
   const qrisCutoff = new Date(Date.now() - QRIS_GOPAY_EXPIRY_MINUTES * 60 * 1000).toISOString();
-  const COLS = "id, order_code, user_id, voucher_code, voucher_discount_idr, created_at";
+  const COLS = "id, order_code, user_id, voucher_code, voucher_discount_idr, created_at, payment_method";
 
   // Fetch first so we can release vouchers + push sheet updates per row.
   // A bulk UPDATE would be faster but loses the per-row side effects.
@@ -78,6 +79,18 @@ export async function expireStaleOrders() {
   let flipped = 0;
 
   for (const order of stale) {
+    // Order Saldo yang saldonya SUDAH terpotong (wallet_tx spend) tidak boleh
+    // di-expire diam-diam: pembeli sudah bayar. wallet-recovery.js yang
+    // menanganinya (tandai paid / peringatan admin). Tanpa potongan → expire
+    // seperti biasa; gagal baca → lewati putaran ini.
+    if (String(order.payment_method || "").toLowerCase() === "wallet") {
+      const spend = await walletSpendState(order, { supabase });
+      if (spend !== "none") {
+        console.warn(`[expirer] ${order.order_code} (wallet) dilewati: potongan saldo ${spend === "spent" ? "sudah ada" : "tidak bisa dicek"}`);
+        continue;
+      }
+    }
+
     // Guarded UPDATE: only flip if the row is still pending_payment.
     // Protects against a race where the webhook / Telegram set_paid
     // ran between the SELECT and here.
@@ -150,14 +163,18 @@ export function startExpirer() {
   console.log(`⏳ Expirer schedule: ${schedule} · cutoff: ${EXPIRY_HOURS}h (iPaymu ${IPAYMU_EXPIRY_MINUTES}m)`);
 
   cron.schedule(schedule, () => {
-    expireStaleOrders().catch((e) =>
-      console.error("[expirer] run failed:", e?.message || e),
-    );
+    // Pulihkan dulu order Saldo yang macet (saldo terpotong, status masih
+    // pending_payment), baru jalankan expirer.
+    recoverStuckWalletOrders()
+      .catch((e) => console.error("[expirer] wallet recovery failed:", e?.message || e))
+      .then(() => expireStaleOrders())
+      .catch((e) => console.error("[expirer] run failed:", e?.message || e));
   });
 
   // Fire once on boot so a long VPS downtime doesn't hold orders in
   // pending_payment past their expiry for an extra 5 min.
-  expireStaleOrders().catch((e) =>
-    console.error("[expirer] initial run failed:", e?.message || e),
-  );
+  recoverStuckWalletOrders()
+    .catch((e) => console.error("[expirer] initial wallet recovery failed:", e?.message || e))
+    .then(() => expireStaleOrders())
+    .catch((e) => console.error("[expirer] initial run failed:", e?.message || e));
 }

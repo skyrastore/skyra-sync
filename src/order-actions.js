@@ -147,7 +147,11 @@ export async function _drainSideEffects() {
 }
 
 // ── confirm_paid (Telegram: confirm_paid) ──
+// _extra dari panel/bot selalu string (admin-api.js / runOrderAction). Objek
+// { keep_payment_method: true } hanya dikirim pemanggil internal
+// (wallet-recovery.js: saldo sudah terpotong → metode tetap 'wallet').
 async function confirmPaid(id, _extra, actor) {
+  const keepMethod = !!_extra && typeof _extra === "object" && _extra.keep_payment_method === true;
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (jokiConfirmBlocked(cur)) return refuseJoki();
@@ -164,7 +168,7 @@ async function confirmPaid(id, _extra, actor) {
     .update({
       status: "paid",
       paid_at: paidAt,
-      payment_method: keepsPaymentMethodOnConfirm(cur) ? cur.payment_method : "manual",
+      payment_method: keepMethod || keepsPaymentMethodOnConfirm(cur) ? cur.payment_method : "manual",
       ...(preselect ? { friend_added_at: cur.friend_added_at || paidAt, scheduled_send_at: paidAt } : {}),
     })
     .eq("id", id)
