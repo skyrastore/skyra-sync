@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import { supabase } from "../supabase.js";
 import * as L from "./logic.js";
 import { withRequestClaim, outcomeUnknown } from "../request-claim.js";
+import { withOnBehalf, actAsStatusRefusal } from "../act-as.js";
 import * as LG from "./legacy.js";
 import * as C from "./cred.js";
 import * as N from "./notify.js";
@@ -80,7 +81,7 @@ async function setSetting(key, value) {
 // ── Audit & log error ──────────────────────────────────────
 async function audit(actor, source, action, orderId, before, after) {
   try {
-    const { error } = await sb().from("admin_audit_log").insert({ admin_user_id: by(actor), admin_label: actor?.label || source, source, action, order_id: isUuid(orderId) ? orderId : null, before: before ?? null, after: after ?? null });
+    const { error } = await sb().from("admin_audit_log").insert({ admin_user_id: by(actor), admin_label: actor?.label || source, source, action, order_id: isUuid(orderId) ? orderId : null, before: before ?? null, after: withOnBehalf(after, actor) });
     if (error) console.warn(`[joki] audit gagal (${action}):`, error.message);
   } catch (e) {
     console.warn(`[joki] audit gagal (${action}):`, e?.message || e);
@@ -179,14 +180,23 @@ export async function resolveWorker(userId, { readOnly = false } = {}) {
   if (w.status !== "active") return { error: refuse("Akun worker nonaktif", 403) };
   return { worker: w };
 }
-export async function resolveViewAsWorker(adminUserId, workerId) {
+// Mode lihat / mode admin (lihat src/act-as.js). write=true = aksi atas nama worker → worker harus 'active'.
+export async function resolveViewAsWorker(adminUserId, workerId, { write = false } = {}) {
   if (!isUuid(adminUserId) || !isUuid(workerId)) return { error: refuse("unauthorized", 403) };
   const { data: role } = await sb().from("user_roles").select("role").eq("user_id", adminUserId).eq("role", "administrator").maybeSingle();
   if (!role) return { error: refuse("Bukan admin", 403) };
   const w = await loadWorker(workerId);
   if (!w) return { error: refuse("Worker tidak ditemukan", 404) };
+  if (write) {
+    const why = actAsStatusRefusal(w);
+    if (why) return { error: refuse(why, 403) };
+  }
   return { worker: w };
 }
+// Aksi worker yang TIDAK boleh dijalankan admin atas nama worker: membuka kredensial pembeli
+// (admin memakai alur sendiri yang diaudit: jsky_reveal_credentials di detail order admin).
+export const JOKI_ADMIN_AS_BLOCKED = new Set(["reveal_credentials"]);
+export const JOKI_ADMIN_AS_REVEAL_MSG = "Mode admin: password pembeli dibuka dari detail order di panel admin (tercatat), bukan dari panel worker.";
 
 // ═══ ROUTER (findWorker + markOrderPaid lama) ═══════════════
 async function notifyAssigned(worker, order, j, kind, split = null) {

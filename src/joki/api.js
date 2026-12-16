@@ -14,6 +14,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { verifyBridgeSignature, rememberRequestId } from "../admin-api.js";
+import { onBehalfActor } from "../act-as.js";
 import { jokiEnabled, jokiShadow, SHADOW_REFUSE_MSG } from "./enabled.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -107,22 +108,33 @@ export async function handleJokiWorkerAction(req, res, { readBody, respond }) {
   const shape = checkWorkerBody(body);
   if (!shape.ok) return respond(res, shape.status, { ok: false, message: shape.message });
   const action = String(body.action);
-  const { JOKI_WORKER_ACTIONS, JOKI_WORKER_READ_ACTIONS, resolveWorker, resolveViewAsWorker, logJokiError } = await A();
+  const { JOKI_WORKER_ACTIONS, JOKI_WORKER_READ_ACTIONS, JOKI_ADMIN_AS_BLOCKED, JOKI_ADMIN_AS_REVEAL_MSG, resolveWorker, resolveViewAsWorker, logJokiError } = await A();
   const fn = Object.prototype.hasOwnProperty.call(JOKI_WORKER_ACTIONS, action) ? JOKI_WORKER_ACTIONS[action] : null;
   if (!fn) return respond(res, 400, { ok: false, message: "action tidak dikenal" });
   const params = cleanParams(body.params);
   if (params.order_id && !UUID_RE.test(params.order_id)) return respond(res, 400, { ok: false, message: "order_id tidak valid" });
+  // Mode bayangan: aksi tulis ditolak untuk SEMUA (worker maupun admin atas nama worker).
   if (shadowRefusesWorker(action, JOKI_WORKER_READ_ACTIONS)) return respond(res, 403, { ok: false, message: SHADOW_REFUSE_MSG, shadow: true });
-  if (shape.viewAsWorkerId && !JOKI_WORKER_READ_ACTIONS.has(action)) return respond(res, 403, { ok: false, message: "Mode lihat: aksi ini tidak diizinkan." });
+  // Mode admin (view_as_worker_id + aksi tulis): administrator menjalankan aksi atas nama worker.
+  // Kredensial pembeli TIDAK pernah dibuka lewat jalur ini (admin punya alur sendiri yang diaudit).
+  const viewAs = shape.viewAsWorkerId || null;
+  const isRead = JOKI_WORKER_READ_ACTIONS.has(action);
+  if (viewAs && !isRead && JOKI_ADMIN_AS_BLOCKED.has(action)) return respond(res, 403, { ok: false, message: JOKI_ADMIN_AS_REVEAL_MSG });
   try {
-    const { worker, error } = shape.viewAsWorkerId ? await resolveViewAsWorker(shape.userId, shape.viewAsWorkerId) : await resolveWorker(shape.userId, { readOnly: JOKI_WORKER_READ_ACTIONS.has(action) });
+    const { worker, error } = viewAs ? await resolveViewAsWorker(shape.userId, viewAs, { write: !isRead }) : await resolveWorker(shape.userId, { readOnly: isRead });
     if (error) {
       const { status, ...rest } = error;
       return respond(res, status, rest);
     }
-    const actor = { user_id: shape.userId, label: shape.viewAsWorkerId ? `admin-view:${worker.name}` : `worker:${worker.name}` };
+    const actor = !viewAs
+      ? { user_id: shape.userId, label: `worker:${worker.name}` }
+      : isRead
+        ? { user_id: shape.userId, label: `admin-view:${worker.name}` }
+        : onBehalfActor(shape.userId, body.actor?.label, worker);
     const { status = 200, ...rest } = (await fn(worker, params, actor)) || {};
-    if (!JOKI_WORKER_READ_ACTIONS.has(action) || status >= 400) console.log(`[joki/worker] ${action} by ${worker.name} → ${status}${action === "reveal_credentials" ? "" : ` ${rest.message || ""}`}`);
+    // Panel membaca admin_act untuk tahu VPS ini mendukung mode admin (VPS lama: tidak ada → tetap mode lihat).
+    if (viewAs && action === "me" && rest.data && typeof rest.data === "object") rest.data.admin_act = worker.status === "active";
+    if (!isRead || status >= 400) console.log(`[joki/worker] ${action} by ${viewAs ? actor.label : worker.name} → ${status}${action === "reveal_credentials" ? "" : ` ${rest.message || ""}`}`);
     return respond(res, status, rest);
   } catch (e) {
     console.error(`[joki/worker] ${action} error:`, e?.message || e);
