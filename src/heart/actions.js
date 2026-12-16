@@ -15,6 +15,7 @@
 import { supabase } from "../supabase.js";
 import * as L from "./logic.js";
 import { withRequestClaim, outcomeUnknown } from "../request-claim.js";
+import { withOnBehalf, actAsStatusRefusal } from "../act-as.js";
 import { sendHeart, deleteHeartMessage, notifyHeartOwner, buildAssignMessage, buildDailyReminder, esc } from "./notify.js";
 
 const ok = (message, data) => ({ status: 200, ok: true, message, data });
@@ -73,7 +74,7 @@ async function audit(actor, source, action, orderId, before, after) {
       action,
       order_id: isUuid(orderId) ? orderId : null,
       before: before ?? null,
-      after: after ?? null,
+      after: withOnBehalf(after, actor),
     });
     if (error) console.warn(`[heart] audit gagal (${action}):`, error.message);
   } catch (e) {
@@ -166,17 +167,24 @@ export async function resolveWorker(userId, { readOnly = false } = {}) {
   return { worker: w };
 }
 
-// Mode lihat admin: pemanggil harus administrator (cek ulang di VPS); worker
-// dimuat berdasarkan id, status apa pun (admin boleh melihat panel worker
-// nonaktif/resign). Hanya aksi baca yang sampai ke sini (dicek di api.js).
-export async function resolveViewAsWorker(adminUserId, workerId) {
+// Mode lihat / mode admin: pemanggil harus administrator (cek ulang di VPS); worker
+// dimuat berdasarkan id. Baca: status apa pun (admin boleh melihat panel worker
+// nonaktif/resign). Tulis (write=true, aksi atas nama worker): worker harus 'active'.
+export async function resolveViewAsWorker(adminUserId, workerId, { write = false } = {}) {
   if (!isUuid(adminUserId) || !isUuid(workerId)) return { error: refuse("unauthorized", 403) };
   const { data: role } = await supabase.from("user_roles").select("role").eq("user_id", adminUserId).eq("role", "administrator").maybeSingle();
   if (!role) return { error: refuse("Bukan admin", 403) };
   const { data: w } = await supabase.from("heart_workers").select("*").eq("id", workerId).maybeSingle();
   if (!w) return { error: refuse("Worker tidak ditemukan", 404) };
+  if (write) {
+    const why = actAsStatusRefusal(w);
+    if (why) return { error: refuse(why, 403) };
+  }
   return { worker: w };
 }
+// Aksi worker yang TIDAK boleh dijalankan admin atas nama worker (Heart: tidak ada —
+// semua aksi tulis diaudit dengan admin sebagai pelaku).
+export const HEART_ADMIN_AS_BLOCKED = new Set();
 
 // ── Selesai order ──────────────────────────────────────────
 async function finishOrder(orderId, actor, source) {

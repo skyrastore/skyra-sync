@@ -1752,3 +1752,117 @@ test("Parity 16/12: riwayat selesai worker Joki — offset/limit (Muat lagi), ca
   const s = await W_.my_history(bayu, { q: "pembeli2" }, actorOf(bayu));
   assert.deepEqual([s.data.total, s.data.rows[0].customer_name], [1, "Pembeli2"]);
 });
+
+// ═══ Mode admin: administrator beraksi atas nama worker Joki (?as=) ═════════
+test("mode admin Joki: admin unggah bukti/ubah status atas nama worker; reveal diblokir; non-admin ditolak; audit + upah ke worker", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  const elia = await addWorker(t.db, "Elia", { open_cr: false, open_other: false });
+  const admin = await addUser(t.db, "owner@skyra.test", "administrator");
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 2 }] });
+  await route();
+  process.env.GATEWAY_BRIDGE_SECRET = "s3cret-test";
+  const call = async (action, params, actorBody) => {
+    const bodyStr = JSON.stringify({ action, params, actor: actorBody });
+    const id = crypto.randomUUID();
+    const ts = new Date().toISOString();
+    const digest = crypto.createHash("sha256").update(bodyStr, "utf8").digest("base64");
+    const raw = [`Request-Id:${id}`, `Request-Timestamp:${ts}`, `Digest:${digest}`, `Request-Path:${API.WORKER_PATH}`].join("\n");
+    const headers = { signature: `HMACSHA256=${crypto.createHmac("sha256", "s3cret-test").update(raw, "utf8").digest("base64")}`, "request-id": id, "request-timestamp": ts };
+    const out = [];
+    await API.handleJokiWorkerAction({ headers }, null, { readBody: async () => bodyStr, respond: (_r, s, b) => out.push([s, b]) });
+    return { status: out[0][0], body: out[0][1] };
+  };
+  const asAdmin = { user_id: admin, label: "owner@skyra.test", view_as_worker_id: bayu.id };
+  const proofs = async () => (await t.db.query(`select worker_id, created_by from public.jsky_proofs where order_id=$1 and deleted_at is null order by id`, [o.id])).rows;
+  const saved = { e: process.env.JOKI_ENABLED, s: process.env.JOKI_SHADOW };
+  try {
+    process.env.JOKI_ENABLED = "true";
+    delete process.env.JOKI_SHADOW;
+    await clampAssigned();
+    const me = await call("me", {}, asAdmin);
+    assert.equal(me.status, 200, me.body.message);
+    assert.equal(me.body.data.admin_act, true);
+    assert.equal((await call("me", {}, { user_id: bayu.user_id })).body.data.admin_act, undefined);
+
+    const up = { order_id: o.id, service: "Eden Run", day: 1 };
+    // Non-admin (worker lain) dengan ?as= → ditolak; worker sasaran tidak ada → 404.
+    assert.equal((await call("proof_upload_url", up, { user_id: elia.user_id, label: "elia", view_as_worker_id: bayu.id })).status, 403);
+    assert.equal((await call("set_status", { status: "holiday" }, { user_id: elia.user_id, view_as_worker_id: bayu.id })).status, 403);
+    assert.equal((await call("proof_upload_url", up, { ...asAdmin, view_as_worker_id: uid() })).status, 404);
+    // Panel worker LAIN: order bukan milik worker itu → tetap ditolak.
+    assert.ok([403, 404].includes((await call("proof_upload_url", up, { ...asAdmin, view_as_worker_id: elia.id })).status));
+    assert.equal((await proofs()).length, 0);
+    assert.equal((await q1(t.db, `select work_status from public.jsky_workers where id=$1`, [bayu.id])).work_status, "running");
+
+    // Kredensial pembeli: TIDAK pernah lewat mode admin di panel worker (tanpa log akses, tanpa dekripsi).
+    const rv = await call("reveal_credentials", { order_id: o.id }, asAdmin);
+    assert.equal(rv.status, 403);
+    assert.match(rv.body.message, /panel admin/);
+    assert.equal(rv.body.data, undefined);
+    assert.equal((await q1(t.db, `select count(*)::int n from public.jsky_credential_access where order_id=$1`, [o.id])).n, 0);
+
+    // Unggah bukti atas nama Bayu: URL diterbitkan untuk order Bayu, commit tercatat pada Bayu.
+    const u = await call("proof_upload_url", up, asAdmin);
+    assert.equal(u.status, 200, u.body.message);
+    t.storage.from("joki-proof")._put(u.body.data.path);
+    const c = await call("proof_commit", { ...up, path: u.body.data.path }, asAdmin);
+    assert.equal(c.status, 200, c.body.message);
+    const [p1] = await proofs();
+    assert.equal(p1.worker_id, bayu.id); // pekerjaan milik worker
+    assert.equal(p1.created_by, admin); // pelaku = admin
+    const a = await q1(t.db, `select admin_user_id, admin_label, source, after from public.admin_audit_log where order_id=$1 and action='jsky_proof_upload'`, [o.id]);
+    assert.equal(a.admin_user_id, admin);
+    assert.equal(a.admin_label, "admin:owner@skyra.test a.n. worker:Bayu");
+    assert.equal(a.after.atas_nama_worker, "Bayu");
+    assert.equal(a.after.atas_nama_worker_id, bayu.id);
+    assert.equal(a.after.oleh_admin, true);
+    // Upah: masuk ke Bayu, bukan ke worker lain.
+    A._setDeps({});
+    const mk = L.monthKeyWib(T0);
+    const pd = await A.JOKI_WORKER_ACTIONS.my_payroll_detail(bayu, { month: mk }, actorOf(bayu));
+    assert.equal(pd.data.orders.length, 1);
+    assert.equal(pd.data.orders[0].order_id, o.id);
+    assert.ok(pd.data.summary.delivery > 0);
+    const pe = await A.JOKI_WORKER_ACTIONS.my_payroll_detail(elia, { month: mk }, actorOf(elia));
+    assert.equal(pe.data.orders.length, 0);
+
+    // Hapus bukti (penanda tetap ada walau after aslinya null), catatan, status kerja, kategori → boleh + diaudit.
+    const pid = (await q1(t.db, `select id from public.jsky_proofs where order_id=$1 and deleted_at is null`, [o.id])).id;
+    assert.equal((await call("set_note", { order_id: o.id, note: "dibantu admin" }, asAdmin)).status, 200);
+    const del = await call("proof_delete", { proof_id: pid }, asAdmin);
+    assert.equal(del.status, 200, del.body.message);
+    const da = await q1(t.db, `select admin_user_id, after from public.admin_audit_log where order_id=$1 and action='jsky_proof_delete'`, [o.id]);
+    assert.equal(da.admin_user_id, admin);
+    assert.deepEqual(da.after, { atas_nama_worker: "Bayu", atas_nama_worker_id: bayu.id, oleh_admin: true });
+    assert.equal((await call("set_status", { status: "holiday" }, asAdmin)).status, 200);
+    assert.equal((await call("set_category_open", { category: "inrush", open: true }, asAdmin)).status, 200);
+    const wb = await q1(t.db, `select work_status, open_inrush from public.jsky_workers where id=$1`, [bayu.id]);
+    assert.deepEqual([wb.work_status, wb.open_inrush], ["holiday", true]);
+    const marked = (await t.db.query(`select action, after from public.admin_audit_log where admin_user_id=$1 and action in ('jsky_worker_note','jsky_work_status','jsky_category_open')`, [admin])).rows;
+    assert.deepEqual(marked.map((r) => r.action).sort(), ["jsky_category_open", "jsky_work_status", "jsky_worker_note"]);
+    for (const r of marked) assert.equal(r.after.atas_nama_worker, "Bayu", r.action);
+
+    // Worker resigning / nonaktif: hanya lihat untuk semua (admin juga).
+    for (const s of ["resigning", "disabled"]) {
+      await t.db.query(`update public.jsky_workers set status=$2 where id=$1`, [bayu.id, s]);
+      const r = await call("set_note", { order_id: o.id, note: "x" }, asAdmin);
+      assert.equal(r.status, 403, s);
+      assert.match(r.body.message, /hanya bisa dilihat/);
+      const m = await call("me", {}, asAdmin);
+      assert.equal(m.status, 200);
+      assert.equal(m.body.data.admin_act, false);
+    }
+    await t.db.query(`update public.jsky_workers set status='active' where id=$1`, [bayu.id]);
+    // Mode bayangan: tulis ditolak untuk admin juga.
+    process.env.JOKI_SHADOW = "true";
+    const sh = await call("set_note", { order_id: o.id, note: "y" }, asAdmin);
+    assert.equal(sh.status, 403);
+    assert.equal(sh.body.shadow, true);
+    assert.equal((await q1(t.db, `select worker_note from public.jsky_orders where order_id=$1`, [o.id])).worker_note, "dibantu admin");
+  } finally {
+    process.env.JOKI_ENABLED = saved.e ?? "";
+    if (saved.s === undefined) delete process.env.JOKI_SHADOW;
+    else process.env.JOKI_SHADOW = saved.s;
+  }
+});

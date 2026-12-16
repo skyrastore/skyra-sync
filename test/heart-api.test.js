@@ -29,12 +29,15 @@ test("checkWorkerBody: mode lihat admin (view_as_worker_id)", () => {
   assert.equal(checkWorkerBody({ action: "me", actor: { user_id: U, view_as_worker_id: 7 } }).status, 400);
 });
 
-test("mode lihat: hanya aksi baca yang boleh (daftar baca tanpa aksi tulis)", async () => {
+test("mode lihat/admin: daftar baca tanpa aksi tulis; tulis ber-view_as lewat cek administrator", async () => {
   const { HEART_WORKER_READ_ACTIONS, HEART_WORKER_ACTIONS } = await import("../src/heart/actions.js");
   for (const w of ["send_hearts", "send_today", "send_all", "mark_bot_added", "toggle_pause", "set_status", "adjust_delivery", "set_note", "update_daily_limit", "set_product_status"]) {
     assert.ok(HEART_WORKER_ACTIONS[w], `aksi ${w} ada`);
     assert.equal(HEART_WORKER_READ_ACTIONS.has(w), false, `${w} bukan aksi baca`);
   }
   const src = (await import("node:fs")).readFileSync(new URL("../src/heart/api.js", import.meta.url), "utf8");
-  assert.match(src, /viewAsWorkerId && !HEART_WORKER_READ_ACTIONS\.has\(action\)[\s\S]{0,80}403/);
+  // Mode admin (16/12): aksi tulis ber-view_as hanya lewat resolveViewAsWorker(write) = cek administrator + worker aktif;
+  // mode bayangan dicek lebih dulu (menolak semua aksi tulis).
+  assert.match(src, /resolveViewAsWorker\(userId, viewAs, \{ write: !isRead \}\)/);
+  assert.ok(src.indexOf("shadowRefusesWorker(action, HEART_WORKER_READ_ACTIONS)") < src.indexOf("const viewAs = shape.viewAsWorkerId"));
 });
