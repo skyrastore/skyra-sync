@@ -411,21 +411,59 @@ export function slotProgress(slots) {
  * Cek upload satu slot (port uploadSlot lama, sebelum menyimpan).
  * order {product_label, promo_gifts}, slots = slotsForOrder(...). Kembalikan pesan tolak atau null.
  */
-export function slotUploadError({ order, slots, service, day, isBonus, others, proofs = null, skyDayStartMs = null, resetHour = 15 }) {
+export function slotUploadError({ order, slots, service, day, isBonus, others, proofs = null, skyDayStartMs = null, resetHour = 15, cap = null }) {
   const why = slotUploadErrorBase({ order, slots, service, day, isBonus, others });
   if (why) return why;
-  if (proofs && skyDayStartMs != null && uploadedThisSkyDay(proofs, String(service || "").trim(), isBonus, skyDayStartMs)) return dayLimitMessage(String(service || "").trim(), isBonus, resetHour);
+  const svc = String(service || "").trim();
+  // Aturan 16/12 (owner): boleh upload susulan hari yang terlewat, tapi jumlah slot terisi per
+  // layanan (bonus terpisah) tidak boleh melebihi jumlah hari Sky sejak order diterima worker.
+  if (cap != null) {
+    if (uploadedCount(slots, svc, isBonus) >= cap) return dayCapMessage(svc, isBonus, cap, resetHour);
+    return null;
+  }
+  // Kompatibel lama (tanpa cap): maks 1 foto per layanan per hari Sky.
+  if (proofs && skyDayStartMs != null && uploadedThisSkyDay(proofs, svc, isBonus, skyDayStartMs)) return dayLimitMessage(svc, isBonus, resetHour);
   return null;
 }
 /**
- * Batas baru (tahap 2): maks 1 foto per layanan (per order, bonus terpisah) per hari Sky.
+ * Batas lama (tahap 2): maks 1 foto per layanan (per order, bonus terpisah) per hari Sky.
  * Hanya foto upload baru (source 'live', belum dihapus) yang dihitung — foto lama/migrasi tidak.
+ * Tidak dipakai lagi oleh upload (diganti batas hari berjalan), disimpan untuk kompatibilitas.
  */
 export function uploadedThisSkyDay(proofs, service, isBonus, skyDayStartMs) {
   return (proofs || []).some((p) => !p.deleted_at && (p.source || "live") === "live" && p.service === service && !!p.is_bonus === !!isBonus && new Date(p.uploaded_at).getTime() >= skyDayStartMs);
 }
 export function dayLimitMessage(service, isBonus, resetHour = 15) {
   return `${isBonus ? "Bonus " : ""}${service} sudah di-upload hari ini. Maksimal 1 slot per layanan per hari Sky — upload berikutnya setelah reset ${String(resetHour).padStart(2, "0")}:00 WIB.`;
+}
+
+// ── Batas hari berjalan (susulan boleh) ──
+/** Nomor hari Sky (hari berganti di jam reset WIB). */
+export function skyDayIndex(t, resetHour = 15) {
+  return Math.floor((new Date(t).getTime() + WIB_OFFSET_MS - resetHour * 3600e3) / 864e5);
+}
+/**
+ * Jumlah hari Sky sejak order diterima worker (assigned_at), hari Sky saat diterima = hari ke-1
+ * (berlaku untuk jadwal "before" maupun "after"). null bila assigned_at kosong (tanpa batas).
+ */
+export function elapsedSkyDays(assignedAt, now = new Date(), resetHour = 15) {
+  if (!assignedAt || Number.isNaN(new Date(assignedAt).getTime())) return null;
+  return Math.max(1, skyDayIndex(now, resetHour) - skyDayIndex(assignedAt, resetHour) + 1);
+}
+/** Slot terisi satu layanan (bonus terpisah) dari slotsForOrder. */
+export function uploadedCount(slots, service, isBonus) {
+  const list = isBonus ? slots?.bonusServices || [] : slots?.services || [];
+  return list.find((x) => x.service === service)?.uploaded || 0;
+}
+/** Slot yang tertinggal (boleh disusul sekarang): maks per layanan dari min(total, cap) − terisi. */
+export function uploadBehind(slots, cap) {
+  if (cap == null || !slots) return 0;
+  let m = 0;
+  for (const x of [...(slots.services || []), ...(slots.bonusServices || [])]) m = Math.max(m, Math.min(x.total, cap) - x.uploaded);
+  return Math.max(0, m);
+}
+export function dayCapMessage(service, isBonus, cap, resetHour = 15) {
+  return `${isBonus ? "Bonus " : ""}${service} sudah ${cap} slot = jumlah hari Sky sejak order diterima (${cap} hari). Slot berikutnya bisa di-upload setelah reset ${String(resetHour).padStart(2, "0")}:00 WIB.`;
 }
 function slotUploadErrorBase({ order, slots, service, day, isBonus, others }) {
   const svc = String(service || "").trim();

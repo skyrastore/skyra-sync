@@ -1692,6 +1692,12 @@ export const HEART_ADMIN_ACTIONS = {
   heart_finance_add: (p, a) => financeAdd(p, a),
   heart_finance_void: (p, a) => financeVoid(p, a),
   heart_mark_paid: (p, a) => markPaid(p, a),
+  // Rincian upah per order satu worker per bulan (admin; sama dengan tab Upah worker).
+  heart_payroll_detail: async (p) => {
+    const w = await loadWorker(p.worker_id);
+    if (!w) return refuse("Worker tidak ditemukan", 404);
+    return workerPayrollDetail(w, p);
+  },
   heart_payroll: async (p) => {
     const w = await loadWorker(p.worker_id);
     if (!w) return refuse("Worker tidak ditemukan", 404);

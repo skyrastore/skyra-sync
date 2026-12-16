@@ -330,7 +330,8 @@ async function workerQueue(w) {
     const ps = proofs.filter((p) => p.order_id === j.order_id).map((p) => ({ ...p, worker_name: names[p.worker_id] || "" }));
     const slots = L.slotsForOrder(j, ps, others);
     const view = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, rates) });
-    return { ...view, ...L.dueToday({ j, slots, proofs: ps, lastResetMs: lastReset }) };
+    const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
+    return { ...view, ...L.dueToday({ j, slots, proofs: ps, lastResetMs: lastReset }), upload_cap: cap, behind: L.uploadBehind(slots, cap) };
   });
   return ok("queue", { orders, reset_hour_wib: st.resetHour, next_reset_at: next.toISOString() });
 }
@@ -385,7 +386,9 @@ async function workerOrderDetail(w, p) {
   const workers = await loadWorkers();
   const names = nameMap(workers);
   const slots = await slotsFor(j, proofs, names);
-  const view = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, await ratesMap()) });
+  const view0 = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, await ratesMap()) });
+  const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
+  const view = { ...view0, upload_cap: cap, behind: L.uploadBehind(slots, cap) };
   const { data: cred } = await sb().from("jsky_credentials").select("purged_at, ciphertext").eq("order_id", j.order_id).maybeSingle();
   return ok("detail", {
     order: view,
@@ -415,9 +418,18 @@ async function uploadContext(w, p) {
   const slots = await slotsFor(j, proofs);
   const st = await getSettings();
   const dayStart = skyDayStart(nowDate(), st.resetHour);
-  const why = L.slotUploadError({ order: j, slots, service, day, isBonus, others: await otherNames(), proofs, skyDayStartMs: dayStart.getTime(), resetHour: st.resetHour });
+  // Susulan boleh: batas = jumlah hari Sky sejak diterima (hari diterima = hari ke-1).
+  const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
+  const why = L.slotUploadError({ order: j, slots, service, day, isBonus, others: await otherNames(), resetHour: st.resetHour, cap });
   if (why) return { error: refuse(why, 400) };
-  return { j, order, isBonus, day, service, dayStart, resetHour: st.resetHour };
+  // Batas atomik untuk RPC: jumlah baris bukti aktif layanan ini sekarang + sisa jatah (cap −
+  // slot terisi versi JS). RPC hanya menolak bila ada upload lain bersamaan (balapan).
+  let maxSlots = null;
+  if (cap != null) {
+    const raw = proofs.filter((x) => !x.deleted_at && (x.storage_path || x.legacy_url) && x.service === service && !!x.is_bonus === isBonus).length;
+    maxSlots = raw + Math.max(0, cap - L.uploadedCount(slots, service, isBonus));
+  }
+  return { j, order, isBonus, day, service, dayStart, resetHour: st.resetHour, cap, maxSlots };
 }
 /** Awal hari Sky berjalan (reset terakhir, jam reset_hour_wib WIB). */
 export function skyDayStart(now, resetHour) {
@@ -451,6 +463,20 @@ async function proofUploadUrl(w, p, actor) {
   if (error || !data) return refuse(`Gagal membuat URL unggah: ${String(error?.message || "?").slice(0, 120)}`, 502);
   return ok("upload_url", { path, signed_url: data.signedUrl, token: data.token, max_bytes: 5 * 1024 * 1024 });
 }
+// RPC baru (2026121601) punya p_max_slots. Bila migrasi belum di-apply (fungsi lama, tanpa
+// parameter itu) → panggil ulang tanpa p_max_slots; batas hari tetap dicek di uploadContext (JS).
+export function isMissingRpcSignature(error) {
+  const m = `${error?.code || ""} ${error?.message || ""}`;
+  return /PGRST202|could not find the function|function .* does not exist/i.test(m);
+}
+async function proofInsertRpc(args) {
+  const r = await sb().rpc("jsky_proof_insert", args);
+  if (r.error && args.p_max_slots !== undefined && isMissingRpcSignature(r.error)) {
+    const { p_max_slots: _m, ...old } = args;
+    return sb().rpc("jsky_proof_insert", old);
+  }
+  return r;
+}
 // Langkah 2: catat bukti setelah file benar-benar ada di Storage (port uploadSlot + auto-complete).
 async function proofCommit(w, p, actor) {
   const c = await uploadContext(w, p);
@@ -462,15 +488,17 @@ async function proofCommit(w, p, actor) {
   const { data: listed } = await bucket().list(dir, { search: file, limit: 5 });
   if (!(listed || []).some((f) => f.name === file)) return refuse("Foto belum terunggah — ulangi unggah.", 400);
   const [notes] = redactText(String(p.notes || "").slice(0, 200));
-  // Insert lewat RPC atomik (migrasi 2026121506): order running + dipegang worker efektif +
-  // belum di-refund + maks 1 foto per layanan per hari Sky — dicek di bawah kunci baris order.
-  const { data: ins, error } = await sb().rpc("jsky_proof_insert", { p_order: c.j.order_id, p_worker: w.id, p_service: c.service, p_day: c.day, p_is_bonus: c.isBonus, p_path: path, p_notes: notes || null, p_by: by(actor), p_day_start: c.dayStart.toISOString(), p_uploaded_at: nowIso() });
+  // Insert lewat RPC atomik: order running + dipegang worker efektif + belum di-refund + slot
+  // terisi layanan ini < jumlah hari Sky sejak diterima (p_max_slots, migrasi 2026121601) —
+  // dicek di bawah kunci baris order.
+  const { data: ins, error } = await proofInsertRpc({ p_order: c.j.order_id, p_worker: w.id, p_service: c.service, p_day: c.day, p_is_bonus: c.isBonus, p_path: path, p_notes: notes || null, p_by: by(actor), p_day_start: null, p_uploaded_at: nowIso(), p_max_slots: c.maxSlots });
   if (error || !ins?.ok) {
     await side(bucket().remove([path]), "hapus foto ditolak");
     if (error) return refuse(`Gagal menyimpan: ${String(error.message).slice(0, 120)}`);
     const msg = {
       duplicate: `Day ${c.day} sudah ada untuk ${c.isBonus ? "bonus " : ""}${c.service}.`,
       day_limit: L.dayLimitMessage(c.service, c.isBonus, c.resetHour),
+      day_cap: L.dayCapMessage(c.service, c.isBonus, c.cap, c.resetHour),
       refunded: "Order sudah di-refund, tidak bisa upload.",
       not_running: `Order sudah ${ins?.status === "done" ? "Completed" : ins?.status || "berubah"}, tidak bisa upload.`,
       not_holder: "Order ini sudah tidak kamu pegang.",
@@ -1298,19 +1326,22 @@ async function financeEdit(p, actor) {
 async function financeDelete(p, actor) {
   const id = Number(p.id);
   if (!Number.isInteger(id) || id <= 0) return refuse("id tidak valid", 400);
-  const { data: cur } = await sb().from("jsky_finance").select("kind").eq("id", id).maybeSingle();
+  const { data: cur } = await sb().from("jsky_finance").select("kind, legacy_key").eq("id", id).maybeSingle();
   if (!cur) return refuse("Data tidak ditemukan.", 404);
   // Menghapus pembayaran/withdraw menaikkan sisa upah → ikut wajib PIN.
   if (FIN_PIN_KINDS.has(cur.kind) && !pinOk(p)) return refuse(PIN_MSG, 403);
+  // Sama dengan Heart (heart_finance_void): data migrasi sistem lama tidak bisa dibatalkan.
+  if (cur.legacy_key) return refuse("Data hasil migrasi sistem lama — tidak bisa dibatalkan. Tambahkan bonus/potongan lawan.");
+  const reason = String(p.reason ?? "").trim().slice(0, 200) || null;
   const { data } = await sb().from("jsky_finance").delete().eq("id", id).select("*").maybeSingle();
   if (!data) return refuse("Data tidak ditemukan.", 404);
   payCache = null;
-  await audit(actor, "jsky_admin", "jsky_finance_delete", null, { id, worker_id: data.worker_id, kind: data.kind, amount: Number(data.amount_idr), happened_at: data.happened_at }, null);
-  return ok("Entri dihapus.");
+  await audit(actor, "jsky_admin", "jsky_finance_delete", null, { id, worker_id: data.worker_id, kind: data.kind, amount: Number(data.amount_idr), happened_at: data.happened_at }, reason ? { voided: true, reason } : null);
+  return ok("Entri dibatalkan.");
 }
 async function financeList(p) {
   let rows = await pageAll(() => {
-    let q = sb().from("jsky_finance").select("id, worker_id, happened_at, kind, amount_idr, note, created_at").order("happened_at", { ascending: false });
+    let q = sb().from("jsky_finance").select("id, worker_id, happened_at, kind, amount_idr, note, created_at, legacy_key").order("happened_at", { ascending: false });
     if (isUuid(p.worker_id)) q = q.eq("worker_id", p.worker_id);
     return q;
   });
@@ -1571,6 +1602,90 @@ async function adminOrderDetail(p) {
     credentials: cred ? { exists: !!cred.ciphertext, created_at: cred.created_at, purge_after: cred.purge_after, purged_at: cred.purged_at, access_log: (acc || []).map((a) => ({ role: a.role, user_id: a.user_id, at: a.accessed_at })) } : null,
   });
 }
+// Admin hapus foto bukti yang salah (kapan saja selama order masih berjalan, tanpa batas reset),
+// tercatat di audit. Slot kembali kosong; file dibuang dari bucket.
+async function adminProofDelete(p, actor) {
+  const id = Number(p.proof_id);
+  if (!Number.isInteger(id) || id <= 0) return refuse("proof_id tidak valid", 400);
+  const reason = String(p.reason ?? "").trim().slice(0, 200);
+  if (reason.length < 3) return refuse("Alasan hapus foto wajib diisi", 400);
+  const { data: pr } = await sb().from("jsky_proofs").select("*").eq("id", id).maybeSingle();
+  if (!pr || pr.deleted_at) return refuse("Foto tidak ditemukan (mungkin sudah dihapus)", 404);
+  if (p.order_id && pr.order_id !== p.order_id) return refuse("Foto bukan milik order ini", 400);
+  const j = await loadJ(pr.order_id);
+  if (!j) return refuse("Order tidak ditemukan", 404);
+  if (j.queue_status !== "running") return refuse(`Order ${j.queue_status === "done" ? "sudah Completed" : j.queue_status} — foto hanya bisa dihapus selama order berjalan.`);
+  if (j.complaint === "refund") return refuse("Order sudah di-refund, foto tidak bisa dihapus.");
+  const { data: del } = await sb().from("jsky_proofs").update({ deleted_at: nowIso() }).eq("id", id).is("deleted_at", null).select("id").maybeSingle();
+  if (!del) return refuse("Foto sudah dihapus admin/worker lain — muat ulang.");
+  // Cek ulang setelah update: bila order berubah bersamaan (selesai/refund), kembalikan.
+  const after = await loadJ(pr.order_id);
+  if (!after || after.queue_status !== "running" || after.complaint === "refund") {
+    await sb().from("jsky_proofs").update({ deleted_at: null }).eq("id", id);
+    return refuse("Order berubah bersamaan — foto tidak dihapus. Muat ulang.");
+  }
+  if (pr.storage_path) await side(bucket().remove([pr.storage_path]), "hapus file foto (admin)");
+  payCache = null;
+  const names = nameMap(await loadWorkers());
+  await audit(actor, "jsky_admin", "jsky_proof_delete_admin", pr.order_id, { proof_id: id, service: pr.service, day: pr.day, is_bonus: !!pr.is_bonus, worker: names[pr.worker_id] || null, uploaded_at: pr.uploaded_at, legacy: !pr.storage_path }, { deleted: true, reason });
+  return ok(`Foto ${pr.is_bonus ? "bonus " : ""}${pr.service} hari ${pr.day ?? pr.legacy_day ?? "?"} dihapus. Slot kembali kosong.`);
+}
+// Rincian upah per order satu worker per bulan (admin; sama dengan tab Upah worker).
+async function adminPayrollDetail(p) {
+  const w = await loadWorker(p.worker_id);
+  if (!w) return refuse("Worker tidak ditemukan.", 404);
+  return workerPayrollDetail(w, p);
+}
+
+// Notif Telegram "order baru" yang gagal terkirim (3 percobaan langsung habis) → dicoba lagi
+// tiap 15 menit. Terkirim = worker_tg_message_id terisi (notifyAssigned). Hanya order web baru
+// (bukan migrasi) yang running ≤ 3 hari, worker punya grup TG. Maks NOTIFY_RETRY_MAX percobaan
+// per order per proses (mis. bot dikeluarkan dari grup → tidak spam).
+export const NOTIFY_RETRY = { minAgeMs: 2 * 60_000, maxAgeMs: 3 * 864e5, max: 12 };
+const notifyTries = new Map();
+export function _resetNotifyRetry() {
+  notifyTries.clear();
+}
+export async function retryAssignNotifs() {
+  const now = nowDate().getTime();
+  const rows0 = await pageAll(() =>
+    sb()
+      .from("jsky_orders")
+      .select("*")
+      .eq("queue_status", "running")
+      .is("worker_tg_message_id", null)
+      .is("legacy_record_id", null)
+      .gte("assigned_at", new Date(now - NOTIFY_RETRY.maxAgeMs).toISOString())
+      .lte("assigned_at", new Date(now - NOTIFY_RETRY.minAgeMs).toISOString())
+      .order("assigned_at"),
+  );
+  const rows = rows0.filter((j) => j.source !== "migrated");
+  if (!rows.length) return ok("notif ulang: 0", { sent: 0 });
+  const workers = await loadWorkers();
+  let sent = 0;
+  let tried = 0;
+  for (const j of rows) {
+    const w = workers.find((x) => x.id === effectiveWorkerId(j));
+    if (!w?.tg_chat_id || w.status !== "active") continue;
+    const n = notifyTries.get(j.order_id) || 0;
+    if (n >= NOTIFY_RETRY.max) continue;
+    notifyTries.set(j.order_id, n + 1);
+    const order = await loadOrder(j.order_id);
+    if (!order) continue;
+    tried++;
+    const kind = j.split_worker_id ? "split" : j.reorder_of ? "reorder" : "new";
+    await side(notifyAssigned(w, order, j, kind), "notif ulang worker");
+    const fresh = await loadJ(j.order_id);
+    if (fresh?.worker_tg_message_id) {
+      sent++;
+      notifyTries.delete(j.order_id);
+      await audit({ label: "cron" }, "jsky_cron", "jsky_notify_retry", j.order_id, null, { worker: w.name, attempt: n + 1 });
+    }
+  }
+  if (notifyTries.size > 2000) notifyTries.clear();
+  return ok(`notif ulang: ${sent}/${tried} terkirim`, { sent, tried });
+}
+
 async function adminReveal(p, actor) {
   const { j, error } = await loadOJ(p.order_id);
   if (error) return error;
@@ -1716,11 +1831,24 @@ async function buyerView(p) {
   const slots = await slotsFor(j, proofs, names);
   const holderId = effectiveWorkerId(j);
   const holder = workers.find((w) => w.id === holderId) || null;
+  // Antrean (sama dengan Heart): scope "waiting" = menunggu worker (antre global order dibayar
+  // tanpa worker), scope "worker" = antrean order berjalan worker-nya. Hanya angka.
   let queue = null;
   if (holderId && j.queue_status === "running") {
     const list = await heldOrders(holderId, ["running"]);
     const pos = list.findIndex((x) => x.order_id === j.order_id);
-    if (pos >= 0) queue = { position: pos + 1, total: list.length, ahead: pos };
+    if (pos >= 0) queue = { position: pos + 1, total: list.length, ahead: pos, scope: "worker" };
+  } else if (!holderId && j.queue_status === "waiting" && order.paid_at && ["paid", "fulfilling"].includes(order.status)) {
+    const waiting = await pageAll(() => sb().from("jsky_orders").select("order_id, created_at").eq("queue_status", "waiting").is("worker_id", null).order("created_at"));
+    const paid = new Set();
+    const ids = waiting.map((x) => x.order_id);
+    for (let i = 0; i < ids.length; i += 200) {
+      const { data } = await sb().from("orders").select("id").in("id", ids.slice(i, i + 200)).in("status", ["paid", "fulfilling"]).not("paid_at", "is", null);
+      for (const o of data || []) paid.add(o.id);
+    }
+    const list = waiting.filter((x) => paid.has(x.order_id));
+    const pos = list.findIndex((x) => x.order_id === j.order_id);
+    if (pos >= 0) queue = { position: pos + 1, total: list.length, ahead: pos, scope: "waiting" };
   }
   const refund = j.complaint ? { state: j.complaint, requested_at: j.refund_meta?.at || null } : null;
   const base = {
@@ -1821,6 +1949,8 @@ export const JOKI_ADMIN_ACTIONS = {
     return markDone(w, p, a, "jsky_admin");
   },
   jsky_reveal_credentials: (p, a) => adminReveal(p, a),
+  jsky_proof_delete_admin: (p, a) => adminProofDelete(p, a),
+  jsky_payroll_detail: (p) => adminPayrollDetail(p),
   jsky_worker_create: (p, a) => workerCreate(p, a),
   jsky_worker_update: (p, a) => workerUpdate(p, a),
   jsky_worker_status: (p, a) => adminAsWorker(setWorkStatus, p, a),
@@ -1860,4 +1990,4 @@ export const JOKI_ADMIN_ACTIONS = {
   jsky_shadow_status: async () => ok("shadow", await (await import("./shadow.js")).shadowStatus(sb())),
 };
 // Mode bayangan: hanya baca + sinkron + whitelist login (pola heart SHADOW_ADMIN_ALLOWED).
-export const JOKI_SHADOW_ADMIN_ALLOWED = new Set(["jsky_payroll", "jsky_order_detail", "jsky_finance_list", "jsky_resign_preview", "jsky_shadow_sync", "jsky_shadow_status", "jsky_whitelist_set"]);
+export const JOKI_SHADOW_ADMIN_ALLOWED = new Set(["jsky_payroll", "jsky_payroll_detail", "jsky_order_detail", "jsky_finance_list", "jsky_resign_preview", "jsky_shadow_sync", "jsky_shadow_status", "jsky_whitelist_set"]);

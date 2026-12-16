@@ -29,7 +29,7 @@ const DISABLED = { ok: false, message: "Heart belum aktif" };
 // Mode bayangan: aksi admin yang tetap boleh (baca / sinkron / whitelist login).
 // Semua aksi lain (kirim, split, assign, refund, payroll, resign, limit, status,
 // setting, pricelist, blacklist, tambah/hapus worker, cancel/edit) DITOLAK.
-export const SHADOW_ADMIN_ALLOWED = new Set(["heart_payroll", "heart_shadow_sync", "heart_shadow_status", "heart_whitelist_set"]);
+export const SHADOW_ADMIN_ALLOWED = new Set(["heart_payroll", "heart_payroll_detail", "heart_shadow_sync", "heart_shadow_status", "heart_whitelist_set"]);
 export function shadowRefusesAdmin(action, shadow = heartShadow()) {
   return shadow && !SHADOW_ADMIN_ALLOWED.has(action);
 }
