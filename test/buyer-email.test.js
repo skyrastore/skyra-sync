@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   decideEvent, buildEmail, cleanEmail, eventTimeMs, isExcludedOrder,
-  MAX_EVENT_AGE_MS, RESULT_CODE_WAIT_MS, PAID_GRACE_MS,
+  MAX_EVENT_AGE_MS, RESULT_CODE_WAIT_MS, PAID_GRACE_MS, FAIL_MAX_AGE_MS,
 } from "../src/buyer-email.js";
-import { createEmailOutbox, mailConfig, sendViaResend, startEmailOutbox } from "../src/email-outbox.js";
+import { createEmailOutbox, mailConfig, sendViaResend, startEmailOutbox, FAIL_GRACE_MS } from "../src/email-outbox.js";
 
 const T0 = Date.parse("2026-12-17T03:00:00.000Z"); // "sekarang"
 const START = Date.parse("2026-12-17T00:00:00.000Z"); // MAIL_START_AT
@@ -46,6 +46,15 @@ test("cleanEmail: valid / tidak valid", () => {
   assert.equal(cleanEmail("  Buyer.Name+tag@mail.example.co.id "), "Buyer.Name+tag@mail.example.co.id");
   for (const bad of [null, "", "   ", "nope", "a@b", "a b@c.com", "a@b..com", "a@b.c", "x@y.com, z@w.com", "<x@y.com>", "x@y.com\nBcc: z@w.com", "a".repeat(250) + "@x.com"]) {
     assert.equal(cleanEmail(bad), null, `harus ditolak: ${JSON.stringify(bad)}`);
+  }
+});
+
+test("cleanEmail: karakter kontrol, '?', domain diawali titik ditolak; alamat sah yang tidak biasa tetap lolos", () => {
+  for (const bad of ["a\u0000b@x.com", "ab@x\u0001y.com", "a\u007fb@x.com", "a\u001fb@x.com", "a@.x.com", "a@.com", "a?b@x.com", "a@x.com?subject=hi", "a@x.com?bcc=z@w.com"]) {
+    assert.equal(cleanEmail(bad), null, `harus ditolak: ${JSON.stringify(bad)}`);
+  }
+  for (const ok of ["first.last+promo@gmail.com", "a@mail.sub.example.co.id", "user@example.photography", "o'brien@example.com", "user@münchen.de", "用户@例子.广告", "a_b-c@x-y.io"]) {
+    assert.equal(cleanEmail(ok), ok, `harus lolos: ${ok}`);
   }
 });
 
@@ -124,6 +133,14 @@ test("failed: hanya order yang dibayar setelah start; refunded: pakai refunded_a
   assert.equal(decide({ ...r, email_fail_sent_at: iso(T0) }).reason, "already_sent");
   // failed lalu di-refund → kalimat refund
   assert.equal(decide(order({ status: "failed", refunded_at: iso(T0 - MIN) })).variant, "refunded");
+});
+
+test("failed tanpa refund: batas atas 7 hari sejak dibayar", () => {
+  const start = T0 - 30 * 86_400_000;
+  assert.equal(decide(order({ status: "failed", paid_at: iso(T0 - FAIL_MAX_AGE_MS + 1000) }), T0, start).event, "fail");
+  assert.equal(decide(order({ status: "failed", paid_at: iso(T0 - FAIL_MAX_AGE_MS - 1000) }), T0, start).reason, "too_old");
+  // sudah di-refund → tetap memakai batas 24 jam sejak refunded_at, bukan paid_at
+  assert.equal(decide(order({ status: "failed", paid_at: iso(T0 - 20 * 86_400_000), refunded_at: iso(T0 - MIN) }), T0, start).variant, "refunded");
 });
 
 test("batas 24 jam sejak kejadian: paid / done / refund yang sudah basi tidak dikirim", () => {
@@ -216,8 +233,12 @@ test("template done: label kode per result_type + pesan jaga kerahasiaan", () =>
     assert.ok(part.includes("1234 5678 9012 3456 7890"));
     assert.ok(part.includes("Customer name: BUDI S"));
   }
-  const other = buildEmail({ ...base, custom_data: { result_code: "XYZ" } }, "done");
-  assert.ok(other.text.includes("Your code: XYZ"));
+  // result_type lain / kosong: result_code bisa berisi referensi supplier → TIDAK ditampilkan
+  for (const custom_data of [{ result_code: "SUPREF-998877" }, { result_code: "SUPREF-998877", result_type: "topup" }]) {
+    const other = buildEmail({ ...base, custom_data }, "done");
+    assertCommon(other, base);
+    for (const part of [other.html, other.text]) assert.doesNotMatch(part, /SUPREF-998877|Your code|Keep this code/);
+  }
   // tanpa kode: tidak ada blok kode / pesan rahasia
   const plain = buildEmail(base, "done");
   assertCommon(plain, base);
@@ -231,16 +252,30 @@ test("template fail: kalimat netral, tanpa alasan internal, kontak WhatsApp", ()
   const refunded = buildEmail({ ...o, status: "refunded" }, "fail", "refunded");
   assertCommon(refunded, o);
   for (const part of [failed.html, failed.text]) {
-    assert.ok(part.includes("We could not complete your order."));
-    assert.ok(part.includes("Reply to this email or contact us on WhatsApp +62 851-8334-6300"));
+    assert.ok(part.includes("We could not complete your order. If you have already paid, we will contact you about a refund or a retry."));
+    assert.ok(part.includes("Reply to this email or contact us on WhatsApp +62 851-8334-6300."));
     assert.ok(!part.includes("refunded"));
   }
-  for (const part of [refunded.html, refunded.text]) assert.ok(part.includes("Your order has been refunded."));
+  for (const part of [refunded.html, refunded.text]) {
+    assert.ok(part.includes("Your order has been refunded. If you paid with Skyra Wallet, the balance is already back in your wallet; otherwise we will contact you about the transfer."));
+    assert.ok(part.includes("Reply to this email or contact us on WhatsApp +62 851-8334-6300."));
+  }
   assert.notEqual(failed.subject, refunded.subject);
 });
 
+test("template fail: nomor WhatsApp bantuan bisa diganti (MAIL_SUPPORT_WA), kosong → default", () => {
+  const o = order({ status: "failed" });
+  const custom = buildEmail(o, "fail", "failed", { supportWa: "+62 811-0000-1111" });
+  for (const part of [custom.html, custom.text]) {
+    assert.ok(part.includes("contact us on WhatsApp +62 811-0000-1111."));
+    assert.ok(!part.includes("851-8334-6300"));
+  }
+  assert.ok(buildEmail(o, "fail", "refunded", { supportWa: "  " }).text.includes("WhatsApp +62 851-8334-6300."));
+  assert.ok(!buildEmail(o, "fail", "failed", { supportWa: "<b>x</b>" }).html.includes("<b>x</b>"));
+});
+
 test("template: nilai dari order di-escape (tanpa injeksi HTML / header)", () => {
-  const o = order({ product_name: `<script>alert(1)</script> "x"`, game_name: "A&B\r\nBcc: x@y.z", custom_data: { result_code: "<b>K</b>" }, status: "done" });
+  const o = order({ product_name: `<script>alert(1)</script> "x"`, game_name: "A&B\r\nBcc: x@y.z", custom_data: { result_code: "<b>K</b>", result_type: "voucher_code" }, status: "done" });
   const mail = buildEmail(o, "done");
   assert.doesNotMatch(mail.html, /<script>|<b>K<\/b>/);
   assert.ok(mail.html.includes("&lt;script&gt;"));
@@ -274,7 +309,20 @@ function makeDb(tables, opts = {}) {
       is(c, v) { touch(c); st.filters.push((r) => (v === null ? colVal(r, c) == null : colVal(r, c) === v)); return q; },
       not(c, op, v) { touch(c); assert.equal(op, "is"); assert.equal(v, null); st.filters.push((r) => colVal(r, c) != null); return q; },
       gte(c, v) { touch(c); st.filters.push((r) => ts(colVal(r, c)) >= ts(v)); return q; },
-      order() { return q; },
+      // Hanya bentuk "kolom.is.null" dan "kolom.neq.nilai". Seperti Postgres: NULL <> 'x' bukan true.
+      or(expr) {
+        const conds = String(expr).split(",").map((part) => {
+          const [c, op, ...rest] = part.split(".");
+          const v = rest.join(".");
+          touch(c);
+          if (op === "is" && v === "null") return (r) => colVal(r, c) == null;
+          if (op === "neq") return (r) => colVal(r, c) != null && colVal(r, c) !== v;
+          throw new Error(`makeDb.or: bentuk tidak didukung (${part})`);
+        });
+        st.filters.push((r) => conds.some((f) => f(r)));
+        return q;
+      },
+      order(c, o = {}) { st.order = { c, asc: o.ascending !== false }; return q; },
       limit(n) { st.limit = n; return q; },
       run() {
         calls.push({ table: name, op: st.op });
@@ -288,6 +336,7 @@ function makeDb(tables, opts = {}) {
           return { data: st.returning ? hit.map((r) => ({ id: r.id })) : null, error: null };
         }
         if (st.head) return { data: null, count: hit.length, error: null };
+        if (st.order) hit = [...hit].sort((a, b) => (ts(colVal(a, st.order.c)) - ts(colVal(b, st.order.c))) * (st.order.asc ? 1 : -1));
         if (st.limit != null) hit = hit.slice(0, st.limit);
         return { data: hit.map((r) => structuredClone(r)), error: null };
       },
@@ -343,7 +392,7 @@ test("outbox: tiga kejadian → tiga email, masing-masing kolomnya sendiri", asy
   ];
   const db = makeDb({ orders });
   const sent = [];
-  const r = await outboxOf(db, { fetchImpl: okFetch(sent) }).sweep();
+  const r = await outboxOf(db, { fetchImpl: okFetch(sent), cfg: cfgOf({ failGraceMs: 0 }) }).sweep();
   assert.equal(r.sent, 4);
   assert.deepEqual(sent.map((s) => s.init.headers["Idempotency-Key"]).sort(), ["SKY-20261217-DDDDDD-done", "SKY-20261217-FFFFFF-fail", "SKY-20261217-PPPPPP-paid", "SKY-20261217-RRRRRR-fail"]);
   assert.ok(orders[0].email_paid_sent_at && !orders[0].email_done_sent_at);
@@ -362,6 +411,7 @@ test("KRITIS — outbox: order lama (sebelum MAIL_START_AT), tanpa email, manual
     order({ id: "f", order_source: "manual" }),
     order({ id: "g", custom_data: { legacy_record_id: "J-1" } }),
     order({ id: "h", status: "pending_payment", paid_at: null }),
+    order({ id: "i", email: "" }),
   ];
   const db = makeDb({ orders });
   const sent = [];
@@ -417,29 +467,121 @@ test("outbox: status berubah di antara baca dan klaim → tidak dikirim", async 
   assert.equal(o.email_paid_sent_at, null);
 });
 
-test("outbox: gagal sementara (jaringan / 500 / 429) → klaim dilepas, dicoba lagi", async () => {
-  for (const mode of ["network", 500, 429]) {
+test("outbox: gagal sementara (jaringan / 500 / 409 idempotensi bersamaan) → klaim dilepas, dicoba lagi setelah jeda", async () => {
+  for (const mode of ["network", 500, 409]) {
     const o = order({ id: "o1" });
     const db = makeDb({ orders: [o] });
     let calls = 0;
     let fail = true;
+    let clock = T0;
     const fetchImpl = async () => {
       calls++;
       if (fail) {
         if (mode === "network") throw new TypeError("fetch failed");
-        return { status: mode, json: async () => ({ name: "rate_limit_exceeded" }) };
+        return { status: mode, json: async () => ({ name: mode === 409 ? "concurrent_idempotent_requests" : "internal_server_error" }) };
       }
       return { status: 200, json: async () => ({}) };
     };
-    const ob = outboxOf(db, { fetchImpl });
+    const alerts = [];
+    const ob = outboxOf(db, { fetchImpl, alerts, now: () => clock });
     assert.deepEqual(await ob.sweep(), { sent: 0, skipped: "retry" }, String(mode));
     assert.equal(o.email_paid_sent_at, null, "klaim dilepas");
     assert.equal(ob.state.sentToday, 0);
     fail = false;
+    // masih dalam jeda order ini → tidak dipanggil lagi tiap 30 dtk
+    clock = T0 + 30_000;
+    assert.deepEqual(await ob.sweep(), { sent: 0 });
+    assert.equal(calls, 1);
+    clock = T0 + 5 * MIN;
     assert.deepEqual(await ob.sweep(), { sent: 1 });
     assert.ok(o.email_paid_sent_at);
     assert.equal(calls, 2);
+    assert.equal(ob.state.backoff.size, 0);
+    assert.equal(alerts.length, 0);
   }
+});
+
+test("outbox: satu email bermasalah tidak menahan antrean — order lain tetap terkirim; jedanya berlipat 5 → 10 menit … maks 1 jam", async () => {
+  const poison = order({ id: "bad", order_code: "SKY-20261217-POISON", paid_at: iso(T0 - 2 * MIN) });
+  const others = [1, 2, 3].map((n) => order({ id: `g${n}`, order_code: `SKY-20261217-GOOD0${n}`, paid_at: iso(T0 - (10 + n) * MIN) }));
+  const db = makeDb({ orders: [poison, ...others] });
+  const keys = [];
+  let clock = T0;
+  const fetchImpl = async (url, init) => {
+    const key = init.headers["Idempotency-Key"];
+    keys.push(key);
+    return key.includes("POISON") ? { status: 503, json: async () => ({}) } : { status: 200, json: async () => ({}) };
+  };
+  const ob = outboxOf(db, { fetchImpl, now: () => clock, cfg: cfgOf({ startAtMs: T0 - 86_400_000 }) });
+  // POISON paling baru → dicoba PERTAMA, gagal, tiga lainnya tetap terkirim di sapuan yang sama
+  assert.deepEqual(await ob.sweep(), { sent: 3, skipped: "retry" });
+  assert.equal(keys[0], "SKY-20261217-POISON-paid");
+  assert.equal(keys.length, 4);
+  assert.equal(poison.email_paid_sent_at, null);
+  assert.ok(others.every((o) => o.email_paid_sent_at));
+  const poisonCalls = () => keys.filter((k) => k.includes("POISON")).length;
+  // jeda: +5 mnt, lalu +10, +20, +40, +60, +60 (maks 1 jam)
+  const at = [];
+  for (let m = 1; m <= 200; m++) {
+    clock = T0 + m * MIN;
+    const before = poisonCalls();
+    await ob.sweep();
+    if (poisonCalls() > before) at.push(m);
+  }
+  assert.deepEqual(at, [5, 15, 35, 75, 135, 195]);
+});
+
+test("outbox: gagal sementara beruntun (Resend/jaringan mati) → sapuan berhenti setelah 3 percobaan", async () => {
+  const orders = [1, 2, 3, 4, 5, 6].map((n) => order({ id: `o${n}`, order_code: `SKY-20261217-DOWN0${n}` }));
+  const db = makeDb({ orders });
+  let calls = 0;
+  const ob = outboxOf(db, { fetchImpl: async () => { calls++; throw new TypeError("fetch failed"); } });
+  assert.deepEqual(await ob.sweep(), { sent: 0, skipped: "retry" });
+  assert.equal(calls, 3);
+  assert.ok(orders.every((o) => o.email_paid_sent_at === null));
+});
+
+test("outbox: kuota / rate limit Resend (429 atau badan error menyebut kuota) → SEMUA pengiriman jeda 1 jam, SATU peringatan admin", async () => {
+  for (const resp of [{ status: 429, body: { name: "rate_limit_exceeded" } }, { status: 429, body: {} }, { status: 400, body: { name: "daily_quota_exceeded", message: "You have reached your daily email sending quota" } }]) {
+    const orders = [1, 2, 3].map((n) => order({ id: `o${n}`, order_code: `SKY-20261217-QUOTA${n}` }));
+    const db = makeDb({ orders, admin_alerts: [] });
+    const alerts = [];
+    let clock = T0;
+    let limited = true;
+    let calls = 0;
+    const fetchImpl = async () => { calls++; return limited ? { status: resp.status, json: async () => resp.body } : { status: 200, json: async () => ({}) }; };
+    const ob = outboxOf(db, { fetchImpl, alerts, now: () => clock });
+    assert.deepEqual(await ob.sweep(), { sent: 0, skipped: "quota" }, JSON.stringify(resp));
+    assert.equal(calls, 1, "berhenti di email pertama — tidak menghujani Resend");
+    assert.ok(orders.every((o) => o.email_paid_sent_at === null), "klaim dilepas");
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].meta.kind, "email_quota");
+    assert.match(alerts[0].text, /Kuota email Resend/);
+    assert.match(alerts[0].text, /dijeda 1 jam/);
+    assert.doesNotMatch(alerts[0].text, /re_test_key/);
+    // selama 1 jam: tidak ada panggilan sama sekali
+    for (const m of [1, 10, 30, 59]) {
+      clock = T0 + m * MIN;
+      assert.deepEqual(await ob.sweep(), { skipped: "paused" });
+    }
+    assert.equal(calls, 1);
+    // masih dibatasi setelah 1 jam → jeda lagi, TANPA peringatan kedua
+    clock = T0 + 60 * MIN;
+    assert.equal((await ob.sweep()).skipped, "quota");
+    assert.equal(calls, 2);
+    assert.equal(alerts.length, 1, "peringatan hanya sekali per hari");
+    limited = false;
+    clock = T0 + 121 * MIN;
+    assert.deepEqual(await ob.sweep(), { sent: 3 });
+  }
+});
+
+test("outbox: peringatan kuota tidak diulang kalau sudah ada hari ini (restart)", async () => {
+  const db = makeDb({ orders: [order({ id: "o1" })], admin_alerts: [{ id: 1, kind: "email_quota", created_at: iso(T0 - MIN) }] });
+  const alerts = [];
+  const ob = outboxOf(db, { fetchImpl: async () => ({ status: 429, json: async () => ({}) }), alerts });
+  assert.equal((await ob.sweep()).skipped, "quota");
+  assert.equal(alerts.length, 0);
 });
 
 test("outbox: gagal sementara tetapi kejadian sudah lewat 24 jam → berhenti (klaim dipertahankan)", async () => {
@@ -493,6 +635,13 @@ test("outbox: 401/403 (kunci/domain) → klaim dilepas, jeda 10 menit, satu peri
   status = 200;
   clock = T0 + 22 * MIN;
   assert.deepEqual(await ob.sweep(), { sent: 1 });
+  // setelah satu email berhasil, 401/403 berikutnya diperingatkan LAGI
+  assert.equal(ob.state.configAlerted, false);
+  db.tables.orders.push(order({ id: "o2", order_code: "SKY-20261217-LATER1", paid_at: iso(T0 + 20 * MIN) }));
+  status = 401;
+  clock = T0 + 30 * MIN;
+  assert.equal((await ob.sweep()).skipped, "config");
+  assert.equal(alerts.length, 2);
 });
 
 test("outbox: batas harian — berhenti di batas, SATU peringatan admin (Indonesia), lanjut besok", async () => {
@@ -553,6 +702,153 @@ test("outbox: DB error → tidak mengirim", async () => {
   assert.equal(sent.length, 0);
 });
 
+// ── status failed sementara (masa tunggu MAIL_FAIL_GRACE_MS) ──
+
+test("outbox: failed sementara lalu kembali fulfilling → TIDAK ada email", async () => {
+  const o = order({ id: "f1", status: "failed", email_paid_sent_at: iso(T0 - 4 * MIN) });
+  const db = makeDb({ orders: [o] });
+  const sent = [];
+  let clock = T0;
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent), now: () => clock });
+  for (const m of [0, 1, 5, 14]) {
+    clock = T0 + m * MIN;
+    assert.deepEqual(await ob.sweep(), { sent: 0 }, `menit ${m}`);
+  }
+  assert.equal(ob.state.failSeen.size, 1);
+  o.status = "fulfilling"; // admin retry
+  for (const m of [14.5, 15, 16, 60]) {
+    clock = T0 + m * MIN;
+    assert.deepEqual(await ob.sweep(), { sent: 0 }, `menit ${m}`);
+  }
+  assert.equal(sent.length, 0);
+  assert.equal(o.email_fail_sent_at, null);
+  assert.equal(ob.state.failSeen.size, 0, "catatan dilupakan begitu order keluar dari failed");
+  // gagal LAGI nanti → masa tunggu mulai dari awal, bukan dari catatan lama
+  o.status = "failed";
+  clock = T0 + 61 * MIN;
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  clock = T0 + 75 * MIN;
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  clock = T0 + 76 * MIN;
+  assert.deepEqual(await ob.sweep(), { sent: 1 });
+});
+
+test("outbox: failed sementara lalu done → HANYA email completed", async () => {
+  const o = order({ id: "f1", status: "failed", email_paid_sent_at: iso(T0 - 4 * MIN) });
+  const db = makeDb({ orders: [o] });
+  const sent = [];
+  let clock = T0;
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent), now: () => clock });
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  clock = T0 + 3 * MIN;
+  o.status = "done";
+  o.fulfilled_at = iso(clock);
+  assert.deepEqual(await ob.sweep(), { sent: 1 });
+  clock = T0 + 30 * MIN;
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.deepEqual(sent.map((s) => s.init.headers["Idempotency-Key"]), ["SKY-20261217-ABC123-done"]);
+  assert.match(sent[0].body.subject, /^Order completed/);
+  assert.equal(o.email_fail_sent_at, null);
+});
+
+test("outbox: failed lalu di-refund dalam masa tunggu → HANYA email refunded (langsung)", async () => {
+  const o = order({ id: "f1", status: "failed" });
+  const db = makeDb({ orders: [o] });
+  const sent = [];
+  let clock = T0;
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent), now: () => clock });
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  clock = T0 + 2 * MIN;
+  o.refunded_at = iso(clock); // refund Heart/Joki: status masih failed, refunded_at terisi
+  assert.deepEqual(await ob.sweep(), { sent: 1 });
+  o.status = "refunded";
+  clock = T0 + 40 * MIN;
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body.subject, /^Order refunded/);
+  assert.ok(sent[0].body.text.includes("Your order has been refunded."));
+  assert.ok(!sent[0].body.text.includes("could not complete"));
+});
+
+test("outbox: failed yang tetap failed → email not completed setelah masa tunggu (default 15 menit)", async () => {
+  assert.equal(FAIL_GRACE_MS, 15 * MIN);
+  const o = order({ id: "f1", status: "failed" });
+  const db = makeDb({ orders: [o] });
+  const sent = [];
+  let clock = T0;
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent), now: () => clock });
+  for (const m of [0, 7, 14.9]) {
+    clock = T0 + m * MIN;
+    assert.deepEqual(await ob.sweep(), { sent: 0 }, `menit ${m}`);
+  }
+  assert.equal(o.email_fail_sent_at, null);
+  clock = T0 + 15 * MIN;
+  assert.deepEqual(await ob.sweep(), { sent: 1 });
+  assert.match(sent[0].body.subject, /^Order not completed/);
+  assert.ok(sent[0].body.text.includes("We could not complete your order."));
+  assert.equal(ob.state.failSeen.size, 0);
+  clock = T0 + 16 * MIN;
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.equal(sent.length, 1);
+});
+
+test("outbox: di-refund tepat di antara baca dan klaim → email not completed TIDAK dikirim; sapuan berikutnya mengirim refunded", async () => {
+  const o = order({ id: "f1", status: "failed" });
+  const db = makeDb({ orders: [o] });
+  const sent = [];
+  const realFrom = db.from;
+  let flipped = false;
+  db.from = (name) => {
+    const q = realFrom(name);
+    const upd = q.update;
+    q.update = (p) => { if (!flipped) { flipped = true; o.refunded_at = iso(T0); } return upd(p); };
+    return q;
+  };
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent), cfg: cfgOf({ failGraceMs: 0 }) });
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.equal(o.email_fail_sent_at, null);
+  assert.deepEqual(await ob.sweep(), { sent: 1 });
+  assert.match(sent[0].body.subject, /^Order refunded/);
+});
+
+test("outbox: failed yang dibayar > 7 hari lalu tidak dikirimi email dan tidak ikut terpilih", async () => {
+  const o = order({ id: "f1", status: "failed", paid_at: iso(T0 - FAIL_MAX_AGE_MS - MIN) });
+  const db = makeDb({ orders: [o] });
+  const sent = [];
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent), cfg: cfgOf({ startAtMs: T0 - 30 * 86_400_000, failGraceMs: 0 }) });
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.equal(ob.state.failSeen.size, 0);
+  assert.equal(sent.length, 0);
+});
+
+test("outbox: 20 baris basi (failed + refund > 24 jam) tidak menghalangi baris baru", async () => {
+  const start = T0 - 10 * 86_400_000;
+  const stale = Array.from({ length: 20 }, (_, n) =>
+    order({ id: `s${n}`, order_code: `SKY-20261215-STALE${n}`, status: "failed", paid_at: iso(T0 - 3 * 86_400_000 + n * MIN), refunded_at: iso(T0 - 2 * 86_400_000 + n * MIN) }));
+  const fresh = order({ id: "fresh", order_code: "SKY-20261217-FRESH1", status: "failed", paid_at: iso(T0 - 20 * MIN) });
+  const db = makeDb({ orders: [...stale, fresh] });
+  const sent = [];
+  let clock = T0;
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent), now: () => clock, cfg: cfgOf({ startAtMs: start }) });
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.equal(ob.state.failSeen.size, 1, "hanya baris baru yang diamati");
+  clock = T0 + 15 * MIN;
+  assert.deepEqual(await ob.sweep(), { sent: 1 });
+  assert.deepEqual(sent.map((s) => s.init.headers["Idempotency-Key"]), ["SKY-20261217-FRESH1-fail"]);
+  assert.ok(stale.every((o) => o.email_fail_sent_at === null));
+});
+
+test("outbox: order_source NULL tetap dikirimi email; email kosong tidak; nomor WA dari konfigurasi", async () => {
+  const a = order({ id: "a", order_code: "SKY-20261217-NULLSR", order_source: null, status: "refunded", refunded_at: iso(T0 - MIN) });
+  const b = order({ id: "b", email: "" });
+  const db = makeDb({ orders: [a, b] });
+  const sent = [];
+  assert.deepEqual(await outboxOf(db, { fetchImpl: okFetch(sent), cfg: cfgOf({ supportWa: "+62 811-0000-1111" }) }).sweep(), { sent: 1 });
+  assert.equal(sent[0].init.headers["Idempotency-Key"], "SKY-20261217-NULLSR-fail");
+  assert.ok(sent[0].body.text.includes("WhatsApp +62 811-0000-1111."));
+  assert.equal(b.email_paid_sent_at, null);
+});
+
 test("outbox: voucher menunggu result_code, lalu terkirim dengan kode", async () => {
   const o = order({ id: "v1", order_code: "SKY-20261217-VCH001", status: "done", game_slug: "voucher-google-play", fulfilled_at: iso(T0 - MIN), custom_data: {} });
   const db = makeDb({ orders: [o] });
@@ -596,6 +892,59 @@ test("mailConfig: default dan override env", () => {
   assert.equal(bad.startAtMs, boot, "MAIL_START_AT tidak valid → waktu proses menyala, bukan 1970");
   assert.equal(bad.startAtInvalid, true);
   assert.equal(bad.dailyCap, 90);
+});
+
+test("mailConfig: MAIL_DAILY_CAP kosong / spasi / 0 / negatif / bukan angka → default 90 (bukan 0)", () => {
+  const cap = (v) => mailConfig(v === undefined ? {} : { MAIL_DAILY_CAP: v }, T0);
+  for (const v of [undefined, "", " ", "   "]) {
+    assert.equal(cap(v).dailyCap, 90, JSON.stringify(v));
+    assert.equal(cap(v).dailyCapInvalid, false, `tidak diisi bukan kesalahan: ${JSON.stringify(v)}`);
+  }
+  for (const v of ["0", "abc", "-5", "0.4"]) {
+    assert.equal(cap(v).dailyCap, 90, v);
+    assert.equal(cap(v).dailyCapInvalid, true, v);
+  }
+  assert.equal(cap("50").dailyCap, 50);
+  assert.equal(cap(" 50 ").dailyCap, 50);
+  assert.equal(cap("50").dailyCapInvalid, false);
+});
+
+test("mailConfig: MAIL_FAIL_GRACE_MS, MAIL_SUPPORT_WA, MAIL_START_AT terlalu lampau", () => {
+  const d = mailConfig({}, T0);
+  assert.equal(d.failGraceMs, 15 * MIN);
+  assert.equal(d.supportWa, "+62 851-8334-6300");
+  assert.equal(d.startAtStale, false);
+  for (const v of ["", " ", "abc", "-1"]) assert.equal(mailConfig({ MAIL_FAIL_GRACE_MS: v }, T0).failGraceMs, 15 * MIN, JSON.stringify(v));
+  assert.equal(mailConfig({ MAIL_FAIL_GRACE_MS: "60000" }, T0).failGraceMs, 60_000);
+  assert.equal(mailConfig({ MAIL_SUPPORT_WA: " +62 811-0000-1111 " }, T0).supportWa, "+62 811-0000-1111");
+  assert.equal(mailConfig({ MAIL_START_AT: iso(T0 - 59 * MIN) }, T0).startAtStale, false);
+  assert.equal(mailConfig({ MAIL_START_AT: iso(T0 - 61 * MIN) }, T0).startAtStale, true);
+  assert.equal(mailConfig({ MAIL_START_AT: iso(T0 + 61 * MIN) }, T0).startAtStale, false);
+});
+
+test("saat menyala: satu peringatan (Indonesia) untuk MAIL_START_AT yang terlalu lampau dan MAIL_DAILY_CAP tidak valid — tetap AKTIF", async () => {
+  const warns = [];
+  const timers = [];
+  const db = makeDb({ orders: [] });
+  const r = await startEmailOutbox(
+    { RESEND_API_KEY: "re_secret_value", IPAYMU_ENV: "production", MAIL_START_AT: "2020-01-01T00:00:00Z", MAIL_DAILY_CAP: "0" },
+    { db, notifyAdmin: async () => {}, log: { ...quiet, warn: (...a) => warns.push(a.join(" ")) }, setInterval: (fn, ms) => { timers.push(ms); return 1; } },
+  );
+  assert.ok(r?.outbox, "tidak diblokir");
+  assert.equal(timers.length, 1);
+  assert.equal(warns.filter((w) => /MAIL_START_AT/.test(w)).length, 1);
+  assert.match(warns.find((w) => /MAIL_START_AT/.test(w)), /lebih dari 1 jam sebelum proses menyala/);
+  assert.equal(warns.filter((w) => /MAIL_DAILY_CAP/.test(w)).length, 1);
+  assert.match(warns.find((w) => /MAIL_DAILY_CAP/.test(w)), /tidak valid.*default 90/);
+  assert.doesNotMatch(warns.join("\n"), /re_secret_value/);
+  // .env.example disalin apa adanya (semua nilai kosong) → tanpa peringatan, batas tetap 90
+  const warns2 = [];
+  const r2 = await startEmailOutbox(
+    { RESEND_API_KEY: "re_secret_value", IPAYMU_ENV: "production", MAIL_FROM: "", MAIL_REPLY_TO: "", MAIL_START_AT: "", MAIL_DAILY_CAP: "", MAIL_SWEEP_INTERVAL_MS: "", MAIL_FAIL_GRACE_MS: "", MAIL_SUPPORT_WA: "" },
+    { db, notifyAdmin: async () => {}, log: { ...quiet, warn: (...a) => warns2.push(a.join(" ")) }, setInterval: () => 1 },
+  );
+  assert.ok(r2?.outbox);
+  assert.equal(warns2.length, 0);
 });
 
 test("fitur MATI tanpa RESEND_API_KEY: tidak ada query, tidak ada timer, satu baris log", async () => {
@@ -645,7 +994,13 @@ test("sendViaResend: klasifikasi hasil, tidak pernah melempar", async () => {
   assert.equal((await sendViaResend(msg, f(403))).kind, "config");
   assert.equal((await sendViaResend(msg, f(422))).kind, "reject");
   assert.equal((await sendViaResend(msg, f(409))).kind, "reject");
-  assert.equal((await sendViaResend(msg, f(429))).kind, "retry");
+  const named = (status, body) => async () => ({ status, json: async () => body });
+  assert.equal((await sendViaResend(msg, named(409, { name: "concurrent_idempotent_requests" }))).kind, "retry");
+  assert.equal((await sendViaResend(msg, named(409, { name: "invalid_idempotent_request" }))).kind, "reject");
+  assert.equal((await sendViaResend(msg, f(429))).kind, "quota");
+  assert.equal((await sendViaResend(msg, named(429, { name: "rate_limit_exceeded" }))).kind, "quota");
+  assert.equal((await sendViaResend(msg, named(400, { name: "x", message: "Daily quota reached" }))).kind, "quota");
+  assert.equal((await sendViaResend(msg, named(403, { name: "rate_limit_exceeded" }))).kind, "config", "401/403 tetap masalah konfigurasi");
   assert.equal((await sendViaResend(msg, f(502))).kind, "retry");
   assert.equal((await sendViaResend(msg, async () => { throw new Error("ECONNRESET"); })).kind, "retry");
 });

@@ -9,21 +9,38 @@
 //
 // Aman dari kirim ganda: kolom orders.email_*_sent_at DIKLAIM dulu
 // (update … is null) baru Resend dipanggil. Gagal sementara → klaim dilepas
-// supaya sapuan berikutnya mencoba lagi (maks. 24 jam sejak kejadian).
+// supaya dicoba lagi (maks. 24 jam sejak kejadian), dengan jeda per order
+// (5 menit, berlipat sampai 1 jam) dan sapuan LANJUT ke order berikutnya.
+// Kuota/rate limit Resend (429) → semua pengiriman jeda 1 jam + satu peringatan.
+//
+// "failed" tanpa refund DITAHAN MAIL_FAIL_GRACE_MS (default 15 menit) sejak
+// pertama terlihat (catatan di memori; restart = masa tunggu mulai lagi):
+// status failed sering hanya sementara (refund Heart/Joki, retry admin).
 //
 // Env (VPS): RESEND_API_KEY (kosong = fitur MATI), MAIL_FROM, MAIL_REPLY_TO,
-// MAIL_START_AT, MAIL_DAILY_CAP, MAIL_SWEEP_INTERVAL_MS. Kunci API tidak
-// pernah ditulis ke log.
+// MAIL_START_AT, MAIL_DAILY_CAP, MAIL_SWEEP_INTERVAL_MS, MAIL_FAIL_GRACE_MS,
+// MAIL_SUPPORT_WA. Kunci API tidak pernah ditulis ke log.
 // Butuh migrasi 2026121620_buyer_emails.sql; sebelum migrasi dijalankan
 // TIDAK ADA email yang dikirim.
 // ═══════════════════════════════════════════════════════════
 
-import { decideEvent, buildEmail, eventTimeMs, EVENT_COLUMN, MAX_EVENT_AGE_MS } from "./buyer-email.js";
+import { decideEvent, buildEmail, eventTimeMs, EVENT_COLUMN, MAX_EVENT_AGE_MS, FAIL_MAX_AGE_MS, DEFAULT_SUPPORT_WA } from "./buyer-email.js";
 
 const RESEND_URL = "https://api.resend.com/emails";
 const SEND_TIMEOUT_MS = 10_000;
 const BATCH_LIMIT = 20;
 const CONFIG_PAUSE_MS = 10 * 60 * 1000;
+const QUOTA_PAUSE_MS = 60 * 60 * 1000;
+const DEFAULT_DAILY_CAP = 90;
+export const FAIL_GRACE_MS = 15 * 60 * 1000;
+const FAIL_SEEN_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+const START_AT_STALE_MS = 60 * 60 * 1000;
+// Jeda coba ulang per order setelah gagal sementara.
+const RETRY_BACKOFF_MIN_MS = 5 * 60 * 1000;
+const RETRY_BACKOFF_MAX_MS = 60 * 60 * 1000;
+// Gagal sementara berturut-turut segini dalam satu sapuan = Resend/jaringan
+// sedang bermasalah → sisanya ditunda ke sapuan berikutnya.
+const MAX_CONSECUTIVE_RETRY = 3;
 
 const ORDER_COLS =
   "id, order_code, status, email, order_source, game_slug, game_name, product_name, qty, total_idr, " +
@@ -40,8 +57,14 @@ export function mailConfig(env = process.env, bootMs = Date.now()) {
   const apiKey = String(env.RESEND_API_KEY || "").trim();
   const rawStart = String(env.MAIL_START_AT || "").trim();
   const parsed = rawStart ? Date.parse(rawStart) : NaN;
-  const cap = Number(env.MAIL_DAILY_CAP);
+  // MAIL_DAILY_CAP kosong = tidak diisi (Number("") itu 0!). 0 / negatif / bukan
+  // angka = tidak valid → default, dengan satu peringatan saat proses menyala.
+  const rawCap = String(env.MAIL_DAILY_CAP ?? "").trim();
+  const cap = rawCap ? Math.floor(Number(rawCap)) : NaN;
+  const capOk = Number.isFinite(cap) && cap >= 1;
   const sweep = Number(env.MAIL_SWEEP_INTERVAL_MS);
+  const rawGrace = String(env.MAIL_FAIL_GRACE_MS ?? "").trim();
+  const grace = rawGrace ? Number(rawGrace) : NaN;
   return {
     apiKey,
     from: String(env.MAIL_FROM || "").trim() || "Skyra Store <no-reply@skyra.id>",
@@ -50,7 +73,12 @@ export function mailConfig(env = process.env, bootMs = Date.now()) {
     // tidak ada order lama yang ikut terkirim).
     startAtMs: Number.isFinite(parsed) ? parsed : bootMs,
     startAtInvalid: !!rawStart && !Number.isFinite(parsed),
-    dailyCap: Number.isFinite(cap) && cap >= 0 ? Math.floor(cap) : 90,
+    // Jauh sebelum proses menyala → order lama sejak waktu itu ikut dikirimi email.
+    startAtStale: Number.isFinite(parsed) && parsed < bootMs - START_AT_STALE_MS,
+    dailyCap: capOk ? cap : DEFAULT_DAILY_CAP,
+    dailyCapInvalid: !!rawCap && !capOk,
+    failGraceMs: Number.isFinite(grace) && grace >= 0 ? grace : FAIL_GRACE_MS,
+    supportWa: String(env.MAIL_SUPPORT_WA || "").trim() || DEFAULT_SUPPORT_WA,
     sweepMs: Number.isFinite(sweep) && sweep >= 5000 ? sweep : 30_000,
     // Sama dengan sheet-sync.js: order saat SEMUA gateway masih sandbox
     // bukan order sungguhan → tidak dikirimi email.
@@ -60,7 +88,8 @@ export function mailConfig(env = process.env, bootMs = Date.now()) {
 }
 
 // Kirim satu email lewat Resend. Tidak pernah melempar error.
-// kind: "ok" | "retry" (jaringan/5xx/429) | "config" (401/403) | "reject" (4xx lain).
+// kind: "ok" | "retry" (jaringan/5xx/408/409 idempotensi bersamaan) | "quota" (429 atau
+// badan error menyebut kuota/rate limit) | "config" (401/403) | "reject" (4xx lain).
 export async function sendViaResend({ apiKey, from, replyTo, to, subject, html, text, idempotencyKey }, fetchImpl = fetch) {
   let res;
   try {
@@ -80,14 +109,21 @@ export async function sendViaResend({ apiKey, from, replyTo, to, subject, html, 
   const status = Number(res?.status) || 0;
   if (status >= 200 && status < 300) return { kind: "ok", status };
   let detail = "";
+  let name = "";
+  let message = "";
   try {
     const body = await res.json();
-    detail = String(body?.name || body?.message || "").slice(0, 160);
+    name = String(body?.name || "");
+    message = String(body?.message || "");
+    detail = (name || message).slice(0, 160);
   } catch {
     /* badan respons bukan JSON */
   }
   if (status === 401 || status === 403) return { kind: "config", status, detail };
-  if (status === 408 || status === 429 || status >= 500) return { kind: "retry", status, detail };
+  if (status === 429 || /quota|rate[\s_-]?limit/i.test(`${name} ${message}`)) return { kind: "quota", status, detail };
+  // 409 concurrent_idempotent_requests: permintaan dengan kunci yang sama masih
+  // diproses Resend → coba lagi nanti. 409 lain (kunci dipakai isi berbeda) = tolak.
+  if (status === 408 || status >= 500 || (status === 409 && name === "concurrent_idempotent_requests")) return { kind: "retry", status, detail };
   return { kind: "reject", status, detail };
 }
 
@@ -100,33 +136,47 @@ const isMissingSchema = (error) =>
  * Return { sweep, state } — sweep() aman dipanggil bertumpuk (yang kedua dilewati).
  */
 export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async () => {}, cfg, now = () => Date.now(), sleepMs = 600, log = console }) {
-  const state = { running: false, schemaWarned: false, day: null, sentToday: 0, capAlertedDay: null, pausedUntil: 0, configAlerted: false };
+  const state = {
+    running: false, schemaWarned: false, day: null, sentToday: 0, capAlertedDay: null, quotaAlertedDay: null, pausedUntil: 0, configAlerted: false,
+    failSeen: new Map(), // order.id → ms pertama kali terlihat failed tanpa refund
+    backoff: new Map(), // `${order.id}:${event}` → { nextAt, delayMs }
+  };
+  const failGraceMs = Number.isFinite(cfg.failGraceMs) && cfg.failGraceMs >= 0 ? cfg.failGraceMs : FAIL_GRACE_MS;
 
   const base = () =>
     db
       .from("orders")
       .select(ORDER_COLS)
       .not("email", "is", null)
-      .neq("order_source", "manual")
+      .neq("email", "")
+      .or("order_source.is.null,order_source.neq.manual")
       .is("custom_data->>legacy_record_id", null);
 
   async function selectCandidates(t) {
     const startIso = new Date(cfg.startAtMs).toISOString();
     // paid/done/refund: kejadian setelah MAIL_START_AT DAN belum lewat 24 jam.
     const freshIso = new Date(Math.max(cfg.startAtMs, t - MAX_EVENT_AGE_MS)).toISOString();
+    // failed tanpa refund: dibayar setelah MAIL_START_AT DAN belum lewat 7 hari.
+    const failIso = new Date(Math.max(cfg.startAtMs, t - FAIL_MAX_AGE_MS)).toISOString();
+    // Batas tiap query SAMA dengan batas di decideEvent, supaya baris yang tidak
+    // akan pernah dikirimi email tidak ikut terpilih dan menghalangi baris baru
+    // (limit 20). Terbaru dulu: baris yang terus gagal tidak menahan yang baru.
     const results = await Promise.all([
       base().in("status", CLAIM_STATUSES.paid).is("email_paid_sent_at", null).is("email_done_sent_at", null).is("email_fail_sent_at", null)
-        .gte("paid_at", freshIso).order("paid_at", { ascending: true }).limit(BATCH_LIMIT),
-      base().eq("status", "done").is("email_done_sent_at", null).gte("fulfilled_at", freshIso).order("fulfilled_at", { ascending: true }).limit(BATCH_LIMIT),
-      base().eq("status", "failed").is("email_fail_sent_at", null).gte("paid_at", startIso).order("paid_at", { ascending: true }).limit(BATCH_LIMIT),
-      base().in("status", CLAIM_STATUSES.fail).is("email_fail_sent_at", null).gte("refunded_at", freshIso).order("refunded_at", { ascending: true }).limit(BATCH_LIMIT),
+        .gte("paid_at", freshIso).order("paid_at", { ascending: false }).limit(BATCH_LIMIT),
+      base().eq("status", "done").is("email_done_sent_at", null).gte("fulfilled_at", freshIso).order("fulfilled_at", { ascending: false }).limit(BATCH_LIMIT),
+      base().eq("status", "failed").is("refunded_at", null).is("email_fail_sent_at", null).gte("paid_at", failIso).order("paid_at", { ascending: false }).limit(BATCH_LIMIT),
+      base().in("status", CLAIM_STATUSES.fail).is("email_fail_sent_at", null).gte("refunded_at", freshIso).order("refunded_at", { ascending: false }).limit(BATCH_LIMIT),
     ]);
     const error = results.find((r) => r?.error)?.error || null;
     if (error) return { error };
+    // Daftar failed-tanpa-refund lengkap (tidak terpotong limit)? Hanya saat
+    // lengkap, order yang TIDAK muncul boleh dianggap sudah keluar dari status itu.
+    const failedComplete = (results[2].data || []).length < BATCH_LIMIT;
     const seen = new Set();
     const rows = [];
     for (const r of results) for (const o of r.data || []) if (!seen.has(o.id)) { seen.add(o.id); rows.push(o); }
-    return { rows };
+    return { rows, failedComplete };
   }
 
   // Jumlah email yang sudah diklaim hari ini (UTC) — dibaca dari DB saat proses
@@ -146,17 +196,35 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
     return true;
   }
 
+  // Sudah diperingatkan hari ini (UTC) oleh proses sebelum restart? → cukup sekali.
+  async function alertedToday(kind, day) {
+    try {
+      const { data } = await db.from("admin_alerts").select("id").eq("kind", kind).gte("created_at", `${day}T00:00:00.000Z`).limit(1);
+      return !!data?.length;
+    } catch {
+      return false; // lanjut kirim peringatan
+    }
+  }
+
+  async function alertQuotaOnce(t, r) {
+    const day = utcDay(t);
+    if (state.quotaAlertedDay === day) return;
+    state.quotaAlertedDay = day;
+    if (await alertedToday("email_quota", day)) return;
+    await notifyAdmin(
+      `✉️ <b>Kuota email Resend habis / dibatasi</b>\n\n` +
+        `Resend menolak pengiriman karena kuota atau rate limit (HTTP ${r.status}). ` +
+        `Semua email pembeli dijeda 1 jam lalu dicoba lagi otomatis. Cek pemakaian kuota di dashboard Resend.`,
+      {},
+      { kind: "email_quota", level: "important", title: "Kuota email Resend habis" },
+    ).catch((e) => log.warn("[email] peringatan kuota gagal:", e?.message || e));
+  }
+
   async function alertCapOnce(t, pending) {
     const day = utcDay(t);
     if (state.capAlertedDay === day) return;
     state.capAlertedDay = day;
-    try {
-      // Sudah diperingatkan hari ini oleh proses sebelum restart? → cukup sekali.
-      const { data } = await db.from("admin_alerts").select("id").eq("kind", "email_cap").gte("created_at", `${day}T00:00:00.000Z`).limit(1);
-      if (data?.length) return;
-    } catch {
-      /* lanjut kirim peringatan */
-    }
+    if (await alertedToday("email_cap", day)) return;
     log.warn(`[email] batas harian ${cfg.dailyCap} tercapai — berhenti sampai besok (UTC)`);
     await notifyAdmin(
       `✉️ <b>Batas email harian tercapai</b>\n\n` +
@@ -168,8 +236,11 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
     ).catch((e) => log.warn("[email] peringatan batas harian gagal:", e?.message || e));
   }
 
-  async function claim(order, col, statuses, iso) {
-    const { data, error } = await db.from("orders").update({ [col]: iso }).eq("id", order.id).is(col, null).in("status", statuses).select("id");
+  // plainFailed: email "not completed" hanya sah selama order MASIH failed tanpa refund.
+  async function claim(order, col, statuses, iso, plainFailed = false) {
+    let q = db.from("orders").update({ [col]: iso }).eq("id", order.id).is(col, null).in("status", plainFailed ? ["failed"] : statuses);
+    if (plainFailed) q = q.is("refunded_at", null);
+    const { data, error } = await q.select("id");
     if (error) return { error };
     return { won: Array.isArray(data) && data.length > 0 };
   }
@@ -198,10 +269,26 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
     state.schemaWarned = false;
 
     const due = [];
+    const failedNow = new Set();
     for (const order of sel.rows) {
       const d = decideEvent(order, { now: t, startAt: cfg.startAtMs });
-      if (d.event) due.push({ order, d });
+      if (!d.event) continue;
+      // "failed" tanpa refund: tahan dulu selama masa tunggu — sering hanya
+      // sementara. Di-refund dalam masa tunggu → varian "refunded" (langsung).
+      if (d.event === "fail" && d.variant === "failed") {
+        failedNow.add(order.id);
+        if (!state.failSeen.has(order.id)) state.failSeen.set(order.id, t);
+        if (t - state.failSeen.get(order.id) < failGraceMs) continue;
+      }
+      const b = state.backoff.get(`${order.id}:${d.event}`);
+      if (b && t < b.nextAt) continue; // baru saja gagal sementara → tunggu jedanya
+      due.push({ order, d });
     }
+    // Order yang sudah keluar dari failed-tanpa-refund (atau catatannya > 48 jam) dilupakan.
+    for (const [id, first] of state.failSeen) {
+      if (t - first > FAIL_SEEN_MAX_AGE_MS || (sel.failedComplete && !failedNow.has(id))) state.failSeen.delete(id);
+    }
+    for (const [key, b] of state.backoff) if (t - b.nextAt > FAIL_SEEN_MAX_AGE_MS) state.backoff.delete(key);
     if (!due.length) return { sent: 0 };
 
     const counted = await loadDayCount(t);
@@ -212,14 +299,18 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
 
     let sent = 0;
     let handled = 0;
+    let retried = 0;
+    let retryStreak = 0;
     for (let i = 0; i < due.length; i++) {
       const { order, d } = due[i];
       const col = EVENT_COLUMN[d.event];
+      const plainFailed = d.event === "fail" && d.variant === "failed";
+      const backoffKey = `${order.id}:${d.event}`;
       const iso = new Date(now()).toISOString();
 
       // Alamat tidak valid: tandai selesai (tanpa kirim) supaya tidak dibaca ulang terus.
       if (d.invalidEmail) {
-        const c = await claim(order, col, CLAIM_STATUSES[d.event], iso);
+        const c = await claim(order, col, CLAIM_STATUSES[d.event], iso, plainFailed);
         if (c.error) { log.error("[email] klaim gagal:", c.error.message); return { sent, skipped: "error" }; }
         if (c.won) log.warn(`[email] ${order.order_code}: alamat email tidak valid — ${d.event} dilewati`);
         handled++;
@@ -234,14 +325,14 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
       // Bangun isi DULU: kalau template melempar error, belum ada yang diklaim.
       let mail;
       try {
-        mail = buildEmail(order, d.event, d.variant);
+        mail = buildEmail(order, d.event, d.variant, { supportWa: cfg.supportWa });
       } catch (e) {
         log.error(`[email] ${order.order_code}: gagal menyusun email ${d.event}:`, e?.message || e);
         handled++;
         continue;
       }
 
-      const c = await claim(order, col, CLAIM_STATUSES[d.event], iso);
+      const c = await claim(order, col, CLAIM_STATUSES[d.event], iso, plainFailed);
       if (c.error) { log.error("[email] klaim gagal:", c.error.message); return { sent, skipped: "error" }; }
       handled++;
       if (!c.won) continue; // proses/sapuan lain sudah mengambilnya, atau status berubah
@@ -253,17 +344,24 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
 
       if (r.kind === "ok") {
         sent++;
+        retryStreak = 0;
         state.sentToday++;
+        state.configAlerted = false; // Resend sehat lagi → 401/403 berikutnya diperingatkan lagi
+        state.backoff.delete(backoffKey);
+        state.failSeen.delete(order.id);
         log.log(`[email] ${order.order_code}: ${d.event}${d.variant ? `/${d.variant}` : ""} terkirim`);
       } else if (r.kind === "reject") {
         // 4xx (alamat ditolak, dsb.) — klaim dipertahankan, tidak dicoba lagi.
+        state.backoff.delete(backoffKey);
+        state.failSeen.delete(order.id);
         log.error(`[email] ${order.order_code}: ${d.event} DITOLAK Resend (HTTP ${r.status}${r.detail ? ` ${r.detail}` : ""}) — tidak dicoba lagi`);
       } else {
-        // Sementara (jaringan/5xx/429) atau konfigurasi (401/403): lepas klaim
-        // supaya dicoba lagi, kecuali kejadiannya sudah lewat 24 jam.
+        // Sementara (jaringan/5xx), kuota (429) atau konfigurasi (401/403): lepas
+        // klaim supaya dicoba lagi, kecuali kejadiannya sudah terlalu lama
+        // (24 jam; "failed" tanpa refund: 7 hari sejak dibayar).
         const at = eventTimeMs(order, d.event);
-        const tooOld = Number.isFinite(at) && now() - at > MAX_EVENT_AGE_MS;
-        if (tooOld) log.error(`[email] ${order.order_code}: ${d.event} gagal (HTTP ${r.status}) dan sudah lewat 24 jam — berhenti mencoba`);
+        const tooOld = Number.isFinite(at) && now() - at > (plainFailed ? FAIL_MAX_AGE_MS : MAX_EVENT_AGE_MS);
+        if (tooOld) log.error(`[email] ${order.order_code}: ${d.event} gagal (HTTP ${r.status}) dan kejadiannya sudah terlalu lama — berhenti mencoba`);
         else await release(order, col, iso);
         if (r.kind === "config") {
           state.pausedUntil = now() + CONFIG_PAUSE_MS;
@@ -280,13 +378,29 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
           }
           return { sent, skipped: "config" };
         }
-        log.warn(`[email] ${order.order_code}: ${d.event} gagal sementara (HTTP ${r.status}${r.detail ? ` ${r.detail}` : ""}) — dicoba lagi nanti`);
-        return { sent, skipped: "retry" }; // jangan hujani Resend; sapuan berikutnya lanjut
+        if (r.kind === "quota") {
+          state.pausedUntil = now() + QUOTA_PAUSE_MS;
+          log.error(`[email] kuota / rate limit Resend (HTTP ${r.status}${r.detail ? ` ${r.detail}` : ""}) — semua pengiriman jeda 1 jam`);
+          await alertQuotaOnce(t, r);
+          return { sent, skipped: "quota" };
+        }
+        // Gagal sementara untuk SATU order: beri jeda order ini (5 menit, berlipat
+        // sampai 1 jam) dan lanjut ke order berikutnya — satu email bermasalah
+        // tidak boleh menahan antrean.
+        const prev = state.backoff.get(backoffKey);
+        const delayMs = prev ? Math.min(prev.delayMs * 2, RETRY_BACKOFF_MAX_MS) : RETRY_BACKOFF_MIN_MS;
+        state.backoff.set(backoffKey, { nextAt: now() + delayMs, delayMs });
+        retried++;
+        log.warn(
+          `[email] ${order.order_code}: ${d.event} gagal sementara (HTTP ${r.status}${r.detail ? ` ${r.detail}` : ""}) — dicoba lagi ±${Math.round(delayMs / 60_000)} menit lagi`,
+        );
+        // Beruntun gagal = masalahnya di Resend/jaringan, bukan di satu email.
+        if (++retryStreak >= MAX_CONSECUTIVE_RETRY) return { sent, skipped: "retry" };
       }
 
       if (sleepMs > 0 && i < due.length - 1) await new Promise((res) => setTimeout(res, sleepMs));
     }
-    return { sent };
+    return retried ? { sent, skipped: "retry" } : { sent };
   }
 
   async function sweep() {
@@ -319,6 +433,13 @@ export async function startEmailOutbox(env = process.env, deps = {}) {
     return null;
   }
   if (cfg.startAtInvalid) log.warn("✉️ Email pembeli: MAIL_START_AT tidak valid — memakai waktu proses menyala");
+  if (cfg.startAtStale) {
+    log.warn(
+      `✉️ Email pembeli: PERINGATAN — MAIL_START_AT (${new Date(cfg.startAtMs).toISOString()}) lebih dari 1 jam sebelum proses menyala. ` +
+        `Order sejak waktu itu yang belum dikirimi email akan ikut dikirimi. Kalau tidak disengaja, ubah MAIL_START_AT lalu restart.`,
+    );
+  }
+  if (cfg.dailyCapInvalid) log.warn(`✉️ Email pembeli: MAIL_DAILY_CAP tidak valid (harus angka ≥ 1) — memakai default ${cfg.dailyCap}/hari`);
   const db = deps.db || (await import("./supabase.js")).supabase;
   const notifyAdmin = deps.notifyAdmin || (await import("./telegram.js")).notifyAdmin;
   const outbox = createEmailOutbox({ db, notifyAdmin, cfg, fetchImpl: deps.fetchImpl, log });

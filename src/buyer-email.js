@@ -24,15 +24,21 @@ export const RESULT_CODE_WAIT_MS = 10 * 60 * 1000;
 // Email "paid" ditahan sebentar supaya order yang langsung done (auto-fulfill)
 // hanya menerima email "completed".
 export const PAID_GRACE_MS = 60 * 1000;
+// 'failed' tanpa refund tidak punya cap waktu sendiri → batas atasnya dari
+// paid_at: order yang dibayar lebih lama dari ini tidak dikirimi "not completed".
+export const FAIL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const DEFAULT_SITE_URL = "https://skyra.id";
-const SUPPORT_WA = "+62 851-8334-6300";
+export const DEFAULT_SUPPORT_WA = "+62 851-8334-6300";
 
 const EMAIL_RE = /^[^\s@<>,;:"()[\]\\]+@[^\s@<>,;:"'()[\]\\]+\.[^\s@<>,;:"'()[\]\\.]{2,}$/;
 
 export function cleanEmail(raw) {
   const e = String(raw ?? "").trim();
   if (!e || e.length > 254 || !EMAIL_RE.test(e) || e.includes("..")) return null;
+  // Karakter kontrol, "?" (bukan alamat pembeli yang wajar; rawan disalahgunakan),
+  // dan domain yang diawali titik.
+  if (/[\u0000-\u001f\u007f?]/.test(e) || e.slice(e.lastIndexOf("@") + 1).startsWith(".")) return null;
   return e;
 }
 
@@ -97,6 +103,7 @@ export function decideEvent(order, { now, startAt, paidGraceMs = PAID_GRACE_MS }
     // tidak dikirimi email.
     if (!Number.isFinite(paidAt)) return none("never_paid");
     if (paidAt < startAt) return none("before_start");
+    if (now - paidAt > FAIL_MAX_AGE_MS) return none("too_old");
     event = "fail";
     variant = "failed";
   } else if (status === "done") {
@@ -126,8 +133,8 @@ export function decideEvent(order, { now, startAt, paidGraceMs = PAID_GRACE_MS }
   return { event, variant, to };
 }
 
-// Waktu kejadian (ms) untuk batas coba ulang 24 jam. 'failed' tanpa refund
-// tidak punya cap waktu → paid_at (pendekatan konservatif: berhenti lebih cepat).
+// Waktu kejadian (ms) untuk batas coba ulang (24 jam; 'failed' tanpa refund:
+// FAIL_MAX_AGE_MS sejak paid_at karena tidak punya cap waktu sendiri).
 export function eventTimeMs(order, event) {
   if (event === "paid") return ms(order.paid_at);
   if (event === "done") return ms(order.fulfilled_at);
@@ -151,7 +158,8 @@ export function resultLabel(order) {
   const t = String(order?.custom_data?.result_type || "");
   if (t === "voucher_code") return "Your voucher code";
   if (t === "pln_token") return "Your PLN token";
-  return "Your code";
+  // Game lain kadang menyimpan referensi supplier di result_code → JANGAN ditampilkan.
+  return "";
 }
 
 function productLine(order) {
@@ -192,7 +200,7 @@ const para = (text) => `<p style="margin:0 0 12px;">${escHtml(text)}</p>`;
  * Bangun email untuk satu kejadian. event: "paid" | "done" | "fail";
  * variant (khusus fail): "failed" | "refunded".
  */
-export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SITE_URL } = {}) {
+export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SITE_URL, supportWa = DEFAULT_SUPPORT_WA } = {}) {
   const code = oneLine(order.order_code, 60);
   const product = productLine(order);
   const url = orderUrl(order, siteUrl);
@@ -218,8 +226,8 @@ export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SIT
   }
 
   if (event === "done") {
-    const resultCode = resultCodeOf(order);
     const label = resultLabel(order);
+    const resultCode = label ? resultCodeOf(order) : "";
     const customer = resultCode && order.custom_data?.result_type === "pln_token" ? oneLine(order.custom_data?.result_customer_name, 120) : "";
     const keep = "Keep this code private. Do not share it with anyone.";
     const intro = "Good news! Your order has been completed.";
@@ -249,8 +257,10 @@ export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SIT
 
   if (event === "fail") {
     const refunded = variant === "refunded";
-    const line = refunded ? "Your order has been refunded." : "We could not complete your order.";
-    const help = `Reply to this email or contact us on WhatsApp ${SUPPORT_WA}.`;
+    const line = refunded
+      ? "Your order has been refunded. If you paid with Skyra Wallet, the balance is already back in your wallet; otherwise we will contact you about the transfer."
+      : "We could not complete your order. If you have already paid, we will contact you about a refund or a retry.";
+    const help = `Reply to this email or contact us on WhatsApp ${oneLine(supportWa, 40) || DEFAULT_SUPPORT_WA}.`;
     return {
       subject: refunded ? `Order refunded — order ${code}` : `Order not completed — order ${code}`,
       html: layout({
