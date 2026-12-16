@@ -1609,6 +1609,27 @@ test("Tahap 2 #6: riwayat worker asli tetap memuat order yang di-split (read-onl
   assert.equal((await A.JOKI_WORKER_ACTIONS.my_queue(bayu, {})).data.orders.some((x) => x.order_id === o2.id), false);
 });
 
+test("Audit 16/12: jsky_finance_add request_id — tanpa tabel klaim tetap jalan; dengan tabel tidak dobel", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  const ADM = A.JOKI_ADMIN_ACTIONS;
+  const n = async () => Number((await t.db.query("select count(*)::int n from public.jsky_finance where worker_id=$1", [bayu.id])).rows[0].n);
+  const rid = "00000000-0000-4000-8000-00000000a001";
+  assert.equal((await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "bonus", amount: 10000, request_id: "x" }, adminActor)).status, 400);
+  assert.equal((await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "bonus", amount: 10000, request_id: rid }, adminActor)).ok, true);
+  assert.equal(await n(), 1);
+  await t.db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121602_admin_request_claims.sql"), "utf8"));
+  const a = await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "payment", amount: 10000, request_id: rid, pin_verified: true }, adminActor);
+  const b = await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "payment", amount: 10000, request_id: rid, pin_verified: true }, adminActor);
+  assert.equal(a.ok, true, a.message);
+  assert.equal(b.ok, true, b.message);
+  assert.match(b.message, /Sudah diproses sebelumnya/);
+  assert.equal(b.data.id, a.data.id);
+  assert.equal(await n(), 2);
+  // Pengulangan tanpa PIN tetap ditolak sebelum menyentuh klaim.
+  assert.equal((await ADM.jsky_finance_add({ worker_id: bayu.id, kind: "payment", amount: 10000, request_id: rid }, adminActor)).status, 403);
+});
+
 test("Tahap 2 #7: finance — nominal > 0, ≤ Rp50 jt, angka; payment/withdraw wajib PIN (pin_verified dari route web)", { skip }, async () => {
   const t = await setupAll();
   const bayu = await addWorker(t.db, "Bayu");

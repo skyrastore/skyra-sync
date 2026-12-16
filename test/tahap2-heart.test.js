@@ -355,6 +355,51 @@ test("#10 heart_finance_void: hapus + audit; migrasi lama ditolak; alasan wajib"
   assert.match(leg.message, /migrasi sistem lama/);
 });
 
+// ═══ Audit panel 16/12: heart_finance_add — galat DB tidak dianggap sukses; request_id idempoten ═══
+test("Audit 16/12: heart_finance_add gagal di DB → ditolak, tanpa audit", { skip }, async () => {
+  const admin = { user_id: U(300), label: "admin" };
+  const n = async () => (await one(db, "select count(*)::int n from public.admin_audit_log where action='heart_finance_add'")).n;
+  const before = await n();
+  await db.exec("alter table public.heart_payroll_adjustments add constraint tmp_audit_fail check (amount_idr <> 777)");
+  try {
+    const r = await A.HEART_ADMIN_ACTIONS.heart_finance_add({ worker_id: W2, kind: "bonus", amount: 777, month: "2026-12" }, admin);
+    assert.equal(r.ok, false);
+    assert.match(r.message, /Gagal menyimpan/);
+    assert.equal(await n(), before);
+  } finally {
+    await db.exec("alter table public.heart_payroll_adjustments drop constraint tmp_audit_fail");
+  }
+});
+
+test("Audit 16/12: heart_finance_add request_id — tanpa tabel klaim tetap jalan; dengan tabel tidak dobel", { skip }, async () => {
+  const admin = { user_id: U(300), label: "admin" };
+  const rows = async (note) => (await one(db, "select count(*)::int n from public.heart_payroll_adjustments where worker_id=$1 and note=$2", [W2, note])).n;
+  const rid = U(9001);
+  assert.equal((await A.HEART_ADMIN_ACTIONS.heart_finance_add({ worker_id: W2, kind: "bonus", amount: 1000, month: "2026-12", note: "rid", request_id: "bukan-uuid" }, admin)).status, 400);
+  // Migrasi 2026121602 belum di-apply → aksi tetap tercatat (tanpa pengaman dobel).
+  const pre = await A.HEART_ADMIN_ACTIONS.heart_finance_add({ worker_id: W2, kind: "bonus", amount: 1000, month: "2026-12", note: "tanpa-tabel", request_id: rid }, admin);
+  assert.equal(pre.ok, true, pre.message);
+  await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121602_admin_request_claims.sql"), "utf8"));
+  const a = await A.HEART_ADMIN_ACTIONS.heart_finance_add({ worker_id: W2, kind: "bonus", amount: 1000, month: "2026-12", note: "rid", request_id: rid }, admin);
+  const b = await A.HEART_ADMIN_ACTIONS.heart_finance_add({ worker_id: W2, kind: "bonus", amount: 1000, month: "2026-12", note: "rid", request_id: rid.toUpperCase() }, admin);
+  assert.equal(a.ok, true, a.message);
+  assert.equal(b.ok, true, b.message);
+  assert.match(b.message, /Sudah diproses sebelumnya/);
+  assert.equal(b.data.id, a.data.id);
+  assert.equal(b.data.duplicate, true);
+  assert.equal(await rows("rid"), 1);
+  // Gagal pasti (DB menolak) → klaim dilepas, id yang sama boleh diulang.
+  const rid2 = U(9002);
+  await db.exec("alter table public.heart_payroll_adjustments add constraint tmp_audit_fail check (amount_idr <> 778)");
+  const f = await A.HEART_ADMIN_ACTIONS.heart_finance_add({ worker_id: W2, kind: "bonus", amount: 778, month: "2026-12", note: "rid2", request_id: rid2 }, admin);
+  await db.exec("alter table public.heart_payroll_adjustments drop constraint tmp_audit_fail");
+  assert.equal(f.ok, false);
+  const g = await A.HEART_ADMIN_ACTIONS.heart_finance_add({ worker_id: W2, kind: "bonus", amount: 778, month: "2026-12", note: "rid2", request_id: rid2 }, admin);
+  assert.equal(g.ok, true, g.message);
+  assert.equal(await rows("rid2"), 1);
+  await db.exec(fs.readFileSync(path.join(DIR, "rollback/2026121602_admin_request_claims_rollback.sql"), "utf8"));
+});
+
 // ═══ Parity 16/12: tab Selesai (order selesai + cari + Muat lagi), reorder, refund di Upah ═══
 test("Parity 16/12: my_history view=orders — urut terbaru, cari, offset; reorder_code; payroll refund + nama pembeli", { skip }, async () => {
   const w = await worker(W1);

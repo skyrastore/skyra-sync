@@ -16,6 +16,7 @@
 import crypto from "node:crypto";
 import { supabase } from "../supabase.js";
 import * as L from "./logic.js";
+import { withRequestClaim, outcomeUnknown } from "../request-claim.js";
 import * as LG from "./legacy.js";
 import * as C from "./cred.js";
 import * as N from "./notify.js";
@@ -1329,11 +1330,14 @@ async function financeAdd(p, actor) {
   if (FIN_PIN_KINDS.has(kind) && !pinOk(p)) return refuse(PIN_MSG, 403);
   const at = L.financeEntryDate({ month: p.month, week: p.week, now: nowDate() });
   const [note] = redactText(String(p.note || "").slice(0, 200));
-  const { data, error } = await sb().from("jsky_finance").insert({ worker_id: w.id, happened_at: at.toISOString(), kind, amount_idr: amount, note: note || null, created_by: by(actor) }).select("id").single();
-  if (error) return refuse(`Gagal: ${String(error.message).slice(0, 160)}`);
-  payCache = null;
-  await audit(actor, "jsky_admin", "jsky_finance_add", null, null, { id: data.id, worker: w.name, kind, amount, at: at.toISOString() });
-  return ok(`${kind} Rp ${Math.abs(amount).toLocaleString("id-ID")} for ${w.name}`, { id: data.id });
+  // request_id (UUID per dialog panel): klik ulang / ulang setelah timeout tidak mencatat entri kedua.
+  return withRequestClaim(sb(), p.request_id, "jsky_finance_add", async () => {
+    const { data, error } = await sb().from("jsky_finance").insert({ worker_id: w.id, happened_at: at.toISOString(), kind, amount_idr: amount, note: note || null, created_by: by(actor) }).select("id").single();
+    payCache = null;
+    if (error || !data?.id) return { ...refuse(`Gagal: ${String(error?.message || "tidak ada baris tersimpan").slice(0, 160)}`), uncertain: outcomeUnknown(error) };
+    await audit(actor, "jsky_admin", "jsky_finance_add", null, null, { id: data.id, worker: w.name, kind, amount, at: at.toISOString() });
+    return ok(`${kind} Rp ${Math.abs(amount).toLocaleString("id-ID")} for ${w.name}`, { id: data.id });
+  });
 }
 async function financeEdit(p, actor) {
   const id = Number(p.id);
