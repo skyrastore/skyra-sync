@@ -60,6 +60,23 @@ test("nominal beda ≥ Rp1.000 ditolak kecuali dipaksa; mutasi tetap terbuka", a
   assert.equal(called, 1);
 });
 
+// Audit 16/12: toleransi ini sengaja — kasus "near" = pembeli bayar tanpa kode unik (0–999).
+test("near: bayar tanpa kode unik (selisih < Rp1.000) lolos tanpa paksa; selisih tepat Rp1.000 ditolak", async () => {
+  const db = fresh();
+  db.tables.gopay_mutations[0].amount_idr = 93000; // total order 93.188 = 93.000 + kode unik 188
+  let called = 0;
+  const run = async () => { called++; return { ok: true }; };
+  const r = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db, runOrderAction: run });
+  assert.equal(r.ok, true, r.message);
+  assert.equal(called, 1);
+  const db2 = fresh();
+  db2.tables.gopay_mutations[0].amount_idr = 92188;
+  const r2 = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-20261214-9D01A6" }, actor, { supabase: db2, runOrderAction: run });
+  assert.equal(r2.ok, false);
+  assert.match(r2.message, /paksa/);
+  assert.equal(called, 1);
+});
+
 test("mutasi yang sudah ditangani / auto-cocok ditolak, tidak konfirmasi lagi", async () => {
   const db = fresh();
   let called = 0;
