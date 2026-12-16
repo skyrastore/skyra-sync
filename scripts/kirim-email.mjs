@@ -30,6 +30,7 @@ export const USAGE =
   "Cara pakai:\n" +
   "  node scripts/kirim-email.mjs <ORDER_CODE> [KODE]\n" +
   "  node scripts/kirim-email.mjs <ORDER_CODE> [KODE] --dry   (coba dulu, tidak mengirim)\n" +
+  "  node scripts/kirim-email.mjs <ORDER_CODE> <KODE> --ganti (menimpa kode yang sudah tersimpan)\n" +
   "Contoh:\n" +
   "  node scripts/kirim-email.mjs SKY-20261216-ABC123\n" +
   "KODE = kode voucher / token PLN asli (opsional). Order harus sudah berstatus done.";
@@ -44,14 +45,14 @@ export function parseArgs(argv) {
   const args = (Array.isArray(argv) ? argv : []).map((a) => String(a ?? "").trim()).filter(Boolean);
   const flags = args.filter((a) => a.startsWith("--"));
   const pos = args.filter((a) => !a.startsWith("--"));
-  const unknown = flags.filter((f) => f !== "--dry");
+  const unknown = flags.filter((f) => f !== "--dry" && f !== "--ganti");
   if (unknown.length) return { ok: false, error: "usage", message: `Opsi tidak dikenal: ${unknown.join(" ")}\n${USAGE}` };
   if (pos.length < 1 || pos.length > 2) return { ok: false, error: "usage", message: USAGE };
   const kode = pos.length === 2 ? pos[1] : null;
   if (kode !== null && looksLikePlaceholder(kode)) {
     return { ok: false, error: "placeholder", message: "STOP: kode masih tulisan contoh, bukan kode asli. Ganti dengan kode voucher/token yang sebenarnya lalu jalankan lagi." };
   }
-  return { ok: true, orderCode: pos[0].toUpperCase(), kode, dry: flags.includes("--dry") };
+  return { ok: true, orderCode: pos[0].toUpperCase(), kode, dry: flags.includes("--dry"), ganti: flags.includes("--ganti") };
 }
 
 // "john@gmail.com" → "j***@gmail.com" (untuk ditampilkan di terminal).
@@ -92,7 +93,14 @@ async function main() {
   const to = cleanEmail(order.email);
   if (!to) stop(`STOP: order ${a.orderCode} tidak punya alamat email yang valid.`);
 
+  console.log(`Order ${order.order_code}: ${order.game_name || order.game_slug || "?"} — ${order.product_name || "?"} → ${maskEmail(to)}`);
   if (a.kode !== null) {
+    // Catatan QC: jangan menimpa kode yang sudah ada tanpa sengaja (salah ketik kode order
+    // = kode pembeli lain tertimpa dan ia dikirimi kode yang salah).
+    const lama = String(order.custom_data?.result_code ?? "").trim();
+    if (lama && lama !== String(a.kode) && !a.ganti) {
+      stop(`STOP: order ini sudah punya kode tersimpan (${lama}). Kalau memang mau diganti, jalankan lagi dengan tambahan --ganti.`);
+    }
     order.custom_data = mergeResultCode(order.custom_data, a.kode, order.game_slug);
     if (!a.dry) {
       const { error: e1 } = await supabase.from("orders").update({ custom_data: order.custom_data }).eq("id", order.id);

@@ -19,10 +19,10 @@ test("parseArgs: tanpa argumen → usage berbahasa Indonesia", () => {
 });
 
 test("parseArgs: kode order saja / dengan KODE / --dry di posisi mana pun", () => {
-  assert.deepEqual(parseArgs(["SKY-20261216-EFE30B"]), { ok: true, orderCode: "SKY-20261216-EFE30B", kode: null, dry: false });
-  assert.deepEqual(parseArgs(["sky-20261216-efe30b", "AB12C-34DEF-56GHJ"]), { ok: true, orderCode: "SKY-20261216-EFE30B", kode: "AB12C-34DEF-56GHJ", dry: false });
-  assert.deepEqual(parseArgs(["--dry", "SKY-1", "abc-123"]), { ok: true, orderCode: "SKY-1", kode: "abc-123", dry: true });
-  assert.deepEqual(parseArgs(["SKY-1", "--dry"]), { ok: true, orderCode: "SKY-1", kode: null, dry: true });
+  assert.deepEqual(parseArgs(["SKY-20261216-EFE30B"]), { ok: true, orderCode: "SKY-20261216-EFE30B", kode: null, dry: false, ganti: false });
+  assert.deepEqual(parseArgs(["sky-20261216-efe30b", "AB12C-34DEF-56GHJ"]), { ok: true, orderCode: "SKY-20261216-EFE30B", kode: "AB12C-34DEF-56GHJ", dry: false, ganti: false });
+  assert.deepEqual(parseArgs(["--dry", "SKY-1", "abc-123"]), { ok: true, orderCode: "SKY-1", kode: "abc-123", dry: true, ganti: false });
+  assert.deepEqual(parseArgs(["SKY-1", "--dry"]), { ok: true, orderCode: "SKY-1", kode: null, dry: true, ganti: false });
 });
 
 test("parseArgs: opsi tak dikenal ditolak", () => {
@@ -78,4 +78,12 @@ test("skrip: kunci API tidak pernah dicetak; --dry tidak menulis DB / memanggil 
   assert.ok(dryReturn < src.indexOf("await fetch(RESEND_URL"));
   assert.ok(dryReturn < src.indexOf("email_done_sent_at: new Date()"));
   assert.match(src, /if \(!a\.dry\) \{\s+const \{ error: e1 \} = await supabase\.from\("orders"\)\.update\(\{ custom_data/);
+});
+
+test("parseArgs: --ganti dikenali (izin menimpa kode yang sudah tersimpan)", async () => {
+  const { parseArgs } = await import("../scripts/kirim-email.mjs");
+  const a = parseArgs(["SKY-20261216-ABC123", "AB12-CD34", "--ganti"]);
+  assert.equal(a.ok, true);
+  assert.equal(a.ganti, true);
+  assert.equal(parseArgs(["SKY-20261216-ABC123", "AB12-CD34"]).ganti, false);
 });
