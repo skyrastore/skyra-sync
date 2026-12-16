@@ -18,6 +18,7 @@ import { startManualImportPoller } from "./src/manual-order.js";
 import { startHeartCron } from "./src/heart/cron.js";
 import { startJokiCron } from "./src/joki/cron.js";
 import { startAdstorePrices } from "./src/adstore-prices.js";
+import { startEmailOutbox } from "./src/email-outbox.js";
 
 const CRON_SCHEDULE = process.env.CRON_SCHEDULE || "*/15 * * * *";
 
@@ -84,6 +85,9 @@ await startHeartCron();
 // 9. Joki (Sky) — cron router/purge kredensial/konsistensi/backup/payroll/sheet, atau
 //    sinkron mode bayangan. Mati kecuali JOKI_ENABLED=true.
 await startJokiCron();
+
+// 10. Email pembeli (Resend) — paid / completed / failed-refunded. Mati kecuali RESEND_API_KEY diisi.
+startEmailOutbox().catch((e) => console.error("Email outbox gagal start:", e?.message || e));
 
 console.log("\n✅ Worker running. Press Ctrl+C to stop.");
 
