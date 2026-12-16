@@ -348,20 +348,31 @@ async function workerQueue(w) {
   const orders = rows.map((j) => {
     const ps = proofs.filter((p) => p.order_id === j.order_id).map((p) => ({ ...p, worker_name: names[p.worker_id] || "" }));
     const slots = L.slotsForOrder(j, ps, others);
-    const view = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, rates), prevCode: prev[j.reorder_of] });
+    const view = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots, w.name), isSplitHolder: j.split_worker_id === w.id, workerNames: namesForWorker(names, w.id), payrollEarned: earnedSoFar(j, slots, w.name, rates), prevCode: prev[j.reorder_of] });
     const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
     return { ...view, ...L.dueToday({ j, slots, proofs: ps, lastResetMs: lastReset }), upload_cap: cap, behind: L.uploadBehind(slots, cap) };
   });
   return ok("queue", { orders, reset_hour_wib: st.resetHour, next_reset_at: next.toISOString() });
 }
 /** Slot untuk tampilan (tanpa nomor baris sheet). */
-function slotSummary(s) {
+// Panel worker: nama worker lain disamarkan (sama dengan Heart). selfName kosong = admin (nama utuh).
+const OTHER_WORKER = "Worker lain";
+function maskOther(name, selfName) {
+  if (selfName == null || !name) return name;
+  return name === selfName ? name : OTHER_WORKER;
+}
+function namesForWorker(names, selfId) {
+  const out = {};
+  for (const [id, nm] of Object.entries(names)) out[id] = id === selfId ? nm : OTHER_WORKER;
+  return out;
+}
+function slotSummary(s, selfName = null) {
   const prog = L.slotProgress(s);
-  const m = (x) => ({ day: x.day, worker: x.worker });
+  const m = (x) => ({ day: x.day, worker: maskOther(x.worker, selfName) });
   return {
     services: s.services.map((x) => ({ service: x.service, total: x.total, uploaded: x.uploaded, slots: x.slots.map(m) })),
     bonus_services: s.bonusServices.map((x) => ({ service: x.service, qty: x.qty, total: x.total, uploaded: x.uploaded, slots: x.slots.map(m) })),
-    extra: s.bonus.map((x) => ({ service: x.service, day: x.day, worker: x.worker })),
+    extra: s.bonus.map((x) => ({ service: x.service, day: x.day, worker: maskOther(x.worker, selfName) })),
     required: prog.required,
     done: prog.done,
     complete: prog.complete,
@@ -406,13 +417,13 @@ async function workerOrderDetail(w, p) {
   const names = nameMap(workers);
   const slots = await slotsFor(j, proofs, names);
   const prev = await prevCodes([j]);
-  const view0 = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, await ratesMap()), prevCode: prev[j.reorder_of] });
+  const view0 = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots, w.name), isSplitHolder: j.split_worker_id === w.id, workerNames: namesForWorker(names, w.id), payrollEarned: earnedSoFar(j, slots, w.name, await ratesMap()), prevCode: prev[j.reorder_of] });
   const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
   const view = { ...view0, upload_cap: cap, behind: L.uploadBehind(slots, cap) };
   const { data: cred } = await sb().from("jsky_credentials").select("purged_at, ciphertext").eq("order_id", j.order_id).maybeSingle();
   return ok("detail", {
     order: view,
-    proofs: await proofViews(proofs, names, { resetHour: st.resetHour, forWorkerId: w.id }),
+    proofs: await proofViews(proofs, namesForWorker(names, w.id), { resetHour: st.resetHour, forWorkerId: w.id }),
     credentials: j.login_method === "login" ? { available: !!cred?.ciphertext && j.queue_status === "running", purged: !!cred?.purged_at } : null,
     reset_hour_wib: st.resetHour,
   });

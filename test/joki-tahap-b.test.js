@@ -685,6 +685,16 @@ test("reassign / split + payroll proporsional slot (logic.js = getPayrollMonthly
   await clampAssigned();
   assert.equal((await A.JOKI_WORKER_ACTIONS.proof_upload_url(bayu, { order_id: o2.id, service: "CR", day: 4 }, actorOf(bayu))).status, 404);
   assert.equal((await A.JOKI_WORKER_ACTIONS.proof_upload_url(elia, { order_id: o2.id, service: "CR", day: 4 }, actorOf(elia))).ok, true);
+  // panel worker: nama worker lain disamarkan (owner 16/12, sama dengan Heart)
+  const de = await A.JOKI_WORKER_ACTIONS.order_detail(elia, { order_id: o2.id }, actorOf(elia));
+  assert.equal(de.ok, true, de.message);
+  assert.doesNotMatch(JSON.stringify(de.data), /Bayu/);
+  assert.equal(de.data.order.split_worker, "Elia");
+  assert.equal(de.data.order.worker, "Worker lain");
+  const qe = (await A.JOKI_WORKER_ACTIONS.my_queue(elia, {}, actorOf(elia))).data.orders.find((x) => x.order_id === o2.id);
+  assert.doesNotMatch(JSON.stringify(qe), /Bayu/);
+  const adm = await A.JOKI_ADMIN_ACTIONS.jsky_order_detail({ order_id: o2.id }, adminActor);
+  assert.equal(adm.data.order.worker, "Bayu");
   // reassign order yang sudah split ditolak (upah lama dihitung dari Worker asli)
   assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_reassign({ order_id: o2.id, worker_id: arta.id }, adminActor)).message, /split/);
   // payroll split (port persis): Worker asli dapat penuh 35000, SplitTo 0 + bonus finance
