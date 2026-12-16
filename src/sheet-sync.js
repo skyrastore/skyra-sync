@@ -10,6 +10,7 @@ import { isJokiOrder } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { isManualOrder, pushManualOrderToSheet } from "./manual-order.js";
 import { receivedIdr, loadPaypalFeeSettings } from "./money.js";
+import { initialStocks, markPendingApplied } from "./manual-products.js";
 
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
@@ -38,6 +39,17 @@ function sameTs(a, b) {
   if (!a && !b) return true;
   if (!a || !b) return false;
   return new Date(a).getTime() === new Date(b).getTime();
+}
+
+// SKU yang butuh stok awal: game stock_qty, produk belum ada / stock_qty NULL.
+export function stockInitSkus(items, existingBySku, stockModeBySlug) {
+  const out = [];
+  for (const it of items) {
+    if (stockModeBySlug.get(it.game_slug) !== "stock_qty" || !it.supplier_sku) continue;
+    const cur = existingBySku.get(it.supplier_sku);
+    if (!cur || cur.stock_qty == null) out.push(it.supplier_sku);
+  }
+  return [...new Set(out)];
 }
 
 export async function pullPricelist() {
@@ -78,7 +90,7 @@ export async function pullPricelist() {
   // writes. Cutting ~90% of upsert calls here is the quickest way to stop
   // blowing through Supabase's free-tier log quota (observed >1 GB/mo before).
   const skus = items.map((i) => i.supplier_sku);
-  const PROD_COLS = "id, supplier_sku, game_id, name, price_idr, cost_idr, price_vip_idr, is_available, sort_order, usd_price, event_start, event_end";
+  const PROD_COLS = "id, supplier_sku, game_id, name, price_idr, cost_idr, price_vip_idr, is_available, sort_order, usd_price, event_start, event_end, stock_qty";
   const selectExisting = (cols) =>
     supabase.from("products").select(cols).eq("supplier", "manual").in("supplier_sku", skus);
   // admin_hidden comes from the admin-panel migration; fall back if it
@@ -92,6 +104,13 @@ export async function pullPricelist() {
   let upserted = 0;
   let skipped = 0;
   let unchanged = 0;
+
+  // Produk ber-stock_mode stock_qty (app premium) yang BARU dibuat atau stock_qty-nya
+  // NULL: isi stok awal dari kolom STOK ✏️ Sheet (bukan NULL — NULL membuat hitung ulang
+  // jam-an mengosongkan kolom itu dan stok awal hilang).
+  const needStock = stockInitSkus(items, existingBySku, stockModeBySlug);
+  const stockInit = needStock.length ? await initialStocks(supabase, needStock).catch(() => new Map()) : new Map();
+  const stockWritten = new Set();
 
   // Which slugs' is_available is owned by someone other than sheet-sync.
   // Sourced from games.stock_mode now that the owner manages the catalog
@@ -152,6 +171,7 @@ export async function pullPricelist() {
       //     PRODUK UNIPLAY / PRODUK MANUAL tabs in LPH, and writing it would
       //     silently clear her edits on every /pullsheet.
       ...(isInsert && item.kategori_sheet ? { category: item.kategori_sheet } : {}),
+      ...(needStock.includes(item.supplier_sku) ? { stock_qty: stockInit.get(item.supplier_sku)?.qty ?? 0 } : {}),
     };
 
     // Skip write if nothing user-visible changed. Normalise types since
@@ -166,6 +186,7 @@ export async function pullPricelist() {
       : !!cur?.is_available === !!next.is_available;
     if (
       cur &&
+      next.stock_qty === undefined &&
       cur.game_id === next.game_id &&
       cur.name === next.name &&
       Number(cur.price_idr) === Number(next.price_idr) &&
@@ -190,8 +211,12 @@ export async function pullPricelist() {
       skipped++;
     } else {
       upserted++;
+      if (next.stock_qty !== undefined) stockWritten.add(item.supplier_sku);
     }
   }
+
+  if (stockWritten.size) await markPendingApplied(supabase, new Map([...stockInit].filter(([sku]) => stockWritten.has(sku))));
+  if (stockWritten.size) console.log(`📦 stok awal app: ${[...stockWritten].map((k) => `${k}=${stockInit.get(k)?.qty ?? 0}`).join(", ")}`);
 
   // Mark manual products that disappeared from Sheet as unavailable.
   // Scoped to games that THIS sync actually touched AND whose is_available
