@@ -1417,30 +1417,65 @@ test("Parity 16/12: admin hapus foto salah (order berjalan, kapan saja, alasan w
   assert.match((await ADM.jsky_proof_delete_admin({ proof_id: c2.data.proof_id, reason: "salah" }, adminActor)).message, /Completed/);
 });
 
-test("Parity 16/12: notif order baru yang gagal → dicoba lagi (cron 15 mnt), terkirim = message id tersimpan; order migrasi tidak", { skip }, async () => {
+test("Parity 16/12: notif order baru gagal → dicoba lagi (cron 15 mnt); status di DB (lintas restart), maks total, sukses tanpa message id = terkirim; split membawa rencana; order migrasi tidak", { skip }, async () => {
   const t = await setupAll();
-  A._resetNotifyRetry();
   const bayu = await addWorker(t.db, "Bayu");
+  const elia = await addWorker(t.db, "Elia");
   const o = await addOrder(t.db, { services: [{ name: "Eden Run" }] });
   const real = t.notify.sendJoki;
-  t.notify.sendJoki = async () => ({ ok: false, messageId: null }); // 3 percobaan langsung gagal
+  let fail = true;
+  t.notify.sendJoki = async (chat, html) => (fail ? { ok: false, messageId: null } : real(chat, html));
   await route();
-  assert.equal((await q1(t.db, `select worker_tg_message_id m from public.jsky_orders where order_id=$1`, [o.id])).m, null);
-  // order migrasi lama tanpa message id tidak ikut
+  const st = async (id) => q1(t.db, `select worker_tg_message_id m, notify_attempts n, notify_delivered_at d from public.jsky_orders where order_id=$1`, [id]);
+  assert.equal((await st(o.id)).m, null);
+  // order migrasi lama tanpa message id tidak ikut (migrasi juga menandainya terkirim)
   const m = await addOrder(t.db, { services: [{ name: "Eden Run" }] });
   await t.db.query(`update public.jsky_orders set queue_status='running', worker_id=$2, assigned_at=$3, source='migrated', legacy_record_id='JKS-1' where order_id=$1`, [m.id, bayu.id, T0.toISOString()]);
-  t.notify.sendJoki = real;
   t.setNow(T0.getTime() + 60_000); // < 2 menit → belum
-  assert.equal((await A.retryAssignNotifs()).data.sent, 0);
-  t.setNow(T0.getTime() + 15 * 60_000);
+  assert.equal((await A.retryAssignNotifs()).data.tried ?? 0, 0);
+  // gagal terus: tiap percobaan tercatat di DB; jeda 14 mnt; berhenti di NOTIFY_RETRY.max walau "restart"
+  let at = T0.getTime();
+  for (let i = 1; i <= A.NOTIFY_RETRY.max + 2; i++) {
+    at += 15 * 60_000;
+    t.setNow(at);
+    A._resetNotifyRetry(); // simulasi restart: tidak ada state di memori
+    await A.retryAssignNotifs();
+    assert.equal((await st(o.id)).n, Math.min(i, A.NOTIFY_RETRY.max), `percobaan ${i}`);
+  }
+  // sukses TANPA message id → terkirim, tidak dikirim lagi
+  const o2 = await addOrder(t.db, { services: [{ name: "Eden Run" }] });
+  await route();
+  t.notify.sendJoki = async () => ({ ok: true, messageId: null });
+  t.setNow(at + 15 * 60_000);
+  const r1 = await A.retryAssignNotifs();
+  assert.equal(r1.data.sent, 1, r1.message);
+  assert.notEqual((await st(o2.id)).d, null);
+  t.setNow(at + 45 * 60_000);
+  assert.equal((await A.retryAssignNotifs()).data.tried, 0);
+  // split: notif ulang ke worker split membawa sisa/total (rencana split)
+  fail = false;
+  t.notify.sendJoki = real;
+  const w2 = (await q1(t.db, `select worker_id from public.jsky_orders where order_id=$1`, [o2.id])).worker_id === elia.id ? bayu.id : elia.id;
+  await t.db.query(`update public.jsky_orders set split_worker_id=$2, worker_tg_message_id=null, split_history=$3::jsonb where order_id=$1`, [o2.id, w2, JSON.stringify([{ mode: "split", from: "Bayu", to: "Elia", done: 3, total: 7, amount: 100 }])]);
+  t.setNow(at + 75 * 60_000);
   const before = t.sent.length;
-  const r = await A.retryAssignNotifs();
-  assert.equal(r.data.sent, 1, r.message);
-  assert.equal(t.sent.length, before + 1);
-  assert.notEqual((await q1(t.db, `select worker_tg_message_id m from public.jsky_orders where order_id=$1`, [o.id])).m, null);
-  assert.equal((await A.retryAssignNotifs()).data.sent, 0); // sudah terkirim
+  assert.equal((await A.retryAssignNotifs()).data.sent, 1);
+  const msg = t.sent.slice(before).map((x) => x.html).join("\n");
+  assert.match(msg, /SPLIT ORDER/);
+  assert.match(msg, /Sisa — <b>4\/7 slot<\/b>/);
+  assert.notEqual((await st(o2.id)).m, null);
+  assert.deepEqual(A.splitPlanFromHistory({ split_history: [] }), null);
   assert.ok(CRON.cronPlan({ JOKI_ENABLED: "true" }).jobs.some((j) => j[1] === "notify-retry"));
   assert.equal(CRON.cronPlan({ JOKI_ENABLED: "true", JOKI_SHADOW: "true" }).jobs.some((j) => j[1] === "notify-retry"), false);
+});
+
+test("Parity 16/12: notifyRetryDue (murni) — worker berbeda mulai dari 0; terkirim/maks/jeda → tidak", () => {
+  const now = Date.parse("2026-12-16T10:00:00Z");
+  assert.equal(A.notifyRetryDue({ notify_worker_id: null, notify_attempts: 0 }, "w1", now), true);
+  assert.equal(A.notifyRetryDue({ notify_worker_id: "w1", notify_delivered_at: "x" }, "w1", now), false);
+  assert.equal(A.notifyRetryDue({ notify_worker_id: "w1", notify_attempts: A.NOTIFY_RETRY.max }, "w1", now), false);
+  assert.equal(A.notifyRetryDue({ notify_worker_id: "w0", notify_attempts: A.NOTIFY_RETRY.max, notify_delivered_at: "x" }, "w1", now), true); // reassign
+  assert.equal(A.notifyRetryDue({ notify_worker_id: "w1", notify_attempts: 1, notify_last_at: "2026-12-16T09:55:00Z" }, "w1", now), false);
 });
 
 test("Parity 16/12: antrean pembeli — menunggu worker (scope waiting) vs antrean worker (scope worker)", { skip }, async () => {

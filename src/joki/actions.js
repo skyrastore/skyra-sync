@@ -196,6 +196,8 @@ async function notifyAssigned(worker, order, j, kind, split = null) {
   }
   const r = await NT().sendJoki(worker.tg_chat_id, NT().buildAssignMessage({ order, j, kind, prevCode, split, now: nowDate(), env: envOf() }), { env: envOf() });
   if (r?.ok && r.messageId) await sb().from("jsky_orders").update({ worker_tg_chat_id: String(worker.tg_chat_id), worker_tg_message_id: r.messageId }).eq("order_id", j.order_id);
+  // Terkirim (dengan/tanpa message id) → tandai supaya cron notif ulang tidak mengirim lagi.
+  if (r?.ok) await markNotifyDelivered(j.order_id, worker.id);
 }
 async function deleteNotif(j) {
   if (j?.worker_tg_chat_id && j?.worker_tg_message_id) await side(NT().deleteJokiMessage(j.worker_tg_chat_id, j.worker_tg_message_id, { env: envOf() }), "hapus notif");
@@ -1638,13 +1640,34 @@ async function adminPayrollDetail(p) {
 }
 
 // Notif Telegram "order baru" yang gagal terkirim (3 percobaan langsung habis) → dicoba lagi
-// tiap 15 menit. Terkirim = worker_tg_message_id terisi (notifyAssigned). Hanya order web baru
-// (bukan migrasi) yang running ≤ 3 hari, worker punya grup TG. Maks NOTIFY_RETRY_MAX percobaan
-// per order per proses (mis. bot dikeluarkan dari grup → tidak spam).
-export const NOTIFY_RETRY = { minAgeMs: 2 * 60_000, maxAgeMs: 3 * 864e5, max: 12 };
-const notifyTries = new Map();
-export function _resetNotifyRetry() {
-  notifyTries.clear();
+// tiap 15 menit. Hanya order web baru (bukan migrasi) yang running ≤ 3 hari, worker punya grup TG.
+// Status percobaan DISIMPAN DI DB (migrasi 2026121601: jsky_orders.notify_worker_id,
+// notify_attempts, notify_last_at, notify_delivered_at) per worker efektif → batas
+// NOTIFY_RETRY.max percobaan TOTAL (tidak reset saat VPS restart). Percobaan dicatat (klaim
+// atomik) SEBELUM kirim; kirim sukses = terkirim walau tanpa message id (tidak pernah dikirim
+// ulang). Kolom belum ada (migrasi belum di-apply) → job diam (tidak mengirim apa pun).
+export const NOTIFY_RETRY = { minAgeMs: 2 * 60_000, maxAgeMs: 3 * 864e5, max: 5, gapMs: 14 * 60_000 };
+export function _resetNotifyRetry() {}
+/** Rencana split untuk teks notif (sisa/total) dari riwayat split terakhir. */
+export function splitPlanFromHistory(j) {
+  const h = Array.isArray(j?.split_history) ? [...j.split_history].reverse().find((x) => x?.mode === "split") : null;
+  if (!h || !(Number(h.total) > 0)) return null;
+  const total = Number(h.total);
+  return { total, done: Number(h.done) || 0, remaining: Math.max(0, total - (Number(h.done) || 0)), amount: Number(h.amount) || 0 };
+}
+/** Perlu dicoba ulang? (murni; dites). */
+export function notifyRetryDue(j, workerId, nowMs) {
+  const same = j.notify_worker_id === workerId;
+  if (same && j.notify_delivered_at) return false;
+  const n = same ? Number(j.notify_attempts) || 0 : 0;
+  if (n >= NOTIFY_RETRY.max) return false;
+  if (same && j.notify_last_at && nowMs - new Date(j.notify_last_at).getTime() < NOTIFY_RETRY.gapMs) return false;
+  return true;
+}
+// Catat "terkirim" (best-effort; kolom bisa belum ada sebelum migrasi).
+async function markNotifyDelivered(orderId, workerId) {
+  const { error } = await sb().from("jsky_orders").update({ notify_worker_id: workerId, notify_delivered_at: nowIso() }).eq("order_id", orderId);
+  if (error && !/notify_/i.test(String(error.message || ""))) await logJokiError("cron", "notify_mark", orderId, error.message);
 }
 export async function retryAssignNotifs() {
   const now = nowDate().getTime();
@@ -1661,28 +1684,47 @@ export async function retryAssignNotifs() {
   );
   const rows = rows0.filter((j) => j.source !== "migrated");
   if (!rows.length) return ok("notif ulang: 0", { sent: 0 });
+  if (!("notify_attempts" in rows[0])) return ok("notif ulang: menunggu migrasi 2026121601", { sent: 0, skipped: true });
   const workers = await loadWorkers();
   let sent = 0;
   let tried = 0;
   for (const j of rows) {
     const w = workers.find((x) => x.id === effectiveWorkerId(j));
     if (!w?.tg_chat_id || w.status !== "active") continue;
-    const n = notifyTries.get(j.order_id) || 0;
-    if (n >= NOTIFY_RETRY.max) continue;
-    notifyTries.set(j.order_id, n + 1);
+    if (!notifyRetryDue(j, w.id, now)) continue;
     const order = await loadOrder(j.order_id);
     if (!order) continue;
+    // Klaim atomik: naikkan percobaan dulu (cocokkan nilai lama) → 2 proses tidak kirim dobel,
+    // dan percobaan tetap terhitung walau proses mati setelah kirim.
+    const same = j.notify_worker_id === w.id;
+    const n = same ? Number(j.notify_attempts) || 0 : 0;
+    // Worker efektif berganti (reassign/split) → hitungan & tanda terkirim mulai dari nol.
+    let cq = sb().from("jsky_orders").update({ notify_worker_id: w.id, notify_attempts: n + 1, notify_last_at: nowIso(), ...(same ? {} : { notify_delivered_at: null }) }).eq("order_id", j.order_id).is("worker_tg_message_id", null);
+    if (same) cq = cq.is("notify_delivered_at", null);
+    cq = j.notify_worker_id ? cq.eq("notify_worker_id", j.notify_worker_id) : cq.is("notify_worker_id", null);
+    cq = j.notify_attempts == null ? cq.is("notify_attempts", null) : cq.eq("notify_attempts", j.notify_attempts);
+    const { data: claimed } = await cq.select("order_id").maybeSingle();
+    if (!claimed) continue;
     tried++;
     const kind = j.split_worker_id ? "split" : j.reorder_of ? "reorder" : "new";
-    await side(notifyAssigned(w, order, j, kind), "notif ulang worker");
-    const fresh = await loadJ(j.order_id);
-    if (fresh?.worker_tg_message_id) {
-      sent++;
-      notifyTries.delete(j.order_id);
-      await audit({ label: "cron" }, "jsky_cron", "jsky_notify_retry", j.order_id, null, { worker: w.name, attempt: n + 1 });
+    let prevCode = null;
+    if (j.reorder_of) {
+      const { data } = await sb().from("orders").select("order_code").eq("id", j.reorder_of).maybeSingle();
+      prevCode = data?.order_code || null;
     }
+    const split = kind === "split" ? splitPlanFromHistory(j) : null;
+    const r = await NT()
+      .sendJoki(w.tg_chat_id, NT().buildAssignMessage({ order, j, kind, prevCode, split, now: nowDate(), env: envOf() }), { env: envOf() })
+      .catch(() => ({ ok: false }));
+    if (!r?.ok) continue;
+    sent++;
+    // Terkirim: simpan message id (bila ada) + tanda terkirim → tidak pernah dikirim ulang.
+    const patch = { notify_worker_id: w.id, notify_delivered_at: nowIso() };
+    if (r.messageId) Object.assign(patch, { worker_tg_chat_id: String(w.tg_chat_id), worker_tg_message_id: r.messageId });
+    const { error: se } = await sb().from("jsky_orders").update(patch).eq("order_id", j.order_id);
+    if (se) await logJokiError("cron", "notify_retry_save", j.order_id, se.message);
+    await audit({ label: "cron" }, "jsky_cron", "jsky_notify_retry", j.order_id, null, { worker: w.name, attempt: n + 1, message_id: !!r.messageId });
   }
-  if (notifyTries.size > 2000) notifyTries.clear();
   return ok(`notif ulang: ${sent}/${tried} terkirim`, { sent, tried });
 }
 
