@@ -76,6 +76,50 @@ test("wallet adjust: request_id sama → saldo berubah sekali, jawaban kedua = h
   assert.equal(state.balance, 15000);
 });
 
+test("wallet adjust: id sama + isi sama → pesan menyebut apa yang tersimpan; id sama + isi BEDA → ditolak jelas, saldo tidak berubah", { skip }, async () => {
+  const { pg, db, state } = await setup();
+  const rid = U(400);
+  const a = await adjust(db, { request_id: rid });
+  assert.equal(a.ok, true, a.message);
+  // Ulang persis (spasi/kapital email tidak dihitung beda) → jawaban = yang tersimpan pertama kali.
+  const same = await adjust(db, { request_id: rid, email: " Buyer@Mail.com ", amount: "5000" });
+  assert.equal(same.ok, true, same.message);
+  assert.equal(same.message, `${RC.DUP_PREFIX} ${RC.DUP_SAVED_LABEL} ${a.message}`);
+  assert.match(same.message, /\+Rp5\.000 untuk buyer@mail\.com/);
+  // Nominal / alasan / arah diubah tapi id sama (panel lama): TIDAK dijalankan dan tidak mengaku sukses.
+  for (const extra of [{ amount: 7000 }, { note: "alasan lain" }, { mode: "sub" }]) {
+    const ch = await adjust(db, { request_id: rid, ...extra });
+    assert.equal(ch.ok, false, JSON.stringify(extra));
+    assert.equal(ch.status, 409);
+    assert.equal(ch.message, RC.dupChangedMsg(a.message));
+    assert.match(ch.message, /TIDAK disimpan/);
+    assert.match(ch.message, /\+Rp5\.000 untuk buyer@mail\.com/);
+    assert.equal(ch.data.changed, true);
+  }
+  assert.equal(state.calls, 1);
+  assert.equal(state.balance, 5000);
+  // Sidik isi tersimpan di dalam result jsonb (tanpa kolom baru); klaim tetap satu baris.
+  const row = (await pg.query("select result from public.admin_request_claims where request_id = $1", [rid])).rows[0];
+  assert.equal(row.result.fp, RC.fingerprint({ note: "kompensasi", amount: 5000, mode: "add", email: "buyer@mail.com" }));
+  // Klaim lama tanpa sidik (dibuat versi sebelumnya) → dijawab seperti dulu, tidak ditolak.
+  await pg.query("update public.admin_request_claims set result = result - 'fp' where request_id = $1", [rid]);
+  const old = await adjust(db, { request_id: rid, amount: 7000 });
+  assert.equal(old.ok, true, old.message);
+  assert.equal(old.data.duplicate, true);
+  assert.equal(state.calls, 1);
+  // Isian baru dengan id baru (panel baru) = penyesuaian baru.
+  assert.equal((await adjust(db, { request_id: U(401), amount: 7000 })).ok, true);
+  assert.equal(state.balance, 12000);
+});
+
+test("fingerprint: urutan kunci & spasi tidak berpengaruh; nilai beda → sidik beda; tanpa isi → null", () => {
+  assert.equal(RC.fingerprint({ a: 1, b: " x " }), RC.fingerprint({ b: "x", a: "1" }));
+  assert.notEqual(RC.fingerprint({ a: 1 }), RC.fingerprint({ a: 2 }));
+  assert.equal(RC.fingerprint({ a: null }), RC.fingerprint({ a: undefined }));
+  assert.equal(RC.fingerprint(null), null);
+  assert.match(RC.fingerprint({}), /^[0-9a-f]{32}$/);
+});
+
 test("wallet adjust: request_id bukan UUID → 400; tanpa request_id (panel lama) tetap jalan", { skip }, async () => {
   const { db, state } = await setup();
   const bad = await adjust(db, { request_id: "abc" });
