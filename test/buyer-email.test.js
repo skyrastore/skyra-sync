@@ -394,7 +394,7 @@ test("outbox: tiga kejadian → tiga email, masing-masing kolomnya sendiri", asy
   const sent = [];
   const r = await outboxOf(db, { fetchImpl: okFetch(sent), cfg: cfgOf({ failGraceMs: 0 }) }).sweep();
   assert.equal(r.sent, 4);
-  assert.deepEqual(sent.map((s) => s.init.headers["Idempotency-Key"]).sort(), ["SKY-20261217-DDDDDD-done", "SKY-20261217-FFFFFF-fail", "SKY-20261217-PPPPPP-paid", "SKY-20261217-RRRRRR-fail"]);
+  assert.deepEqual(sent.map((s) => s.init.headers["Idempotency-Key"]).sort(), ["SKY-20261217-DDDDDD-done", "SKY-20261217-FFFFFF-fail-failed", "SKY-20261217-PPPPPP-paid", "SKY-20261217-RRRRRR-fail-refunded"]);
   assert.ok(orders[0].email_paid_sent_at && !orders[0].email_done_sent_at);
   assert.ok(orders[1].email_done_sent_at && !orders[1].email_paid_sent_at);
   assert.ok(orders[2].email_fail_sent_at && orders[3].email_fail_sent_at);
@@ -834,7 +834,7 @@ test("outbox: 20 baris basi (failed + refund > 24 jam) tidak menghalangi baris b
   assert.equal(ob.state.failSeen.size, 1, "hanya baris baru yang diamati");
   clock = T0 + 15 * MIN;
   assert.deepEqual(await ob.sweep(), { sent: 1 });
-  assert.deepEqual(sent.map((s) => s.init.headers["Idempotency-Key"]), ["SKY-20261217-FRESH1-fail"]);
+  assert.deepEqual(sent.map((s) => s.init.headers["Idempotency-Key"]), ["SKY-20261217-FRESH1-fail-failed"]);
   assert.ok(stale.every((o) => o.email_fail_sent_at === null));
 });
 
@@ -844,7 +844,7 @@ test("outbox: order_source NULL tetap dikirimi email; email kosong tidak; nomor 
   const db = makeDb({ orders: [a, b] });
   const sent = [];
   assert.deepEqual(await outboxOf(db, { fetchImpl: okFetch(sent), cfg: cfgOf({ supportWa: "+62 811-0000-1111" }) }).sweep(), { sent: 1 });
-  assert.equal(sent[0].init.headers["Idempotency-Key"], "SKY-20261217-NULLSR-fail");
+  assert.equal(sent[0].init.headers["Idempotency-Key"], "SKY-20261217-NULLSR-fail-refunded");
   assert.ok(sent[0].body.text.includes("WhatsApp +62 811-0000-1111."));
   assert.equal(b.email_paid_sent_at, null);
 });

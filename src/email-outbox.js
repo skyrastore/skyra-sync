@@ -338,7 +338,7 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
       if (!c.won) continue; // proses/sapuan lain sudah mengambilnya, atau status berubah
 
       const r = await sendViaResend(
-        { apiKey: cfg.apiKey, from: cfg.from, replyTo: cfg.replyTo, to: d.to, ...mail, idempotencyKey: `${order.order_code}-${d.event}` },
+        { apiKey: cfg.apiKey, from: cfg.from, replyTo: cfg.replyTo, to: d.to, ...mail, idempotencyKey: `${order.order_code}-${d.event}${d.variant ? `-${d.variant}` : ""}` },
         fetchImpl,
       );
 
