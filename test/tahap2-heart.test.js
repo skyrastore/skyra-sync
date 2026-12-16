@@ -120,7 +120,7 @@ test("#1 send_hearts: filter testing mode sama dengan kirim harian", { skip }, a
     const w = await worker(W1);
     const real = await newOrder({ name: "Ana" });
     const r = await A.HEART_WORKER_ACTIONS.send_hearts(w, { order_id: real, amount: 10, expected_sent: 0 }, actor);
-    assert.deepEqual([r.ok, r.message], [false, "Testing mode: hanya order test."]);
+    assert.deepEqual([r.ok, r.message], [false, "Mode testing: hanya order test."]);
     const t = await newOrder({ name: "Test Ana" });
     assert.equal((await A.HEART_WORKER_ACTIONS.send_hearts(w, { order_id: t, amount: 10, expected_sent: 0 }, actor)).ok, true);
   } finally {
@@ -353,4 +353,33 @@ test("#10 heart_finance_void: hapus + audit; migrasi lama ditolak; alasan wajib"
   const legId = (await one(db, "select id from public.heart_payroll_adjustments where legacy_key='LEG-1'")).id;
   const leg = await A.HEART_ADMIN_ACTIONS.heart_finance_void({ worker_id: W2, adjustment_id: Number(legId), reason: "coba" }, admin);
   assert.match(leg.message, /migrasi sistem lama/);
+});
+
+// ═══ Parity 16/12: tab Selesai (order selesai + cari + Muat lagi), reorder, refund di Upah ═══
+test("Parity 16/12: my_history view=orders — urut terbaru, cari, offset; reorder_code; payroll refund + nama pembeli", { skip }, async () => {
+  const w = await worker(W1);
+  const prev = await newOrder({ name: "Lama", status: "done" });
+  const ids = [];
+  for (let i = 0; i < 3; i++) ids.push(await newOrder({ name: `Selesai${i}`, status: "done" }));
+  for (let i = 0; i < ids.length; i++) await db.query(`update public.heart_orders set completed_at = now() + ($2 || ' minutes')::interval, rating = 5, feedback = 'mantap' where order_id = $1`, [ids[i], String(i + 10)]);
+  await db.query(`update public.heart_orders set reorder_of = $2 where order_id = $1`, [ids[2], prev]);
+  const p1 = await A.HEART_WORKER_ACTIONS.my_history(w, { view: "orders", limit: 2 }, actor);
+  assert.equal(p1.ok, true, p1.message);
+  assert.equal(p1.data.rows[0].customer_name, "Selesai2"); // terbaru dulu
+  assert.equal(p1.data.rows[0].reorder_code, (await one(db, `select order_code from public.orders where id=$1`, [prev])).order_code);
+  assert.equal(p1.data.rows.length, 2);
+  assert.equal(p1.data.next_offset, 2);
+  const p2 = await A.HEART_WORKER_ACTIONS.my_history(w, { view: "orders", limit: 2, offset: 2 }, actor);
+  assert.ok(p2.data.rows.length >= 1);
+  const s = await A.HEART_WORKER_ACTIONS.my_history(w, { view: "orders", q: "selesai1" }, actor);
+  assert.deepEqual([s.data.total, s.data.rows[0].customer_name], [1, "Selesai1"]);
+  assert.doesNotMatch(JSON.stringify(p1.data), /buyer@example\.com|total_idr|worker_rate_snap/);
+  // riwayat kiriman lama tetap jalan tanpa view
+  const d = await A.HEART_WORKER_ACTIONS.my_history(w, { limit: 5 }, actor);
+  assert.equal(d.ok, true);
+  assert.ok("next_before" in d.data);
+  // refund terbuka dihitung di my_payroll
+  await db.query(`update public.heart_orders set complaint = 'refund_request:{"kind":"full"}' where order_id = $1`, [ids[0]]);
+  const pay = await A.HEART_WORKER_ACTIONS.my_payroll(w, {}, actor);
+  assert.equal(pay.data.pending_refund_requests, 1);
 });

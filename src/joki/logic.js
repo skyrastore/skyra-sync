@@ -467,16 +467,16 @@ export function dayCapMessage(service, isBonus, cap, resetHour = 15) {
 }
 function slotUploadErrorBase({ order, slots, service, day, isBonus, others }) {
   const svc = String(service || "").trim();
-  if (!svc || day == null || day === "") return "Missing fields.";
-  if (String(day) === "Bonus") return "Bonus slot tidak didukung. Upload sesuai Day yang ada.";
+  if (!svc || day == null || day === "") return "Data belum lengkap (layanan/hari).";
+  if (String(day) === "Bonus") return "Slot bonus tidak didukung. Upload sesuai hari yang ada.";
   const d = Number(day);
-  if (!Number.isInteger(d) || d < 1 || d > 999) return "Day harus angka valid (1-999).";
+  if (!Number.isInteger(d) || d < 1 || d > 999) return "Hari harus angka valid (1-999).";
   if (isBonus) {
     const gift = LG.parseGiftStringForSlots(giftLabel(order.promo_gifts), others).find((g) => g.name === svc);
     if (!gift) return `Bonus service '${svc}' tidak ditemukan di order ini.`;
-    if (d > gift.totalSlots) return `Day ${d} melebihi total slot bonus (${svc} max ${gift.totalSlots}).`;
+    if (d > gift.totalSlots) return `Hari ${d} melebihi total slot bonus (${svc} max ${gift.totalSlots}).`;
     const bs = slots.bonusServices.find((b) => b.service === svc);
-    if (bs && bs.slots.some((s) => String(s.day) === String(d))) return `Day ${d} sudah ada untuk bonus ${svc}.`;
+    if (bs && bs.slots.some((s) => String(s.day) === String(d))) return `Hari ${d} sudah ada untuk bonus ${svc}.`;
     if (bs && bs.uploaded >= gift.totalSlots) return `Bonus ${svc} sudah penuh (${bs.uploaded}/${gift.totalSlots}).`;
     return null;
   }
@@ -485,9 +485,9 @@ function slotUploadErrorBase({ order, slots, service, day, isBonus, others }) {
   if (!total) return `Service '${svc}' tidak cocok dengan product order ini.`;
   const s = slots.services.find((x) => x.service === svc);
   const used = s ? s.uploaded : 0;
-  if (d > total) return `Day ${d} melebihi total slot (${svc} max ${total}).`;
+  if (d > total) return `Hari ${d} melebihi total slot (${svc} max ${total}).`;
   if (used >= total) return `Sudah penuh: ${svc} ${used}/${total} slot.`;
-  if (s && s.slots.some((x) => String(x.day) === String(d))) return `Day ${d} sudah ada untuk ${svc}.`;
+  if (s && s.slots.some((x) => String(x.day) === String(d))) return `Hari ${d} sudah ada untuk ${svc}.`;
   return null;
 }
 
@@ -573,7 +573,6 @@ export function maskContact(contact) {
   if (clean.length <= 5) return s;
   return `+${clean.slice(0, 2)}*****${clean.slice(clean.length - 3)}`;
 }
-const maskContactOrNull = (c) => (c ? maskContact(c) : null);
 /** Nama depan worker untuk pembeli. */
 export const workerDisplayName = (n) => String(n || "").trim().split(/\s+/)[0] || null;
 
@@ -611,15 +610,24 @@ const TAG_RE = /\[(Instagram|WhatsApp|Telegram|Facebook|Discord|Twitter|TikTok|E
 export const cleanNotes = (s) => String(s || "").replace(TAG_RE, "").trim();
 
 /** Kartu order untuk panel worker — kolom whitelist (TANPA harga jual / voucher / kredensial). */
-export function workerOrderView(j, order, { slots, isSplitHolder = false, workerNames = {}, payrollEarned = null } = {}) {
+// Kontak untuk worker (sama dengan Heart workerContact): WA / handle utuh, email pembeli TIDAK
+// pernah dikirim ke worker. Notif Telegram tetap memakai maskContact.
+const EMAIL_LIKE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export function workerContact(j, order = {}) {
+  for (const v of [j?.contact, order?.phone]) {
+    const c = String(v || "").trim();
+    if (c && !EMAIL_LIKE.test(c)) return c;
+  }
+  return null;
+}
+export function workerOrderView(j, order, { slots, isSplitHolder = false, workerNames = {}, payrollEarned = null, prevCode = null } = {}) {
   return {
     order_id: j.order_id,
     order_code: order?.order_code || null,
     legacy_record_id: j.legacy_record_id || null,
     customer_name: j.customer_name || null,
-    // Kontak pembeli DIMASK untuk worker (pola notif Telegram _jokiTgMaskContact); komunikasi
-    // lewat grup WA worker. Kontak utuh hanya di panel admin.
-    contact: maskContactOrNull(j.contact || order?.phone || order?.email || null),
+    // Kontak utuh (WA/IG) seperti sistem lama & panel Heart; email tidak pernah (keputusan owner 16/12).
+    contact: workerContact(j, order),
     contact_type: j.contact_type || null,
     product_label: j.product_label,
     items: (j.items || []).map((i) => ({ service: i.service, category: i.category, qty: i.qty, days: i.days ?? null })),
@@ -636,6 +644,7 @@ export function workerOrderView(j, order, { slots, isSplitHolder = false, worker
     rush_bonus_idr: Number(j.rush_bonus_idr) || 0,
     promo_gifts: j.promo_gifts || [],
     is_reorder: !!j.reorder_of,
+    reorder_code: j.reorder_of ? prevCode || null : null,
     is_split: !!j.split_worker_id,
     split_holder: isSplitHolder,
     worker: workerNames[j.worker_id] || null,

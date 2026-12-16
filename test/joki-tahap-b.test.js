@@ -187,7 +187,7 @@ test("slot: total per layanan + bonus, validasi upload (port uploadSlot), hapus 
   assert.match(e("CR", 1), /sudah ada/);
   assert.match(e("CR", 8), /melebihi total slot/);
   assert.match(e("WLR", 1), /tidak cocok/);
-  assert.match(e("CR", "Bonus"), /Bonus slot tidak didukung/);
+  assert.match(e("CR", "Bonus"), /Slot bonus tidak didukung/);
   assert.match(e("CR", 0), /1-999/);
   assert.match(e("1 Day CR Grey", 1, true), /sudah ada untuk bonus/);
   assert.match(e("Shard Run", 1, true), /tidak ditemukan/);
@@ -539,7 +539,7 @@ test("slot foto: signed upload → commit, dobel ditolak, bukan milik → 404, b
   t.setNow(T0);
   // hapus setelah selesai → ditolak
   const pid = (await q1(t.db, `select id from public.jsky_proofs where order_id=$1 and day=1 and not is_bonus`, [o.id])).id;
-  assert.match((await W_.proof_delete(bayu, { proof_id: pid }, actorOf(bayu))).message, /Completed/);
+  assert.match((await W_.proof_delete(bayu, { proof_id: pid }, actorOf(bayu))).message, /sudah selesai/);
   // detail: foto bertanda tangan
   const det = await W_.order_detail(bayu, { order_id: o.id });
   assert.equal(det.data.proofs.length, 15);
@@ -1124,16 +1124,16 @@ test("Tahap C (QC B): refund — flip status gagal → pesan 'status berubah' (b
   assert.deepEqual(await q1(t.db, `select used_at, used_order_id from public.vouchers_claimed where user_id=$1`, [buyer]), { used_at: null, used_order_id: null });
 });
 
-test("Tahap C: panel worker — kontak pembeli dimask, rincian upah per order + finance (my_payroll_detail, baca)", { skip }, async () => {
+test("Tahap C: panel worker — kontak pembeli utuh (tanpa email), rincian upah per order + finance (my_payroll_detail, baca)", { skip }, async () => {
   const t = await setupAll();
   const bayu = await addWorker(t.db, "Bayu");
   const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 2 }], contact: "081234567890" });
   await route();
   const q = await A.JOKI_WORKER_ACTIONS.my_queue(bayu, {}, actorOf(bayu));
-  assert.equal(q.data.orders[0].contact, "+62*****890");
+  assert.equal(q.data.orders[0].contact, "081234567890"); // utuh seperti Heart (owner 16/12)
   const d = await A.JOKI_WORKER_ACTIONS.order_detail(bayu, { order_id: o.id }, actorOf(bayu));
-  assert.equal(d.data.order.contact, "+62*****890");
-  assert.doesNotMatch(JSON.stringify([q.data, d.data]), /081234567890|price_idr|total_idr|voucher/);
+  assert.equal(d.data.order.contact, "081234567890");
+  assert.doesNotMatch(JSON.stringify([q.data, d.data]), /price_idr|total_idr|voucher|@/);
   await t.db.query(`insert into public.jsky_finance (worker_id, happened_at, kind, amount_idr, note) values ($1, $2, 'bonus', 2500, 'rajin')`, [bayu.id, T0.toISOString()]);
   A._setDeps({});
   const mk = L.monthKeyWib(T0);
@@ -1414,7 +1414,7 @@ test("Parity 16/12: admin hapus foto salah (order berjalan, kapan saja, alasan w
   // order selesai → ditolak
   const c2 = await upload(t, bayu, o.id, "Eden Run", 1);
   await t.db.query(`update public.jsky_orders set queue_status='done' where order_id=$1`, [o.id]);
-  assert.match((await ADM.jsky_proof_delete_admin({ proof_id: c2.data.proof_id, reason: "salah" }, adminActor)).message, /Completed/);
+  assert.match((await ADM.jsky_proof_delete_admin({ proof_id: c2.data.proof_id, reason: "salah" }, adminActor)).message, /sudah selesai/);
 });
 
 test("Parity 16/12: notif order baru gagal → dicoba lagi (cron 15 mnt); status di DB (lintas restart), maks total, sukses tanpa message id = terkirim; split membawa rencana; order migrasi tidak", { skip }, async () => {
@@ -1693,4 +1693,23 @@ test("Tahap 2: migrasi 2026121506 — fungsi hanya service_role; rollback bersih
   await db.exec(fs.readFileSync(path.join(DIR, "migrations/2026121506_jsky_tahap2.sql"), "utf8"));
   await db.exec(fs.readFileSync(path.join(DIR, "rollback/2026121506_jsky_tahap2_rollback.sql"), "utf8"));
   assert.equal((await q1(db, `select count(*)::int n from pg_proc where proname in ('jsky_refund_lock','jsky_proof_insert','jsky_proof_delete','jsky_proof_orphans')`)).n, 0);
+});
+
+test("Parity 16/12: riwayat selesai worker Joki — offset/limit (Muat lagi), cari, reorder_code", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  const first = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 1 }] });
+  const ids = [first.id];
+  for (let i = 0; i < 3; i++) ids.push((await addOrder(t.db, { services: [{ name: "Eden Run", qty: 1 }], reorder: i === 2 ? first.id : null })).id);
+  await route();
+  for (let i = 0; i < ids.length; i++) await t.db.query(`update public.jsky_orders set queue_status='done', worker_id=$2, completed_at=$3, customer_name=$4 where order_id=$1`, [ids[i], bayu.id, new Date(T0.getTime() + i * 60e3).toISOString(), `Pembeli${i}`]);
+  const W_ = A.JOKI_WORKER_ACTIONS;
+  const p1 = await W_.my_history(bayu, { limit: 2 }, actorOf(bayu));
+  assert.equal(p1.ok, true, p1.message);
+  assert.deepEqual([p1.data.total, p1.data.rows.length, p1.data.next_offset, p1.data.rows[0].customer_name], [4, 2, 2, "Pembeli3"]);
+  assert.equal(p1.data.rows[0].reorder_code, (await q1(t.db, `select order_code from public.orders where id=$1`, [first.id])).order_code);
+  const p2 = await W_.my_history(bayu, { limit: 2, offset: 2 }, actorOf(bayu));
+  assert.deepEqual([p2.data.rows.map((r) => r.customer_name), p2.data.next_offset], [["Pembeli1", "Pembeli0"], null]);
+  const s = await W_.my_history(bayu, { q: "pembeli2" }, actorOf(bayu));
+  assert.deepEqual([s.data.total, s.data.rows[0].customer_name], [1, "Pembeli2"]);
 });

@@ -308,6 +308,22 @@ async function orderMeta(ids) {
   }
   return out;
 }
+// Kode order sebelumnya untuk order reorder (kode web; fallback ID lama).
+async function prevCodes(rows) {
+  const ids = [...new Set((rows || []).map((j) => j.reorder_of).filter(Boolean))];
+  const out = {};
+  for (let i = 0; i < ids.length; i += 200) {
+    const chunk = ids.slice(i, i + 200);
+    const { data } = await sb().from("orders").select("id, order_code").in("id", chunk);
+    for (const o of data || []) if (o.order_code) out[o.id] = o.order_code;
+    const missing = chunk.filter((id) => !out[id]);
+    if (missing.length) {
+      const { data: js } = await sb().from("jsky_orders").select("order_id, legacy_record_id").in("order_id", missing);
+      for (const x of js || []) if (x.legacy_record_id) out[x.order_id] = x.legacy_record_id;
+    }
+  }
+  return out;
+}
 /** Upah worker di order berjalan (port getWorkerData: proporsional slot yang ia upload). */
 function earnedSoFar(j, slots, workerName, rates) {
   const rate = j.worker_cost_snap != null && Number(j.worker_cost_snap) >= 0 ? Number(j.worker_cost_snap) : LG.calcProductRate(j.product_label, rates);
@@ -320,6 +336,7 @@ function earnedSoFar(j, slots, workerName, rates) {
 async function workerQueue(w) {
   const rows = await heldOrders(w.id, ["running"]);
   const meta = await orderMeta(rows.map((j) => j.order_id));
+  const prev = await prevCodes(rows);
   const proofs = await proofsOf(rows.map((j) => j.order_id));
   const workers = await loadWorkers();
   const names = nameMap(workers);
@@ -331,7 +348,7 @@ async function workerQueue(w) {
   const orders = rows.map((j) => {
     const ps = proofs.filter((p) => p.order_id === j.order_id).map((p) => ({ ...p, worker_name: names[p.worker_id] || "" }));
     const slots = L.slotsForOrder(j, ps, others);
-    const view = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, rates) });
+    const view = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, rates), prevCode: prev[j.reorder_of] });
     const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
     return { ...view, ...L.dueToday({ j, slots, proofs: ps, lastResetMs: lastReset }), upload_cap: cap, behind: L.uploadBehind(slots, cap) };
   });
@@ -388,7 +405,8 @@ async function workerOrderDetail(w, p) {
   const workers = await loadWorkers();
   const names = nameMap(workers);
   const slots = await slotsFor(j, proofs, names);
-  const view0 = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, await ratesMap()) });
+  const prev = await prevCodes([j]);
+  const view0 = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots), isSplitHolder: j.split_worker_id === w.id, workerNames: names, payrollEarned: earnedSoFar(j, slots, w.name, await ratesMap()), prevCode: prev[j.reorder_of] });
   const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
   const view = { ...view0, upload_cap: cap, behind: L.uploadBehind(slots, cap) };
   const { data: cred } = await sb().from("jsky_credentials").select("purged_at, ciphertext").eq("order_id", j.order_id).maybeSingle();
@@ -411,7 +429,7 @@ async function uploadContext(w, p) {
   const { j, error } = await ownJ(w, p.order_id);
   if (error) return { error };
   const order = await loadOrder(j.order_id);
-  if (j.queue_status !== "running" || !order || !["paid", "fulfilling"].includes(order.status)) return { error: refuse(`Order sudah ${j.queue_status === "done" ? "Completed" : j.queue_status}, tidak bisa upload.`) };
+  if (j.queue_status !== "running" || !order || !["paid", "fulfilling"].includes(order.status)) return { error: refuse(`Order sudah ${j.queue_status === "done" ? "selesai" : j.queue_status}, tidak bisa upload.`) };
   if (j.complaint === "refund") return { error: refuse("Order sudah di-refund, tidak bisa upload.") };
   const isBonus = p.is_bonus === true || String(p.is_bonus) === "true";
   const day = Number(p.day);
@@ -498,11 +516,11 @@ async function proofCommit(w, p, actor) {
     await side(bucket().remove([path]), "hapus foto ditolak");
     if (error) return refuse(`Gagal menyimpan: ${String(error.message).slice(0, 120)}`);
     const msg = {
-      duplicate: `Day ${c.day} sudah ada untuk ${c.isBonus ? "bonus " : ""}${c.service}.`,
+      duplicate: `Hari ${c.day} sudah ada untuk ${c.isBonus ? "bonus " : ""}${c.service}.`,
       day_limit: L.dayLimitMessage(c.service, c.isBonus, c.resetHour),
       day_cap: L.dayCapMessage(c.service, c.isBonus, c.cap, c.resetHour),
       refunded: "Order sudah di-refund, tidak bisa upload.",
-      not_running: `Order sudah ${ins?.status === "done" ? "Completed" : ins?.status || "berubah"}, tidak bisa upload.`,
+      not_running: `Order sudah ${ins?.status === "done" ? "selesai" : ins?.status || "berubah"}, tidak bisa upload.`,
       not_holder: "Order ini sudah tidak kamu pegang.",
       worker_inactive: "Akun worker tidak aktif.",
       order_status: "Status order berubah, tidak bisa upload.",
@@ -523,7 +541,7 @@ async function proofCommit(w, p, actor) {
       side(runRouter({ label: "router" }), "router setelah selesai");
     }
   }
-  return ok(completed ? "Foto uploaded! ✅ Order auto-Completed (semua slot wajib penuh)." : "Foto uploaded!", { proof_id: row.id, completed });
+  return ok(completed ? "Foto terunggah! ✅ Order otomatis selesai (semua slot wajib penuh)." : "Foto terunggah!", { proof_id: row.id, completed });
 }
 // deleteSlot lama: hanya milik sendiri, sebelum reset Sky berikutnya, order belum Completed/refund.
 async function proofDelete(w, p, actor) {
@@ -539,13 +557,13 @@ async function proofDelete(w, p, actor) {
   const j = await loadJ(pr.order_id);
   // Hanya worker efektif (split_worker_id ?? worker_id) dan order masih berjalan.
   if (!j || effectiveWorkerId(j) !== w.id) return refuse("Order ini sudah tidak kamu pegang, slot tidak bisa dihapus.", 403);
-  if (j.queue_status === "done") return refuse("Order sudah Completed, slot tidak bisa dihapus.");
+  if (j.queue_status === "done") return refuse("Order sudah selesai, slot tidak bisa dihapus.");
   if (j.complaint === "refund") return refuse("Order sudah di-refund, slot tidak bisa dihapus.");
   if (j.queue_status !== "running") return refuse(`Order ${j.queue_status}, slot tidak bisa dihapus.`);
   // Cek ulang atomik (kunci baris order) — menutup race dengan selesai / split / refund.
   const { data: del, error: de } = await sb().rpc("jsky_proof_delete", { p_id: id, p_worker: w.id, p_since: skyDayStart(nowDate(), st.resetHour).toISOString(), p_at: nowIso() });
   if (de || !del?.ok) {
-    const msg = { not_found: "Foto sudah dihapus.", not_owner: "Bukan milikmu.", not_holder: "Order ini sudah tidak kamu pegang, slot tidak bisa dihapus.", not_running: del?.status === "done" ? "Order sudah Completed, slot tidak bisa dihapus." : "Order tidak sedang berjalan, slot tidak bisa dihapus.", refunded: "Order sudah di-refund, slot tidak bisa dihapus.", too_late: `Sudah lewat reset (${String(st.resetHour).padStart(2, "0")}:00 WIB), tidak bisa hapus.` }[del?.code];
+    const msg = { not_found: "Foto sudah dihapus.", not_owner: "Bukan milikmu.", not_holder: "Order ini sudah tidak kamu pegang, slot tidak bisa dihapus.", not_running: del?.status === "done" ? "Order sudah selesai, slot tidak bisa dihapus." : "Order tidak sedang berjalan, slot tidak bisa dihapus.", refunded: "Order sudah di-refund, slot tidak bisa dihapus.", too_late: `Sudah lewat reset (${String(st.resetHour).padStart(2, "0")}:00 WIB), tidak bisa hapus.` }[del?.code];
     return refuse(msg || "Gagal menghapus, muat ulang.", ["not_owner", "not_holder"].includes(del?.code) ? 403 : 409);
   }
   if (pr.storage_path) await side(bucket().remove([pr.storage_path]), "hapus file foto");
@@ -559,7 +577,7 @@ async function markDone(w, p, actor, source = "jsky_worker") {
   if (lock) return refuse(lock, 403);
   const { j, error } = await ownJ(w, p.order_id);
   if (error) return error;
-  if (j.queue_status === "done") return ok("Completed!", { already: true });
+  if (j.queue_status === "done") return ok("Order selesai!", { already: true });
   if (j.queue_status !== "running") return refuse(`Status ${j.queue_status} — tidak bisa diselesaikan.`);
   const prog = L.slotProgress(await slotsFor(j));
   if (prog.required > 0 && prog.done < prog.required) return refuse(`Belum bisa selesai — baru ${prog.done}/${prog.required} slot di-upload (termasuk bonus service). Upload semua slot dulu ya.`);
@@ -567,7 +585,7 @@ async function markDone(w, p, actor, source = "jsky_worker") {
   if (e2 || !fin?.ok) return refuse("Status berubah, muat ulang.");
   await audit(actor, source, "jsky_order_done", j.order_id, { queue_status: "running" }, { queue_status: "done" });
   side(runRouter({ label: "router" }), "router setelah selesai");
-  return ok("Completed!");
+  return ok("Order selesai!");
 }
 // addWorkerNote lama: worker efektif, order Running/Pending. Catatan tampil di halaman pembeli.
 async function setNote(w, p, actor) {
@@ -575,36 +593,37 @@ async function setNote(w, p, actor) {
   if (lock) return refuse(lock, 403);
   const { j, error } = await ownJ(w, p.order_id);
   if (error) return error;
-  if (!["running", "waiting"].includes(j.queue_status)) return refuse(`Order sudah ${j.queue_status}, tidak bisa tambah note.`);
-  const note = String(p.note ?? "").trim().slice(0, 200) || null;
+  if (!["running", "waiting"].includes(j.queue_status)) return refuse(`Order sudah ${j.queue_status}, catatan tidak bisa diubah lagi.`);
+  const note = String(p.note ?? "").trim().slice(0, 300) || null;
   const { data: u } = await sb().from("jsky_orders").update({ worker_note: note }).eq("order_id", j.order_id).in("queue_status", ["running", "waiting"]).select("order_id").maybeSingle();
   if (!u) return refuse("Gagal menyimpan, coba lagi.");
   await audit(actor, "jsky_worker", "jsky_worker_note", j.order_id, { worker_note: j.worker_note }, { worker_note: note });
-  return ok("Note sent!");
+  return ok("Catatan tersimpan");
 }
 // setWorkerStatus lama: Running / Holiday saja.
 async function setWorkStatus(w, p, actor, source = "jsky_worker") {
   const s = String(p.status || "").toLowerCase();
-  if (!["running", "holiday"].includes(s)) return refuse("Status tidak valid. Pilih Running atau Holiday.", 400);
-  if (w.work_status === s) return ok(`${w.name}: ${s}`, { unchanged: true });
+  if (!["running", "holiday"].includes(s)) return refuse("Status tidak valid. Pilih Running atau Libur.", 400);
+  if (w.work_status === s) return ok(`${w.name}: status ${s === "running" ? "Running" : "Libur"}`, { unchanged: true });
   const { error } = await sb().from("jsky_workers").update({ work_status: s }).eq("id", w.id);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 120)}`);
   await audit(actor, source, "jsky_work_status", null, { worker: w.name, work_status: w.work_status }, { worker: w.name, work_status: s });
   if (s === "running") side(runRouter({ label: "router" }), "router setelah running");
-  return ok(`${w.name}: ${s}`);
+  return ok(`${w.name}: status ${s === "running" ? "Running" : "Libur"}`);
 }
 // setJokiProductStatus lama: buka/tutup Candle Run / Other Service / In Rush.
+const CAT_ID = { cr: "Candle Run", other: "Other", inrush: "In Rush" };
 async function setCategoryOpen(w, p, actor, source = "jsky_worker") {
   const cat = String(p.category || "").toLowerCase();
-  if (!L.CATEGORIES.includes(cat)) return refuse("Invalid.", 400);
+  if (!L.CATEGORIES.includes(cat)) return refuse("Kategori tidak valid.", 400);
   const val = p.open === true || String(p.open) === "true" || String(p.status || "").toLowerCase() === "open";
   const col = L.OPEN_COL[cat];
-  if (!!w[col] === val) return ok(`${w.name} ${cat}: ${val ? "Open" : "Closed"}`, { unchanged: true });
+  if (!!w[col] === val) return ok(`${w.name} ${CAT_ID[cat] || cat}: ${val ? "buka" : "tutup"}`, { unchanged: true });
   const { error } = await sb().from("jsky_workers").update({ [col]: val }).eq("id", w.id);
   if (error) return refuse(`Gagal: ${String(error.message).slice(0, 120)}`);
   await audit(actor, source, "jsky_category_open", null, { worker: w.name, [col]: !!w[col] }, { worker: w.name, [col]: val });
   if (val) side(runRouter({ label: "router" }), "router setelah buka kategori");
-  return ok(`${w.name} ${cat}: ${val ? "Open" : "Closed"}`);
+  return ok(`${w.name} ${CAT_ID[cat] || cat}: ${val ? "buka" : "tutup"}`);
 }
 
 // ── Kredensial ("Lihat password") ──
@@ -635,16 +654,27 @@ async function workerReveal(w, p, actor) {
 }
 
 // ── Riwayat / upah / rating worker ──
+// Paginasi offset/limit ("Muat lagi") + cari nama/kode/ID lama/layanan (q).
 async function workerHistory(w, p) {
-  const limit = Math.min(Math.max(Number(p.limit) || 100, 1), 100);
+  const limit = Math.min(Math.max(Number(p.limit) || 50, 1), 100);
+  const offset = Math.max(0, Math.floor(Number(p.offset) || 0));
+  const needle = String(p.q ?? "").trim().toLowerCase().slice(0, 80);
   const rows = (await heldOrders(w.id, ["done"], { splitOrigin: true })).sort((a, b) => String(b.completed_at || "").localeCompare(String(a.completed_at || "")));
-  const page = rows.slice(0, limit);
-  const meta = await orderMeta(page.map((j) => j.order_id));
+  let list = rows;
+  let meta = {};
+  if (needle) {
+    meta = await orderMeta(rows.map((j) => j.order_id));
+    list = rows.filter((j) => [meta[j.order_id]?.order_code, j.legacy_record_id, j.customer_name, j.product_label].some((x) => String(x || "").toLowerCase().includes(needle)));
+  }
+  const page = list.slice(offset, offset + limit);
+  if (!needle) meta = await orderMeta(page.map((j) => j.order_id));
+  const prev = await prevCodes(page);
   const pay = await payrollModel();
   const paidMonths = new Set(L.payrollMonthly(w.name, pay).filter((m) => m.isPaid).map((m) => m.monthKey));
   return ok("history", {
-    total: rows.length,
-    rows: page.map((j) => ({ order_id: j.order_id, order_code: meta[j.order_id]?.order_code || null, legacy_record_id: j.legacy_record_id || null, customer_name: j.customer_name, product_label: j.product_label, promo_gifts: j.promo_gifts || [], inrush: !!j.inrush, rating: j.rating ?? null, feedback: j.feedback || null, created_at: j.created_at, completed_at: j.completed_at, payroll_month: L.monthKeyWib(j.created_at), payroll_paid: paidMonths.has(L.monthKeyWib(j.created_at)), split_out: !!j.split_worker_id && j.split_worker_id !== w.id && j.worker_id === w.id, split_in: j.split_worker_id === w.id })),
+    total: list.length,
+    next_offset: offset + page.length < list.length ? offset + page.length : null,
+    rows: page.map((j) => ({ order_id: j.order_id, order_code: meta[j.order_id]?.order_code || null, legacy_record_id: j.legacy_record_id || null, customer_name: j.customer_name, product_label: j.product_label, promo_gifts: j.promo_gifts || [], inrush: !!j.inrush, rating: j.rating ?? null, feedback: j.feedback || null, created_at: j.created_at, completed_at: j.completed_at, payroll_month: L.monthKeyWib(j.created_at), payroll_paid: paidMonths.has(L.monthKeyWib(j.created_at)), split_out: !!j.split_worker_id && j.split_worker_id !== w.id && j.worker_id === w.id, split_in: j.split_worker_id === w.id, is_reorder: !!j.reorder_of, reorder_code: j.reorder_of ? prev[j.reorder_of] || null : null })),
   });
 }
 async function workerRatings(w) {
@@ -955,7 +985,7 @@ async function editOrder(p, actor) {
   const patch = {};
   if (p.customer_name !== undefined) patch.customer_name = String(p.customer_name || "").trim().slice(0, 100) || null;
   if (p.customer_note !== undefined) patch.customer_note = redactText(String(p.customer_note || "").slice(0, 200))[0] || null;
-  if (p.worker_note !== undefined) patch.worker_note = String(p.worker_note || "").slice(0, 200) || null;
+  if (p.worker_note !== undefined) patch.worker_note = String(p.worker_note || "").slice(0, 300) || null;
   if (p.schedule !== undefined) {
     const s = String(p.schedule).toLowerCase();
     if (!["before", "after"].includes(s)) return refuse("Jadwal harus before/after.", 400);
@@ -1616,7 +1646,7 @@ async function adminProofDelete(p, actor) {
   if (p.order_id && pr.order_id !== p.order_id) return refuse("Foto bukan milik order ini", 400);
   const j = await loadJ(pr.order_id);
   if (!j) return refuse("Order tidak ditemukan", 404);
-  if (j.queue_status !== "running") return refuse(`Order ${j.queue_status === "done" ? "sudah Completed" : j.queue_status} — foto hanya bisa dihapus selama order berjalan.`);
+  if (j.queue_status !== "running") return refuse(`Order ${j.queue_status === "done" ? "sudah selesai" : j.queue_status} — foto hanya bisa dihapus selama order berjalan.`);
   if (j.complaint === "refund") return refuse("Order sudah di-refund, foto tidak bisa dihapus.");
   const { data: del } = await sb().from("jsky_proofs").update({ deleted_at: nowIso() }).eq("id", id).is("deleted_at", null).select("id").maybeSingle();
   if (!del) return refuse("Foto sudah dihapus admin/worker lain — muat ulang.");
