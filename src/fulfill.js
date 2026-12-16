@@ -253,7 +253,11 @@ async function fulfillUniPlay(order) {
     order.custom_data?.server_id || order.custom_data?.serverId || order.custom_data?.zone_id || ""
   );
 
-  if (!userId) {
+  // Produk voucher (kode redeem: Roblox gift card, Steam Wallet, Google Play, dll) tidak
+  // punya User ID — halaman game-nya memang tanpa kolom akun. UniPlay menerima user_id
+  // kosong untuk kategori voucher; kalau ditolak, inquiry gagal SEBELUM saldo terpotong.
+  const isVoucherGame = String(order.game_slug || "").startsWith("voucher-");
+  if (!userId && !isVoucherGame) {
     await markFailed(order.id, "custom_data.user_id missing");
     return { success: false, message: "user_id missing in custom_data" };
   }
