@@ -190,6 +190,15 @@ async function finishOrder(orderId, actor, source) {
   if (o) await audit(actor, source, "heart_order_done", orderId, null, { status: "done" });
   side(runRouter({ label: "router" }), "router setelah selesai"); // lama: orderRouter dijalankan ulang
 }
+// Order heart sudah "done" tapi order web masih paid/fulfilling (VPS mati di antara RPC kiriman
+// dan finishOrder) → selesaikan sekarang. Idempoten: order yang sudah done tidak disentuh.
+async function ensureFinished(h, actor, source) {
+  if (h?.queue_status !== "done") return false;
+  const { data: o } = await supabase.from("orders").select("status").eq("id", h.order_id).maybeSingle();
+  if (!o || !["paid", "fulfilling"].includes(o.status)) return false;
+  await finishOrder(h.order_id, actor, source);
+  return true;
+}
 
 // ═══ ROUTER (orderRouter + findWorker) ═════════════════════
 async function notifyAssigned(worker, order, heart, kind, qtyOverride = null) {
@@ -439,9 +448,15 @@ async function recordDelivery({ h, worker, amount, actor, source, requireBefore 
   if (error) return { ok: false, message: `Gagal mencatat: ${String(error.message).slice(0, 160)}` };
   if (data?.code === "duplicate") {
     // Permintaan yang sama sudah tercatat (klik ulang / 2 tab / ulang setelah timeout).
-    return { ok: true, duplicate: true, amount: Number(data.amount) || 0, sent: data.sent, qty: data.qty, done: !!data.done, rate, late };
+    // Kiriman pertama mungkin terputus sebelum finishOrder → pastikan order web ikut selesai.
+    const done = !!data.done || (Number(data.qty) > 0 && Number(data.sent) >= Number(data.qty));
+    if (done) await ensureFinished({ order_id: h.order_id, queue_status: "done" }, actor, source);
+    return { ok: true, duplicate: true, amount: Number(data.amount) || 0, sent: data.sent, qty: data.qty, done, rate, late };
   }
-  if (!data?.ok) return { ok: false, code: data?.code, message: deliveryRefusal(data) };
+  if (!data?.ok) {
+    if (data?.code === "bad_status" && data.queue_status === "done") await ensureFinished({ order_id: h.order_id, queue_status: "done" }, actor, source);
+    return { ok: false, code: data?.code, message: deliveryRefusal(data) };
+  }
   await audit(actor, source, "heart_delivery", h.order_id, { sent: h.sent }, { sent: data.sent, amount: data.amount, rate, late });
   if (data.done) await finishOrder(h.order_id, actor, source);
   return { ok: true, ...data, rate, late };
@@ -478,6 +493,7 @@ async function sendHearts(worker, p, actor, source, { testingFilter = true } = {
   if (!h) return refuse("Order tidak ditemukan", 404);
   if (h.product_type !== "instant" && h.product_type !== "special") return refuse("Hanya Instant/Special", 400);
   if (h.worker_id !== worker.id) return refuse("Bukan order milikmu.", 403);
+  await ensureFinished(h, actor, source); // ulang setelah VPS terputus: order web ikut diselesaikan
   const st = await getSettings();
   if (testingFilter && !passesTestingFilter(st, h)) return refuse("Mode testing: hanya order test.");
   const amount = Math.floor(Number(p.amount));
@@ -508,6 +524,7 @@ async function sendToday(worker, p, actor, source, { testingFilter = true } = {}
   if (!h) return refuse("Order tidak ditemukan", 404);
   if (h.product_type !== "reguler" && h.product_type !== "event") return refuse("Hanya Reguler/Event", 400);
   if (h.worker_id !== worker.id) return refuse("Bukan order milikmu.", 403);
+  await ensureFinished(h, actor, source);
   if (!h.bot_added) return refuse("Bot belum di-add.");
   if (h.queue_status === "paused") return refuse("Order di-pause.");
   if (testingFilter && !passesTestingFilter(st, h)) return refuse("Mode testing: hanya order test.");
@@ -603,6 +620,9 @@ async function togglePause(worker, p, actor, source) {
   const from = h.queue_status;
   const to = from === "paused" ? "running" : from === "running" ? "paused" : null;
   if (!to) return refuse(`Status ${from} — tidak bisa di-pause.`);
+  // Panel mengirim arah yang dimaksud (to = "running" | "paused"): layar basi / dua tab tidak
+  // membalik arah (mau melanjutkan malah mem-pause). Panel lama tidak mengirim → perilaku lama.
+  if ((p.to === "running" || p.to === "paused") && p.to !== to) return refuse(to === "paused" ? "Order ini sudah berjalan — muat ulang." : "Order ini sudah dijeda — muat ulang.");
   const { data: u } = await supabase.from("heart_orders").update({ queue_status: to }).eq("order_id", h.order_id).eq("queue_status", from).select("order_id").maybeSingle();
   if (!u) return refuse("Status berubah, coba lagi.");
   await audit(actor, source, "heart_pause_toggle", h.order_id, { queue_status: from }, { queue_status: to });
@@ -616,11 +636,21 @@ async function setWorkStatus(worker, p, actor, source) {
   if (!["running", "banwave", "update", "holiday"].includes(status)) return refuse("Status tidak valid.", 400);
   const note = p.note ? String(p.note).slice(0, 200) : null;
   const prev = worker.work_status;
-  await supabase.from("heart_workers").update({ work_status: status, work_note: note }).eq("id", worker.id);
-  await supabase.from("heart_worker_status_log").insert({ worker_id: worker.id, status, note, created_by: isUuid(actor?.user_id) ? actor.user_id : null });
+  const prevNote = worker.work_note ?? null;
+  const { error: upErr } = await supabase.from("heart_workers").update({ work_status: status, work_note: note }).eq("id", worker.id);
+  if (upErr) return refuse(`Status gagal disimpan: ${String(upErr.message).slice(0, 160)}`);
+  const { error: logErr } = await supabase.from("heart_worker_status_log").insert({ worker_id: worker.id, status, note, created_by: isUuid(actor?.user_id) ? actor.user_id : null });
+  if (logErr) {
+    // Log status dipakai hitungan telat (pausedDays) → tanpa log, status dikembalikan.
+    const { error: backErr } = await supabase.from("heart_workers").update({ work_status: prev, work_note: prevNote }).eq("id", worker.id);
+    if (backErr) console.warn("[heart] set_status: gagal mengembalikan status:", backErr.message);
+    return refuse(`Status gagal disimpan (log): ${String(logErr.message).slice(0, 160)} — coba lagi.`);
+  }
   let paused = [];
-  if (status === "banwave") {
-    const { data } = await supabase
+  // Pause + kabar owner HANYA saat masuk banwave; mengubah catatan ketika sudah banwave tidak
+  // mem-pause ulang order yang sudah dilanjutkan worker dan tidak mengirim notif lagi.
+  if (L.entersBanwave(prev, status)) {
+    const { data, error: pauseErr } = await supabase
       .from("heart_orders")
       .update({ queue_status: "paused" })
       .eq("worker_id", worker.id)
@@ -628,14 +658,24 @@ async function setWorkStatus(worker, p, actor, source) {
       .eq("queue_status", "running")
       .eq("bot_added", true)
       .select("order_id, customer_name, contact, qty, sent, bot_number");
+    if (pauseErr) console.warn("[heart] set_status: pause banwave gagal:", pauseErr.message);
     paused = data || [];
     if (paused.length) {
       const lines = paused.map((o) => `• ${esc(o.customer_name || "-")} (${esc(o.contact || "-")}) sisa ${o.qty - o.sent}, bot ${esc(o.bot_number || "-")}`);
       await side(notifyHeartOwner(`🚨 <b>Banwave ${esc(worker.name)}</b> — ${paused.length} order reguler di-pause\n${lines.join("\n")}`), "notif banwave");
     }
   }
+  // Order yang dijeda TIDAK dilanjutkan otomatis: saat kembali Running worker diberi tahu jumlahnya.
+  let stillPaused = 0;
+  if (status === "running" && prev !== "running") {
+    const { count } = await supabase.from("heart_orders").select("order_id", { count: "exact", head: true }).eq("worker_id", worker.id).eq("queue_status", "paused");
+    stillPaused = Number(count) || 0;
+  }
   await audit(actor, source, "heart_work_status", null, { worker: worker.name, status: prev }, { worker: worker.name, status, note, auto_paused: paused.length });
-  return ok(`${worker.name}: status ${WORK_STATUS_ID[status] || status}${paused.length ? ` (${paused.length} order otomatis di-pause)` : ""}`);
+  return ok(
+    `${worker.name}: status ${WORK_STATUS_ID[status] || status}${paused.length ? ` (${paused.length} order otomatis di-pause)` : ""}${stillPaused ? ` — ${stillPaused} order masih dijeda${source === "heart_worker" ? ", lanjutkan di tab Order" : " (dilanjutkan worker sendiri)"}` : ""}`,
+    { auto_paused: paused.length, still_paused: stillPaused },
+  );
 }
 
 // Worker hanya boleh mengoreksi kirimannya sendiri yang ≤ 7 hari, pada order yang masih
@@ -884,7 +924,7 @@ async function workerPayrollDetail(worker, p) {
     const r = (byOrder[k] ||= { order_id: k, order_code: meta[k]?.order_code || String(k).slice(0, 8).toUpperCase(), legacy_record_id: hs[k]?.legacy_record_id || null, customer_name: hs[k]?.customer_name || null, product_type: d.product_type, hearts: 0, wage_idr: 0, late: 0, count: 0 });
     r.hearts += Number(d.amount) || 0;
     r.wage_idr += Number(d.wage_eff) || 0;
-    if (d.late) r.late += 1;
+    if (L.isLateDelivery(d)) r.late += 1;
     r.count += 1;
   }
   const { data: adj } = await supabase.from("heart_payroll_adjustments").select("kind, amount_idr, note, created_at").eq("worker_id", worker.id).eq("month", `${month}-01`).order("created_at");
@@ -1096,10 +1136,10 @@ async function payrollDeliveryRows(workerId, orderIds = null) {
   if (orderIds) {
     for (let i = 0; i < orderIds.length; i += 200) {
       const chunk = orderIds.slice(i, i + 200);
-      dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).in("order_id", chunk).order("delivered_at"))));
+      dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).in("order_id", chunk).order("delivered_at").order("id"))));
     }
   } else {
-    dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).order("delivered_at"))));
+    dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).order("delivered_at").order("id"))));
   }
   const ids = [...new Set(dels.map((d) => d.order_id))];
   const meta = {};

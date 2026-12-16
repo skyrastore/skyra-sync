@@ -195,6 +195,12 @@ export function applyPayrollRules(deliveries) {
   return out;
 }
 
+// Telat dihitung per KIRIMAN: baris koreksi (status 'adjust') menyalin kolom late dari
+// kiriman yang dikoreksi (RPC heart_adjust_delivery) → tidak dihitung lagi. Rupiah tidak berubah.
+export function isLateDelivery(d) {
+  return !!d?.late && d.status !== "adjust";
+}
+
 export function payrollMonthly(deliveries, adjustments = []) {
   const months = {};
   const m = (k) =>
@@ -206,7 +212,7 @@ export function payrollMonthly(deliveries, adjustments = []) {
     const row = m(k);
     row[d.product_type] = (row[d.product_type] || 0) + wage;
     row.delivery += wage;
-    if (d.late) row.late_count += 1;
+    if (isLateDelivery(d)) row.late_count += 1;
   }
   for (const a of adjustments) {
     const k = String(a.month).slice(0, 7);
@@ -576,6 +582,16 @@ export function workerTask(h, now = new Date(), resetHourWib = 15) {
   if (!canSendToday(h.last_delivery_at, now, resetHourWib)) return null;
   const amount = Math.min(Number(h.daily_limit) || 0, left);
   return amount > 0 ? { kind: "send_today", amount } : null;
+}
+// Order dijeda milik worker (banner "Order dijeda" di panel): tidak pernah jadi tugas dan
+// TIDAK dilanjutkan otomatis saat status kerja kembali Running — worker melanjutkan sendiri.
+export function pausedOrders(rows) {
+  return (rows || []).filter((h) => h.queue_status === "paused");
+}
+// Banwave mem-pause order Reguler hanya saat MASUK banwave (bukan saat mengubah catatan
+// status ketika sudah banwave).
+export function entersBanwave(prev, next) {
+  return next === "banwave" && prev !== "banwave";
 }
 // Info split untuk worker (tanpa nama worker lain): order ini lanjutan split + sisa saat split.
 export function workerSplitInfo(h) {
