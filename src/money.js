@@ -97,6 +97,62 @@ export function collectedPerUnitIdr(order) {
   return Math.floor(Math.max(0, total - unique - fee) / qty);
 }
 
+// ═══════════════════════════════════════════════════════════
+// Refund per metode bayar (keputusan owner 17/12/2026) — satu sumber untuk
+// panel (order-actions), bot Telegram, Heart dan Joki. DB: refund_order
+// (migrasi web 2026121710_paypal_refund.sql) memegang aturan yang sama.
+//   • PayPal (order web) → BISA refund. Yang kembali = harga dasar order; fee
+//     PayPal yang dibayar pembeli (5% + $0,30) tidak kembali; tanpa potongan.
+//       manual = owner kirim balik lewat PayPal: payment_meta.usd_base (USD)
+//       wallet = saldo Skyra Wallet + total_idr (rupiah, setelah diskon)
+//   • Wise / legacy_wise → tidak bisa refund.
+//   • legacy_paypal (hasil migrasi, tanpa catatan USD dasar) → tidak lewat sistem.
+// ═══════════════════════════════════════════════════════════
+export const isPaypalRefund = (order) => method(order) === "paypal";
+
+export const WISE_REFUND_MSG = "Order Wise tidak bisa di-refund";
+export const LEGACY_PAYPAL_REFUND_MSG = "Order PayPal lama (hasil migrasi) tidak bisa di-refund lewat sistem — kembalikan dana manual di luar sistem (langsung di PayPal)";
+export const PAYPAL_NO_USD_MSG = "Nominal USD order PayPal ini tidak tercatat — cek nominalnya manual di PayPal. Refund manual lewat sistem tidak bisa (refund ke saldo tetap bisa bila pembeli punya akun)";
+export const PAYPAL_USD_ODD_MSG = "Nominal USD order PayPal ini tidak wajar (harga dasar lebih besar dari yang dibayar pembeli) — cek nominalnya manual di PayPal";
+
+/** Alasan (admin, Indonesia) metode bayar ini tidak bisa di-refund lewat sistem; null = boleh. */
+export function refundMethodBlock(order) {
+  const m = method(order);
+  if (m === "wise" || m === "legacy_wise") return WISE_REFUND_MSG;
+  if (m === "legacy_paypal") return LEGACY_PAYPAL_REFUND_MSG;
+  return null;
+}
+
+// Angka tersimpan saja (number / teks angka) — sama dengan regex di refund_order.
+const storedUsd = (v) => {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  return typeof v === "string" && /^[0-9]+(\.[0-9]+)?$/.test(v) ? Number(v) : null;
+};
+
+/**
+ * USD yang dikirim balik untuk refund MANUAL order PayPal = payment_meta.usd_base
+ * (tidak pernah dihitung ulang). { usd, error }: usd null + alasan bila tidak tercatat
+ * atau lebih besar dari yang dibayar pembeli (usd_total).
+ */
+export function paypalRefundUsd(order) {
+  const meta = order?.payment_meta || {};
+  const base = storedUsd(meta.usd_base);
+  const total = storedUsd(meta.usd_total);
+  if (base == null || base <= 0) return { usd: null, error: PAYPAL_NO_USD_MSG };
+  if (total == null || base > total) return { usd: null, error: PAYPAL_USD_ODD_MSG };
+  return { usd: Math.round(base * 100) / 100, error: null };
+}
+
+/** Alasan refund dengan MODE ini ditolak karena metode bayar (cek sebelum antrean dibatalkan); null = boleh. */
+export function refundModeBlock(order, mode) {
+  const why = refundMethodBlock(order);
+  if (why) return why;
+  if (isPaypalRefund(order) && mode === "manual") return paypalRefundUsd(order).error;
+  return null;
+}
+
+export const fmtUsd = (n) => `$${Number(n || 0).toFixed(2)}`;
+
 // ── settings PayPal (cache 10 menit) ─────────────────────────
 let cache = null;
 let cacheAt = 0;
