@@ -15,6 +15,8 @@
 //     qris_gopay berstatus pending_payment. Order expired (≤ 24 jam) yang
 //     nominalnya cocok TIDAK dikonfirmasi otomatis (audit 16/12): owner dapat
 //     alert berisi kode order untuk konfirmasi manual dari panel admin.
+//     Sama untuk order yang DIBATALKAN PEMBELI saat belum dibayar (≤ 24 jam, H2 17/12):
+//     tidak dikonfirmasi otomatis, alert menyebut kode ordernya.
 //     Selain itu tidak ada yang dikonfirmasi; owner dapat alert untuk cek manual.
 //   - Konfirmasi lewat ORDER_ACTIONS.confirm_paid (logika sama dengan panel
 //     dan bot): guard status, voucher, audit log, notifyPaid, push Sheet.
@@ -26,6 +28,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import crypto from "node:crypto";
+import { buyerCancelledUnpaid } from "./buyer-cancelled.js";
 
 const MAX_BODY_BYTES = 4096;
 const RATE_LIMIT_PER_MIN = 30;
@@ -205,6 +208,32 @@ export function makeGopayNotifyHandler(deps) {
     });
   }
 
+  // Order qris_gopay yang dibatalkan PEMBELI saat belum dibayar (≤ jendela yang sama dengan
+  // order expired) dan total QRIS-nya sama persis dengan uang masuk. Batal oleh admin,
+  // order yang pernah dibayar / di-refund tidak pernah masuk (buyer-cancelled.js).
+  // Gagal baca → [] (alert "tidak cocok" seperti biasa).
+  async function buyerCancelledMatches(amount, since) {
+    try {
+      const { data, error } = await supabase
+        .from("orders")
+        .select("id, order_code, status, total_idr, paid_at, refunded_at, created_at")
+        .eq("payment_method", "qris_gopay")
+        .eq("total_idr", amount)
+        .eq("status", "cancelled")
+        .gte("created_at", since)
+        .limit(5);
+      if (error || !data) return [];
+      const out = [];
+      for (const o of data) {
+        if (Number(o.total_idr) === amount && (await buyerCancelledUnpaid(o, supabase))) out.push(o);
+      }
+      return out;
+    } catch (e) {
+      console.warn("[gopay] cek order batal-oleh-pembeli gagal:", e?.message || e);
+      return [];
+    }
+  }
+
   // Catat SETIAP notif yang terbaca ke gopay_mutations (best-effort; gagal catat
   // tidak boleh menghentikan konfirmasi). Panel: Lainnya › Mutasi GoPay.
   async function logMutation(n, amount, result, extra = {}) {
@@ -353,6 +382,17 @@ export function makeGopayNotifyHandler(deps) {
           console.log(`[gopay] ${amount} already confirmed (${done[0].order_code}), notif ignored`);
           await logMutation(n, amount, "already", { order_code: done[0].order_code });
           return respond(res, 200, { ok: true, matched: false, already: done[0].order_code });
+        }
+        // H2: pembeli membatalkan order (belum dibayar) lalu tetap membayar QR yang tersimpan.
+        // JANGAN konfirmasi otomatis; sebut ordernya supaya owner bisa konfirmasi manual
+        // (confirm_paid menerima order ini) atau refund.
+        const cancelledByBuyer = await buyerCancelledMatches(amount, since);
+        if (cancelledByBuyer.length) {
+          const codes = cancelledByBuyer.map((o) => `<code>${esc(o.order_code)}</code>`).join(", ");
+          console.log(`[gopay] ${amount} cocok dengan order batal-oleh-pembeli (${cancelledByBuyer.map((o) => o.order_code).join(", ")}), tidak dikonfirmasi otomatis`);
+          await logMutation(n, amount, "unmatched", { candidates: cancelledByBuyer.map((o) => ({ order_code: o.order_code, total_idr: Number(o.total_idr), status: o.status })) });
+          await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — nominalnya cocok dengan order ${codes} yang sudah DIBATALKAN pembeli, jadi tidak dikonfirmasi otomatis. Cek lalu konfirmasi manual dari panel admin (Lainnya › Mutasi GoPay) atau refund.`);
+          return respond(res, 200, { ok: true, matched: false, candidates: cancelledByBuyer.length, cancelled: cancelledByBuyer.map((o) => o.order_code) });
         }
         // Alert HANYA bila kemungkinan pembeli web salah nominal: ada order
         // qris_gopay aktif dengan base_total ≤ nominal < base_total + 1000.
