@@ -33,6 +33,7 @@ import { makeGopayNotifyHandler } from "./gopay-notify.js";
 import { ORDER_ACTIONS } from "./order-actions.js";
 import { ipaymuTransition } from "./ipaymu-transition.js";
 import { reclaimVoucherOnRevive } from "./voucher-claims.js";
+import { handleMirrorRequest } from "./image-mirror.js";
 
 const PORT = Number(process.env.HTTP_PORT || 3001);
 const BRIDGE_SECRET = process.env.GATEWAY_BRIDGE_SECRET || "";
@@ -556,6 +557,10 @@ async function handleRequest(req, res) {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     if (req.method === "GET" && url.pathname === "/health") {
       return respond(res, 200, { ok: true, service: "skyra-sync-http" });
+    }
+    // Cermin gambar game: publik, hanya-baca, tanpa HMAC. Validasi nama file ada di handler.
+    if (url.pathname.startsWith("/img/")) {
+      return handleMirrorRequest(req, res, { respond });
     }
     if (req.method === "POST" && url.pathname === "/ipaymu/create") {
       return handleIpaymuCreate(req, res);

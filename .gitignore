@@ -10,3 +10,6 @@ backups/
 heart-snapshot*/
 *.heart-report.json
 node_modules
+
+# Cermin gambar game (hasil unduhan, jangan di-commit)
+data/
