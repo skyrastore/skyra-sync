@@ -96,3 +96,24 @@ test("konfirmasi gagal → klaim mutasi dilepas lagi", async () => {
   assert.equal(r.ok, false);
   assert.equal(db.tables.gopay_mutations[0].resolved_at, null);
 });
+
+// H2 17/12: order yang dibatalkan PEMBELI saat belum dibayar boleh dicocokkan (confirm_paid menerimanya).
+test("Mutasi GoPay › cocokkan: order batal-oleh-pembeli diterima, batal oleh admin ditolak", async () => {
+  const mk = (audits) => makeDb({
+    gopay_mutations: [{ id: 7, amount_idr: 50123, result: "unmatched", resolved_at: null }],
+    orders: [{ id: "h1", order_code: "SKY-H1", status: "cancelled", total_idr: 50123, payment_method: "qris_gopay", paid_at: null, refunded_at: null }],
+    admin_audit_log: audits,
+  });
+  const calls = [];
+  const run = async (action, id) => { calls.push([action, id]); return { ok: true }; };
+  const d1 = mk([{ source: "heart_buyer", action: "heart_buyer_cancel", order_id: "h1", before: { status: "pending_payment" }, after: { status: "cancelled" } }]);
+  const r1 = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-H1" }, actor, { supabase: d1, runOrderAction: run });
+  assert.equal(r1.ok, true, r1.message);
+  assert.deepEqual(calls, [["confirm_paid", "h1"]]);
+  assert.equal(d1.tables.gopay_mutations[0].resolved_order_code, "SKY-H1");
+  const d2 = mk([]);
+  const r2 = await handleOps("ops_gopay_resolve", { id: 7, order_code: "SKY-H1" }, actor, { supabase: d2, runOrderAction: run });
+  assert.equal(r2.ok, false);
+  assert.equal(calls.length, 1);
+  assert.equal(d2.tables.gopay_mutations[0].resolved_at, null);
+});

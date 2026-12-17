@@ -19,6 +19,8 @@ import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG, JOKI_PRODUCT_MSG, JOKI_SUPPLIER } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
+import { buyerCancelledUnpaid } from "./buyer-cancelled.js";
+import { reviveServiceQueue } from "./revive-service-queue.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
 import { isManualOrder, isLegacyManual, isLegacyNoRef, isLegacyWithRef } from "./manual-order.js";
@@ -158,6 +160,10 @@ async function confirmPaid(id, _extra, actor) {
   // Idempotent: a retried click (e.g. after a timeout) must not look like
   // a failure when the payment is already confirmed.
   if (["paid", "fulfilling", "done"].includes(cur.status)) return ok(`Sudah dibayar (status: ${cur.status})`, cur);
+  // H2 (17/12): order yang DIBATALKAN PEMBELI saat belum dibayar lalu tetap dibayar lewat
+  // QR yang tersimpan → boleh ditandai bayar seperti order expired. Batal oleh admin,
+  // order yang pernah dibayar / di-refund tetap ditolak (lihat buyer-cancelled.js).
+  const buyerCancelled = cur.status === "cancelled" && (await buyerCancelledUnpaid(cur, supabase));
   const paidAt = new Date().toISOString();
   // Sky-via-gift "sudah berteman dengan gifter": tanpa tunggu 72 jam, sama seperti
   // jalur saldo & iPaymu. Trigger DB orders_clamp_schedule_to_event menggeser
@@ -172,19 +178,25 @@ async function confirmPaid(id, _extra, actor) {
       ...(preselect ? { friend_added_at: cur.friend_added_at || paidAt, scheduled_send_at: paidAt } : {}),
     })
     .eq("id", id)
-    .in("status", ["pending_payment", "expired"])
+    // Status dibaca ulang di DB: baris 'cancelled' hanya lolos bila tadi terbukti batal
+    // oleh pembeli (update bersyarat, jadi klik ganda / dua admin tetap satu yang menang).
+    .in("status", buyerCancelled ? ["cancelled"] : ["pending_payment", "expired"])
     .select()
     .single();
   if (!order) {
     const fresh = await load(id);
     if (fresh && ["paid", "fulfilling", "done"].includes(fresh.status)) return ok(`Sudah dibayar (status: ${fresh.status})`, fresh);
-    return refuse(`Tidak bisa dikonfirmasi (status: ${fresh?.status || cur.status})`);
+    const st = fresh?.status || cur.status;
+    return refuse(`Tidak bisa dikonfirmasi (status: ${st})${st === "cancelled" ? ". Hanya order yang dibatalkan pembeli saat belum dibayar yang bisa ditandai bayar." : ""}`);
   }
+  // Antrean Heart/Joki yang ikut dibatalkan pembeli kembali "waiting" SEBELUM router
+  // dipanggil (baris yang sama, tanpa worker → sama dengan order yang baru dibayar).
+  if (buyerCancelled) await reviveServiceQueue(id, supabase);
   if (order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
     const { error } = await supabase.rpc("increment_voucher_usage", { p_code: order.voucher_code });
     if (error) console.error(`[admin:confirm_paid] increment_voucher_usage failed for ${order.voucher_code}:`, error.message);
   }
-  if (cur.status === "expired") sideEffect(id, "reclaimVoucher", () => reclaimVoucherOnRevive(order));
+  if (cur.status === "expired" || buyerCancelled) sideEffect(id, "reclaimVoucher", () => reclaimVoucherOnRevive(order));
   await audit(actor, "confirm_paid", id, snap(cur), snap(order));
   sideEffect(id, "notifyPaid", () => notifyPaid(order));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));

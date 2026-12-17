@@ -24,6 +24,7 @@ import { getSaldo } from "./uniplay.js";
 import { postBalanceUpdate } from "./nightly-balance.js";
 import { fetchOwnerReport, isOwner, addExpense } from "./owner-report.js";
 import { withRequestClaim, parseRequestId, outcomeUnknown } from "./request-claim.js";
+import { buyerCancelledUnpaid } from "./buyer-cancelled.js";
 
 // Produk/game Heart diatur dari menu Heart (pricelist & cutover), bukan dari toggle umum.
 export const HEART_GAME_SLUG = "heart-sky-service";
@@ -354,15 +355,18 @@ export async function handleOps(action, params, actor, deps = {}) {
       const force = p.force === true;
       let order = null;
       if (code) {
-        const { data: o } = await db.from("orders").select("id, order_code, status, total_idr, payment_method").eq("order_code", code).maybeSingle();
+        const { data: o } = await db.from("orders").select("id, order_code, status, total_idr, payment_method, paid_at, refunded_at").eq("order_code", code).maybeSingle();
         if (!o) return refuse(`Order ${code} tidak ditemukan`, 404);
-        if (!["pending_payment", "expired", "paid", "fulfilling", "done"].includes(o.status)) return refuse(`Order ${code} berstatus ${o.status}, tidak bisa dicocokkan`);
+        // 'cancelled' hanya diterima bila order itu dibatalkan PEMBELI saat belum dibayar
+        // (H2 17/12, buyer-cancelled.js); confirm_paid memeriksa hal yang sama lagi.
+        if (o.status === "cancelled" && !(await buyerCancelledUnpaid(o, db))) return refuse(`Order ${code} berstatus ${o.status}, tidak bisa dicocokkan`);
+        if (!["pending_payment", "expired", "cancelled", "paid", "fulfilling", "done"].includes(o.status)) return refuse(`Order ${code} berstatus ${o.status}, tidak bisa dicocokkan`);
         // Toleransi < Rp1.000 SENGAJA (jangan diketatkan jadi "harus sama persis"): total order
         // qris_gopay = harga + kode unik (0–999). Nominal yang sama persis sudah dikonfirmasi
         // otomatis oleh /gopay/notify, jadi yang sampai ke sini justru kasus "near": pembeli
         // membayar tanpa kode unik (base ≤ nominal < base + 1000, lihat nearMissOrders).
         // Selisih ≥ Rp1.000 = kemungkinan salah order → wajib centang "paksa".
-        if (["pending_payment", "expired"].includes(o.status) && !force) {
+        if (["pending_payment", "expired", "cancelled"].includes(o.status) && !force) {
           const diff = Math.abs(Number(m.amount_idr || 0) - Number(o.total_idr || 0));
           if (diff >= 1000) {
             return refuse(`Nominal mutasi Rp${Number(m.amount_idr || 0).toLocaleString("id-ID")} beda dengan total order Rp${Number(o.total_idr || 0).toLocaleString("id-ID")}. Centang "paksa" kalau memang benar.`, 409);
@@ -379,7 +383,7 @@ export async function handleOps(action, params, actor, deps = {}) {
         .select("id");
       if (error) return refuse(`Gagal menandai: ${error.message}`, 502);
       if (!claimed || claimed.length === 0) return refuse("Mutasi ini baru saja ditangani admin lain. Muat ulang daftar.", 409);
-      if (order && ["pending_payment", "expired"].includes(order.status)) {
+      if (order && ["pending_payment", "expired", "cancelled"].includes(order.status)) {
         // Lewat pintu yang sama dengan tombol "Konfirmasi bayar" (legacyGuard + extra string).
         const run = deps.runOrderAction || (await import("./order-actions.js")).runOrderAction;
         const r = await run("confirm_paid", order.id, "", { ...actor, source: "gopay_mutation" });
