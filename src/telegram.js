@@ -11,6 +11,7 @@ import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
+import { refundMethodBlock, refundModeBlock, isPaypalRefund, paypalRefundUsd, fmtUsd } from "./money.js";
 import { pushPaidOnce } from "./admin-push.js";
 import { recordAlert, isPriceGuardReason } from "./admin-alerts.js";
 import { invoiceLinkFor } from "./wa-invoice.js";
@@ -624,11 +625,12 @@ export async function notifyPaid(order) {
   }
 }
 
-// International payments (PayPal, Wise) are non-refundable by policy
-// and the refund_order RPC also rejects them. Suppress the REFUND
-// button + /refund entry point for those orders so admin can't tap
-// something that will error. Migrated Heart/Joki orders carry
-// legacy_paypal / legacy_wise (src/heart/migrate.js, src/joki/migrate.js).
+// International payment methods. Refund rule (owner 17/12/2026) lives in
+// src/money.js refundMethodBlock: PayPal (web orders) IS refundable — base
+// price back, PayPal fee not returned; Wise / legacy_wise / legacy_paypal
+// stay non-refundable (refund_order RPC rejects them too). Migrated
+// Heart/Joki orders carry legacy_paypal / legacy_wise
+// (src/heart/migrate.js, src/joki/migrate.js).
 const INTL_METHODS = new Set(["paypal", "wise", "legacy_paypal", "legacy_wise"]);
 export function isInternationalPayment(order) {
   const m = String(order?.payment_method || "").toLowerCase();
@@ -637,7 +639,7 @@ export function isInternationalPayment(order) {
 
 // Manual-confirm methods whose payment_method must survive confirm_paid
 // (instead of being rewritten to "manual"): PayPal/Wise (refund guards key
-// off it) and QRIS GoPay (sheet METODE + fee rule key off it).
+// off it — PayPal refundable at base price, Wise not) and QRIS GoPay (sheet METODE + fee rule key off it).
 export function keepsPaymentMethodOnConfirm(order) {
   const m = (order?.payment_method || "").toLowerCase();
   return m === "paypal" || m === "wise" || m === "qris_gopay";
@@ -655,6 +657,9 @@ export function refundBreakdown(order) {
   const total = Number(order?.total_idr || 0);
   let fee;
   if (order?.payment_method === "wallet") fee = 0;
+  // PayPal: harga dasar kembali utuh; fee PayPal yang dibayar pembeli tidak
+  // pernah masuk total_idr dan tidak dikembalikan (owner 17/12/2026).
+  else if (isPaypalRefund(order)) fee = 0;
   else if (order?.payment_method === "ipaymu" && /QRIS/i.test(order?.doku_channel || ""))
     fee = Math.ceil(total * (total > 100000 ? 0.007 : 0.005));
   // QRIS GoPay merchant: free up to Rp100k, 0.7% above (merchant-absorbed).
@@ -665,13 +670,43 @@ export function refundBreakdown(order) {
 }
 
 // Rows (0 or 1) of refund buttons for a final-status card. Returns an
-// empty array for intl orders so the keyboard caller can spread it
+// empty array for non-refundable methods (Wise, legacy intl) so the keyboard caller can spread it
 // without a dead row. refund_order RPC also rejects already-refunded
 // orders, so leaving the button on an edited message after a refund
 // is harmless — the second click errors cleanly.
 function refundRows(order) {
-  if (isInternationalPayment(order)) return [];
+  if (refundMethodBlock(order)) return [];
   return [[{ text: "💸 REFUND", callback_data: `refund_start:${order.id}` }]];
+}
+
+// Dialog "pilih mode" untuk order PayPal: tanpa potongan; manual = kirim balik
+// USD dasar lewat PayPal, wallet = saldo rupiah. USD tidak tercatat → tombol
+// Manual mati (cek nominal manual).
+function paypalRefundPick(order) {
+  const canWallet = !!order.user_id;
+  const { usd, error } = paypalRefundUsd(order);
+  const { net } = refundBreakdown(order);
+  const walletBtn = canWallet
+    ? { text: "👛 Ke Wallet", callback_data: `refund_confirm:${order.id}:wallet` }
+    : { text: "👛 Ke Wallet (guest ✗)", callback_data: `refund_noop:${order.id}:nouser` };
+  const manualBtn = usd != null
+    ? { text: `📤 PayPal ${fmtUsd(usd)}`, callback_data: `refund_confirm:${order.id}:manual` }
+    : { text: "📤 PayPal (USD ✗)", callback_data: `refund_noop:${order.id}:nousd` };
+  const keyboard = {
+    inline_keyboard: [
+      [walletBtn, manualBtn],
+      [{ text: "◀ Batal", callback_data: `refund_cancel:${order.id}` }],
+    ],
+  };
+  const text =
+    `💸 <b>PILIH MODE REFUND (PayPal)</b>\n\n${fmtOrder(order)}\n\n` +
+    `Yang dikembalikan = harga dasar order. Fee PayPal yang dibayar pembeli tidak dikembalikan, tanpa potongan lain.\n\n` +
+    `• <b>Wallet</b>: saldo Skyra Wallet user ditambah ${fmtIDR(net)} otomatis\n` +
+    (usd != null
+      ? `• <b>Manual</b>: kirim balik lewat PayPal: <b>${fmtUsd(usd)}</b>, bot tandai refunded`
+      : `• <b>Manual</b>: ✗ ${esc(error)}`) +
+    (canWallet ? "" : `\n\n<i>⚠️ Order guest (tanpa akun) — wallet mode nggak bisa.</i>`);
+  return { text, keyboard };
 }
 
 // cb is the Telegram callback (optional) — only present when this is
@@ -747,8 +782,16 @@ export async function notifyRefunded(order, refundResult, adminLabel) {
   const net = Number(refundResult.net_idr ?? fallback.net);
 
   const feeLine = `<i>Potongan fee: ${fmtIDR(fee)}</i>`;
+  // PayPal manual: yang dikirim balik = USD dasar (dari RPC; cadangan: payment_meta).
+  const paypalUsd = isPaypalRefund(order) && refundResult.mode === "manual"
+    ? Number(refundResult.refund_usd ?? order?.payment_meta?.refund_usd ?? paypalRefundUsd(order).usd ?? 0)
+    : null;
   const modeText =
-    refundResult.mode === "wallet"
+    paypalUsd != null
+      ? `📤 <b>Kirim balik lewat PayPal</b> ${fmtUsd(paypalUsd)} (admin kirim sendiri)\n<i>Fee PayPal tidak dikembalikan</i>`
+      : isPaypalRefund(order)
+      ? `👛 <b>Wallet credit</b> ${fmtIDR(net)} → saldo baru ${fmtIDR(refundResult.new_balance ?? 0)}\n<i>Tanpa potongan · fee PayPal tidak dikembalikan</i>`
+      : refundResult.mode === "wallet"
       ? `👛 <b>Wallet credit</b> ${fmtIDR(net)} → saldo baru ${fmtIDR(refundResult.new_balance ?? 0)}\n${feeLine}`
       : `📤 <b>Manual transfer</b> ${fmtIDR(net)} (admin kirim ke user via WA)\n${feeLine}`;
   const by = adminLabel ? `\n\n<i>By: ${esc(adminLabel)}</i>` : "";
@@ -963,9 +1006,10 @@ async function handleCallback(cb) {
     // Allow confirm from any non-terminal payment state (pending/expired)
     const { data: order } = await supabase
       .from("orders")
-      // Keep paypal/wise as-is: refund guards (isInternationalPayment,
-      // refund_order RPC) key off payment_method, so overwriting it with
-      // "manual" would re-enable REFUND on non-refundable intl orders.
+      // Keep paypal/wise as-is: refund guards (refundMethodBlock in
+      // money.js, refund_order RPC) key off payment_method, so overwriting
+      // it with "manual" would re-enable REFUND on non-refundable Wise
+      // orders and lose the PayPal base-price rule.
       .update({
         status: "paid",
         paid_at: new Date().toISOString(),
@@ -1450,8 +1494,9 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Order not found");
       return;
     }
-    if (isInternationalPayment(order)) {
-      await answerCallback(cb.id, "Order internasional (PayPal/Wise) tidak bisa di-refund");
+    const startBlock = refundMethodBlock(order);
+    if (startBlock) {
+      await answerCallback(cb.id, startBlock.slice(0, 190));
       return;
     }
     if (!["done", "failed"].includes(order.status)) {
@@ -1460,6 +1505,13 @@ async function handleCallback(cb) {
     }
     if (order.refunded_at) {
       await answerCallback(cb.id, `Sudah di-refund (${order.refund_mode}) ${new Date(order.refunded_at).toLocaleString("id-ID")}`);
+      return;
+    }
+    if (isPaypalRefund(order)) {
+      const pick = paypalRefundPick(order);
+      const pickMid = cb.message?.message_id;
+      if (pickMid) await editMessage(pickMid, pick.text, { reply_markup: pick.keyboard });
+      await answerCallback(cb.id, "");
       return;
     }
     const canWallet = !!order.user_id;
@@ -1486,7 +1538,7 @@ async function handleCallback(cb) {
   }
 
   if (action === "refund_noop") {
-    await answerCallback(cb.id, extra === "nouser" ? "Guest order — pakai Manual" : "Tidak bisa");
+    await answerCallback(cb.id, extra === "nouser" ? "Guest order — pakai Manual" : extra === "nousd" ? "USD order ini tidak tercatat — cek nominal manual di PayPal" : "Tidak bisa");
     return;
   }
 
@@ -1502,12 +1554,13 @@ async function handleCallback(cb) {
       .eq("id", orderId)
       .single();
     if (!order) { await answerCallback(cb.id, "Order not found"); return; }
-    if (isInternationalPayment(order)) {
-      await answerCallback(cb.id, "Order internasional tidak bisa di-refund");
-      return;
-    }
     if (order.refunded_at) {
       await answerCallback(cb.id, "Sudah di-refund");
+      return;
+    }
+    const confirmBlock = refundModeBlock(order, mode);
+    if (confirmBlock) {
+      await answerCallback(cb.id, confirmBlock.slice(0, 190));
       return;
     }
     const { fee: confirmFee, net: confirmNet } = refundBreakdown(order);
@@ -1517,6 +1570,28 @@ async function handleCallback(cb) {
     const userLine = order.user_id
       ? `User: <code>${esc(order.email || order.user_id)}</code>`
       : `User: <i>guest</i> (${esc(order.email || order.phone || "no contact")})`;
+    if (isPaypalRefund(order)) {
+      // PayPal: tanpa potongan; manual = USD dasar lewat PayPal, wallet = rupiah.
+      const usd = mode === "manual" ? paypalRefundUsd(order).usd : null;
+      const amount = usd != null ? fmtUsd(usd) : fmtIDR(confirmNet);
+      const ppText =
+        `💸 <b>KONFIRMASI REFUND (PayPal)</b>\n\n` +
+        `Order: <code>${esc(order.order_code)}</code>\n` +
+        `${userLine}\n` +
+        `Dikembalikan: <b>${amount}</b> (harga dasar; fee PayPal tidak dikembalikan)\n` +
+        `Mode: ${usd != null ? `📤 Manual — kirim balik lewat PayPal: ${fmtUsd(usd)}` : `👛 Wallet credit (${fmtIDR(confirmNet)} → saldo Skyra Wallet user)`}\n\n` +
+        `<i>Tekan YA untuk eksekusi. Tidak bisa dibatalkan setelahnya.</i>`;
+      const ppKeyboard = {
+        inline_keyboard: [
+          [{ text: `✅ YA, REFUND ${amount}`, callback_data: `refund_do:${orderId}:${mode}` }],
+          [{ text: "◀ Batal", callback_data: `refund_cancel:${orderId}` }],
+        ],
+      };
+      const ppMid = cb.message?.message_id;
+      if (ppMid) await editMessage(ppMid, ppText, { reply_markup: ppKeyboard });
+      await answerCallback(cb.id, "");
+      return;
+    }
     const keyboard = {
       inline_keyboard: [
         [{ text: `✅ YA, REFUND ${fmtIDR(confirmNet)}`, callback_data: `refund_do:${orderId}:${mode}` }],
@@ -1548,6 +1623,14 @@ async function handleCallback(cb) {
       ? `@${cb.from.username}`
       : (cb.from?.first_name || `tg:${cb.from?.id || "?"}`);
 
+    // Aturan metode bayar (Wise/legacy ditolak, PayPal manual butuh USD tercatat)
+    // dicek dulu supaya admin dapat pesan yang jelas; RPC tetap penjaga terakhir.
+    const { data: doOrder } = await supabase.from("orders").select("payment_method, payment_meta, refunded_at").eq("id", orderId).maybeSingle();
+    const doBlock = doOrder && !doOrder.refunded_at ? refundModeBlock(doOrder, mode) : null;
+    if (doBlock) {
+      await answerCallback(cb.id, doBlock.slice(0, 190));
+      return;
+    }
     const { data: result, error } = await supabase.rpc("refund_order", {
       p_order_id: orderId,
       p_mode: mode,
@@ -1566,7 +1649,7 @@ async function handleCallback(cb) {
       // Stock implications: a refund on a 'done' order doesn't re-add
       // supplier stock (the item was actually delivered). Skip poke.
     }
-    await answerCallback(cb.id, `Refunded ${fmtIDR(result?.net_idr ?? result?.total_idr ?? 0)} ✓`);
+    await answerCallback(cb.id, `Refunded ${result?.refund_usd != null ? fmtUsd(result.refund_usd) : fmtIDR(result?.net_idr ?? result?.total_idr ?? 0)} ✓`);
     return;
   }
 
@@ -2210,14 +2293,21 @@ async function handleCommand(msg) {
       .eq("order_code", code)
       .maybeSingle();
     if (!order) return await send(`❌ Order <code>${esc(code)}</code> not found`);
-    if (isInternationalPayment(order)) {
-      return await send(`⚠ Order internasional (${order.payment_method}) tidak bisa di-refund.`);
+    const slashBlock = refundMethodBlock(order);
+    if (slashBlock) {
+      return await send(`⚠ ${esc(slashBlock)}.`);
     }
     if (!["done", "failed"].includes(order.status)) {
       return await send(`⚠ Status <b>${order.status}</b> — refund hanya buat <b>done</b>/<b>failed</b>.`);
     }
     if (order.refunded_at) {
       return await send(`⚠ Sudah di-refund (${order.refund_mode}) ${new Date(order.refunded_at).toLocaleString("id-ID")} by ${esc(order.refunded_by || "?")}`);
+    }
+    if (isPaypalRefund(order)) {
+      const pick = paypalRefundPick(order);
+      const sent = await send(pick.text, { reply_markup: pick.keyboard });
+      if (sent?.ok) orderMessageMap.set(order.id, sent.result.message_id);
+      return;
     }
     const canWallet = !!order.user_id;
     const walletBtn = canWallet

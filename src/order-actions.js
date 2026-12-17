@@ -34,10 +34,10 @@ import {
   renderCancelledCard as tgRenderCancelledCard,
   renderProcessingCard as tgRenderProcessingCard,
   buildInvoiceWaUrl,
-  isInternationalPayment,
   keepsPaymentMethodOnConfirm,
   refundBreakdown,
 } from "./telegram.js";
+import { refundMethodBlock, refundModeBlock, isPaypalRefund, paypalRefundUsd, fmtUsd } from "./money.js";
 
 // Order manual (panel): tanpa kartu/notif Telegram dan tanpa notif HP
 // (keputusan owner 13/12). pushOrderToSheet tetap dipanggil — ia
@@ -510,8 +510,11 @@ async function addonJoki(id, extra, actor) {
   return ok(want === "on" ? "Ditandai sudah order joki" : "Tanda joki dibatalkan", order);
 }
 
+// Aturan metode bayar (owner 17/12/2026, src/money.js): PayPal bisa refund (harga
+// dasar; fee PayPal tidak kembali; tanpa potongan), Wise & legacy tidak.
 function refundGuard(order) {
-  if (isInternationalPayment(order)) return "Order PayPal/Wise tidak bisa di-refund";
+  const methodWhy = refundMethodBlock(order);
+  if (methodWhy) return methodWhy;
   if (!["done", "failed"].includes(order.status)) return `Status ${order.status}, refund hanya untuk DONE/gagal`;
   if (order.refunded_at) return "Sudah di-refund";
   return null;
@@ -525,11 +528,18 @@ async function refundPreview(id, extra) {
   const why = refundGuard(cur);
   if (why) return refuse(why);
   if (mode === "wallet" && !cur.user_id) return refuse("Order tamu (tanpa akun), pakai mode manual");
+  const modeWhy = refundModeBlock(cur, mode);
+  if (modeWhy) return refuse(modeWhy);
   const { fee, net } = refundBreakdown(cur);
+  const paypal = isPaypalRefund(cur);
   return ok("Rincian refund", cur, {
     total_idr: Number(cur.total_idr || 0),
     fee_idr: fee,
     net_idr: net,
+    // PayPal: fee 0. usd_base = USD yang dikirim balik lewat PayPal (mode manual);
+    // null bila tidak tercatat (mode manual sudah ditolak di atas).
+    paypal,
+    usd_base: paypal ? paypalRefundUsd(cur).usd : null,
     can_wallet: !!cur.user_id,
     buyer_name: cur.custom_data?.buyer_name || null,
   });
@@ -553,6 +563,9 @@ export async function refundDoCore(id, extra, actor) {
   if (cur.refunded_at) return ok("Sudah di-refund", cur);
   const why = refundGuard(cur);
   if (why) return refuse(why);
+  // PayPal manual tanpa USD tercatat / USD tidak wajar → tolak sebelum RPC (pesan Indonesia).
+  const modeWhy = refundModeBlock(cur, mode);
+  if (modeWhy) return refuse(modeWhy);
   const adminLabel = actor?.label ? `panel:${actor.label}` : "panel";
   const { data: result, error } = await supabase.rpc("refund_order", {
     p_order_id: id,
@@ -561,12 +574,13 @@ export async function refundDoCore(id, extra, actor) {
   });
   if (error) return refuse(`Refund gagal: ${String(error.message || "").slice(0, 200)}`);
   const fresh = await load(id);
-  await audit(actor, "refund_do", id, snap(cur), { ...snap(fresh), mode, net_idr: result?.net_idr ?? null });
+  const refundUsd = result?.refund_usd ?? null;
+  await audit(actor, "refund_do", id, snap(cur), { ...snap(fresh), mode, net_idr: result?.net_idr ?? null, ...(refundUsd != null ? { refund_usd: refundUsd } : {}) });
   if (fresh) {
     sideEffect(id, "notifyRefunded", () => notifyRefunded(fresh, result || {}, adminLabel));
     sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(fresh));
   }
-  return ok("Refund berhasil", fresh || cur, { net_idr: result?.net_idr ?? null, fee_idr: result?.fee_idr ?? null, mode });
+  return ok(refundUsd != null ? `Refund tercatat — kirim balik lewat PayPal: ${fmtUsd(refundUsd)}` : "Refund berhasil", fresh || cur, { net_idr: result?.net_idr ?? null, fee_idr: result?.fee_idr ?? null, refund_usd: refundUsd, mode });
 }
 
 // ── set_product_hidden (id = product id) ──
