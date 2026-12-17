@@ -4,6 +4,7 @@
 
 import { getDTU, getVoucher, getPPOB, getSaldo } from "./uniplay.js";
 import { supabase } from "./supabase.js";
+import { resolveGameImageUrl, maxPerRun } from "./image-mirror.js";
 
 const MARKUP = Number(process.env.MARKUP_PCT || "2.5") / 100; // default 2.5%
 
@@ -25,7 +26,7 @@ function sellPrice(cost) {
 // ─────────────────────────────────────────────
 // Sync one category (DTU / Voucher / PPOB)
 // ─────────────────────────────────────────────
-async function syncCategory(categoryLabel, fetcher, category) {
+async function syncCategory(categoryLabel, fetcher, category, imageDeps = {}) {
   console.log(`\n──── Syncing ${categoryLabel} ────`);
   const list = await fetcher();
   console.log(`✓ Fetched ${list.length} items from UniPlay`);
@@ -82,7 +83,14 @@ async function syncCategory(categoryLabel, fetcher, category) {
       name: item.name,
       publisher: item.publisher || null,
       icon_emoji: "🎮",
-      image_url: item.image || null,
+      // Gambar supplier TIDAK pernah disimpan mentah (nama supplier bocor lewat
+      // alamat gambar): dicerminkan dulu ke VPS. Gagal / jatah habis → nilai
+      // lama dipertahankan (game baru: null → web pakai emoji), dicoba lagi
+      // di putaran berikutnya. Baris lama beralamat supplier ikut dimigrasi di sini.
+      image_url: await resolveGameImageUrl(
+        { upstream: item.image || null, existing: existingGame?.image_url || null, locked: existingGame?.image_locked === true },
+        imageDeps,
+      ),
       color_theme: "default",
       category,
       // Don't populate instructions from publisher website — it's noise on game page.
@@ -151,7 +159,9 @@ async function syncCategory(categoryLabel, fetcher, category) {
           publisher: gameData.publisher,
           category: gameData.category,
         };
-        if (!imageLocked) {
+        // Hanya ditulis kalau memang berubah: baris lama yang masih beralamat
+        // supplier (cermin belum berhasil) tidak ditulis ulang.
+        if (!imageLocked && (existingGame.image_url || null) !== gameData.image_url) {
           updatePatch.image_url = gameData.image_url;
         }
         const { error: gameErr } = await supabase
@@ -288,10 +298,15 @@ export async function runSync() {
     const saldo = await getSaldo();
     console.log(`💰 UniPlay Saldo: Rp ${saldo.toLocaleString("id-ID")}`);
 
+    // Jatah unduhan gambar baru per putaran (dibagi 3 kategori) supaya CDN
+    // supplier tidak dihajar sekaligus; sisanya menyusul di putaran berikutnya.
+    const imageDeps = { budget: { left: maxPerRun() } };
+
     // Sync all 3 categories
-    const dtuResult = await syncCategory("DTU (Game)", getDTU, "mobile");
-    const voucherResult = await syncCategory("Voucher", getVoucher, "voucher");
-    const ppobResult = await syncCategory("PPOB", getPPOB, "ppob");
+    const dtuResult = await syncCategory("DTU (Game)", getDTU, "mobile", imageDeps);
+    const voucherResult = await syncCategory("Voucher", getVoucher, "voucher", imageDeps);
+    const ppobResult = await syncCategory("PPOB", getPPOB, "ppob", imageDeps);
+    if (imageDeps.budget.deferred) console.log(`🖼️  Cermin gambar: ${imageDeps.budget.deferred} ditunda ke putaran berikutnya (jatah ${maxPerRun()}/putaran)`);
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(`\n✅ Sync complete in ${elapsed}s`);
