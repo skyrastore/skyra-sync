@@ -1,3 +1,6 @@
+-- ⚠️ DIGANTIKAN 17/12/2026 oleh migrasi web supabase/migrations/2026121710_paypal_refund.sql
+-- (PayPal bisa refund harga dasar; Wise / legacy tetap ditolak). JANGAN jalankan file ini
+-- lagi setelah migrasi itu terpasang — isinya akan mengembalikan aturan lama.
 -- Fix #1 (QC keuangan 14/12/2026): order PayPal/Wise hasil migrasi (Heart/Joki) punya
 -- payment_method 'legacy_paypal' / 'legacy_wise' dan juga TIDAK boleh di-refund.
 -- Sama persis dengan definisi live (dibaca 14/12/2026) kecuali guard internasional.

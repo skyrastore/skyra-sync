@@ -274,7 +274,10 @@ export function canFullRefund(h) {
   return { ok: true };
 }
 
-// PayPal/Wise (juga legacy_paypal/legacy_wise hasil migrasi) = non-refundable.
+// Metode bayar internasional. Aturan refund (owner 17/12/2026) ada di src/money.js:
+// PayPal (order web) BISA refund — harga dasar, fee PayPal tidak kembali, tanpa potongan;
+// Wise / legacy_wise / legacy_paypal tetap tidak bisa lewat sistem.
+export { refundMethodBlock, refundModeBlock } from "../money.js";
 const INTL_METHODS = new Set(["paypal", "wise", "legacy_paypal", "legacy_wise"]);
 export const isInternationalPayment = (order) => INTL_METHODS.has(String(order?.payment_method || "").toLowerCase());
 
