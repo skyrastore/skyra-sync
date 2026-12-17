@@ -896,7 +896,8 @@ async function restoreVoucher(order, orderId, actor) {
 }
 
 // Refund penuh (adminForceRefund / approveRefund / cancel order paid). Uang lewat refund_do
-// (refund_order: potongan 0,7%, wallet/manual). PayPal/Wise ditolak (aturan toko).
+// (refund_order: potongan 0,7%, wallet/manual). Wise ditolak; PayPal bisa (owner 17/12/2026):
+// harga dasar, fee PayPal tidak kembali, tanpa potongan — manual = USD dasar lewat PayPal.
 async function refundFull(p, actor, { action = "jsky_refund_full", requireRequest = false } = {}) {
   const { j, order, error } = await loadOJ(p.order_id);
   if (error) return error;
@@ -905,10 +906,14 @@ async function refundFull(p, actor, { action = "jsky_refund_full", requireReques
   const slots = await slotsFor(j);
   const why = L.fullRefundBlock({ order, j, slots });
   if (why) return refuse(why);
-  if (L.isInternational(order)) return refuse("Order PayPal/Wise tidak bisa di-refund.");
+  const methodWhy = L.refundMethodBlock(order);
+  if (methodWhy) return refuse(`${methodWhy}.`);
   const mode = String(p.mode || "");
   if (!["wallet", "manual"].includes(mode)) return refuse("Pilih mode refund (wallet/manual).", 400);
   if (mode === "wallet" && !order.user_id) return refuse("Order tamu (tanpa akun), pakai mode manual.", 400);
+  // PayPal manual butuh USD dasar tercatat — cek sebelum antrean dikunci/dibatalkan.
+  const payWhy = L.refundModeBlock(order, mode);
+  if (payWhy) return refuse(`${payWhy}.`);
   // Cek "belum ada foto" + ubah status dalam SATU transaksi (FOR UPDATE) — menutup race dengan
   // upload bukti yang masuk di antara cek di atas dan langkah ini (migrasi 2026121506).
   const { data: lock, error: lockErr } = await sb().rpc("jsky_refund_lock", { p_order: j.order_id, p_expect: j.queue_status });
@@ -967,6 +972,7 @@ async function refundFull(p, actor, { action = "jsky_refund_full", requireReques
   await deleteNotif(j);
   const holder = effectiveWorkerId(j) ? await loadWorker(effectiveWorkerId(j)) : null;
   if (holder?.tg_chat_id) await side(NT().sendJoki(holder.tg_chat_id, NT().buildCancelMessage(order.order_code), { env: envOf() }), "notif batal");
+  if (r.data?.refund_usd != null) return ok(`Refund penuh — kirim balik lewat PayPal: $${Number(r.data.refund_usd).toFixed(2)}`, r.data);
   return ok(`Refund penuh: Rp ${Number(order.total_idr || 0).toLocaleString("id-ID")}`, r.data);
 }
 async function refundReject(p, actor) {
@@ -2006,7 +2012,7 @@ async function buyerRate(p, actor) {
   await audit(actor, "jsky_buyer", "jsky_rate", j.order_id, null, { rating });
   return ok("Thanks!");
 }
-// requestRefund lama: belum ada slot non-bonus, bukan PayPal/Wise, sekali per order.
+// requestRefund lama: belum ada slot non-bonus, bukan Wise, sekali per order.
 async function buyerRefundRequest(p, actor) {
   const { j, order, verified, error } = await buyerLoad(p);
   if (error) return error;

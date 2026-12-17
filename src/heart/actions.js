@@ -1080,10 +1080,13 @@ async function reassign(p, actor, { split = false } = {}) {
 // refund_do umum hanya menerima order DONE/gagal; order Heart yang dibatalkan sebelum dikerjakan
 // masih "paid"/"fulfilling" → ubah dulu ke "failed" (pola Joki), kembalikan bila refund gagal
 // dan uang belum pindah (refund_order atomik → refunded_at terisi = sudah sukses).
+// Refund manual order PayPal: ingatkan admin nominal USD yang harus dikirim balik.
+const paypalSendNote = (r) => (r?.data?.refund_usd != null ? ` — kirim balik lewat PayPal: $${Number(r.data.refund_usd).toFixed(2)}` : "");
 export async function refundHeartOrder(orderId, mode, actor) {
   const { data: o } = await supabase.from("orders").select("id, status, refunded_at, payment_method").eq("id", orderId).maybeSingle();
   if (!o) return { ok: false, message: "Order tidak ditemukan" };
-  if (L.isInternationalPayment(o)) return { ok: false, message: "Order PayPal/Wise tidak bisa di-refund" };
+  const methodWhy = L.refundMethodBlock(o);
+  if (methodWhy) return { ok: false, message: methodWhy };
   const prev = o.status;
   let flipped = false;
   if (["paid", "fulfilling"].includes(prev)) {
@@ -1111,12 +1114,16 @@ async function refundFull(p, actor) {
   if (!h) return refuse("Order tidak ditemukan", 404);
   const g = L.canFullRefund(h);
   if (!g.ok) return refuse(g.reason);
-  // PayPal/Wise (termasuk legacy_paypal/legacy_wise hasil migrasi) tidak bisa direfund —
+  // Wise / legacy_wise / legacy_paypal tidak bisa direfund; PayPal bisa (harga dasar, tanpa
+  // potongan) tapi mode manual butuh USD dasar tercatat, mode wallet butuh akun —
   // cek sebelum antrean dibatalkan (refund_order RPC juga menolak).
-  const { data: payOrd } = await supabase.from("orders").select("payment_method").eq("id", h.order_id).maybeSingle();
-  if (L.isInternationalPayment(payOrd)) return refuse("Order PayPal/Wise tidak bisa di-refund");
+  const { data: payOrd } = await supabase.from("orders").select("payment_method, payment_meta, user_id").eq("id", h.order_id).maybeSingle();
+  const methodWhy = L.refundMethodBlock(payOrd);
+  if (methodWhy) return refuse(methodWhy);
   const mode = String(p.mode || "");
   if (!["wallet", "manual"].includes(mode)) return refuse("Mode refund tidak valid", 400);
+  const payWhy = L.refundModeBlock(payOrd, mode);
+  if (payWhy) return refuse(payWhy);
   const { data: upd } = await supabase
     .from("heart_orders")
     .update({ queue_status: "cancelled", complaint: "refund", worker_id: null })
@@ -1134,7 +1141,7 @@ async function refundFull(p, actor) {
   }
   await audit(actor, "heart_admin", "heart_refund_full", h.order_id, { queue_status: h.queue_status }, { queue_status: "cancelled", mode });
   await side(deleteHeartMessage(h.worker_tg_chat_id, h.worker_tg_message_id), "hapus notif");
-  return ok("Refund penuh berhasil", r.data);
+  return ok(`Refund penuh berhasil${paypalSendNote(r)}`, r.data);
 }
 
 // Refund parsial DIHAPUS (ADDENDUM #11). Data partial:<h>h=<Rp> historis tetap
@@ -1478,12 +1485,16 @@ async function cancelOrder(p, actor) {
   // Sudah dibayar → cancel = refund penuh; hanya bila belum diproses sama sekali (ADDENDUM #11).
   const g = L.canFullRefund(h);
   if (!g.ok) return refuse(g.reason);
-  // PayPal/Wise (termasuk legacy_paypal/legacy_wise hasil migrasi) tidak bisa direfund —
+  // Wise / legacy_wise / legacy_paypal tidak bisa direfund; PayPal bisa (harga dasar, tanpa
+  // potongan) tapi mode manual butuh USD dasar tercatat —
   // cek sebelum antrean dibatalkan (refund_order RPC juga menolak).
-  const { data: payOrd } = await supabase.from("orders").select("payment_method").eq("id", h.order_id).maybeSingle();
-  if (L.isInternationalPayment(payOrd)) return refuse("Order PayPal/Wise tidak bisa di-refund");
+  const { data: payOrd } = await supabase.from("orders").select("payment_method, payment_meta, user_id").eq("id", h.order_id).maybeSingle();
+  const methodWhy = L.refundMethodBlock(payOrd);
+  if (methodWhy) return refuse(methodWhy);
   const mode = String(p.mode || "");
   if (!["wallet", "manual"].includes(mode)) return refuse("Pilih mode refund (wallet/manual).", 400);
+  const payWhy = L.refundModeBlock(payOrd, mode);
+  if (payWhy) return refuse(payWhy);
   const { data: upd } = await supabase
     .from("heart_orders")
     .update({ queue_status: "cancelled", complaint: "refund", worker_id: null })
@@ -1505,7 +1516,7 @@ async function cancelOrder(p, actor) {
     const w = await loadWorker(h.worker_id);
     if (w?.tg_chat_id) await side(sendHeart(w.tg_chat_id, `❌ Order <code>${esc(order.order_code)}</code> dibatalkan admin. Tidak perlu dikerjakan.`), "notif batal");
   }
-  return ok("Order dibatalkan & direfund penuh", r.data);
+  return ok(`Order dibatalkan & direfund penuh${paypalSendNote(r)}`, r.data);
 }
 
 // Edit terbatas (bukan harga/qty/worker): nama, friend code, catatan, limit harian.

@@ -540,12 +540,17 @@ export function fullRefundBlock({ order, j, slots }) {
 }
 const INTL = new Set(["paypal", "wise", "legacy_paypal", "legacy_wise"]);
 export const isInternational = (order) => INTL.has(String(order?.payment_method || "").toLowerCase());
-/** requestRefund lama (pembeli) + aturan toko: PayPal/Wise tidak bisa refund. */
+// Aturan refund per metode bayar (owner 17/12/2026) ada di src/money.js: PayPal (order web)
+// BISA refund — harga dasar, fee PayPal tidak kembali; Wise / legacy tetap tidak bisa.
+export { refundMethodBlock, refundModeBlock } from "../money.js";
+const payMethod = (order) => String(order?.payment_method || "").toLowerCase();
+/** requestRefund lama (pembeli) + aturan toko: Wise tidak bisa refund (PayPal bisa); order PayPal lama → lewat admin. */
 export function buyerRefundBlock({ order, j, slots }) {
   if (!order?.paid_at) return "This order is not paid.";
   if (j.queue_status === "done" || order.status === "done") return "Completed orders cannot be refunded.";
   if (j.queue_status === "cancelled" || ["cancelled", "expired", "refunded"].includes(order.status)) return "This order is already cancelled.";
-  if (isInternational(order)) return "PayPal / Wise payments are non-refundable.";
+  if (["wise", "legacy_wise"].includes(payMethod(order))) return "Wise payments are non-refundable.";
+  if (payMethod(order) === "legacy_paypal") return "Refunds for this order are handled by admin. Please contact admin.";
   if (j.complaint && String(j.complaint).indexOf("refund") === 0) return "Refund already requested.";
   const done = servicesUploaded(slots);
   if (done > 0) return `Cannot refund — the worker already uploaded ${done} progress photo(s). Please contact admin.`;
