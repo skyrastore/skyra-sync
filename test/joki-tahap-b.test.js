@@ -213,7 +213,10 @@ test("split / refund / kontak / promo rule (port splitOrderJoki, adminForceRefun
   assert.equal(L.fullRefundBlock({ order, j: { queue_status: "running" }, slots: { services: [{ uploaded: 0 }] } }), null);
   assert.match(L.fullRefundBlock({ order, j: { queue_status: "running" }, slots }), /sudah mulai \(3/);
   assert.match(L.fullRefundBlock({ order: { ...order, status: "done" }, j: { queue_status: "done" }, slots }), /Completed/);
-  assert.match(L.buyerRefundBlock({ order: { ...order, payment_method: "paypal" }, j: { queue_status: "running" }, slots: { services: [] } }), /non-refundable/);
+  // Owner 17/12/2026: PayPal bisa refund; Wise / legacy tetap tidak.
+  assert.equal(L.buyerRefundBlock({ order: { ...order, payment_method: "paypal" }, j: { queue_status: "running" }, slots: { services: [] } }), null);
+  assert.equal(L.buyerRefundBlock({ order: { ...order, payment_method: "wise" }, j: { queue_status: "running" }, slots: { services: [] } }), "Wise payments are non-refundable.");
+  assert.match(L.buyerRefundBlock({ order: { ...order, payment_method: "legacy_paypal" }, j: { queue_status: "running" }, slots: { services: [] } }), /handled by admin/);
   assert.match(L.buyerRefundBlock({ order: { ...order, payment_method: "legacy_wise" }, j: { queue_status: "running" }, slots: { services: [] } }), /non-refundable/);
   assert.match(L.buyerRefundBlock({ order, j: { queue_status: "running", complaint: "refund_rejected" }, slots: { services: [] } }), /already requested/);
   assert.equal(L.maskContact("081234567890"), "+62*****890");
@@ -404,7 +407,7 @@ function fakes(db, client) {
         return { ok: r.rows.length === 1, message: "Tidak bisa dibatalkan" };
       },
     },
-    // Sama dengan refundGuard umum: hanya done/failed, PayPal/Wise ditolak.
+    // Sama dengan refundGuard umum: hanya done/failed, Wise ditolak; PayPal manual → refund_usd.
     refundDoCore: async (id, mode) => {
       if (ctl.throwNext) {
         ctl.throwNext = false;
@@ -414,11 +417,12 @@ function fakes(db, client) {
         ctl.failNext = false;
         return { ok: false, message: "Refund gagal: RPC error" };
       }
-      const { rows } = await db.query(`select status::text, payment_method from public.orders where id=$1`, [id]);
-      if (["paypal", "wise"].includes(rows[0].payment_method)) return { ok: false, message: "Order PayPal/Wise tidak bisa di-refund" };
+      const { rows } = await db.query(`select status::text, payment_method, payment_meta from public.orders where id=$1`, [id]);
+      if (rows[0].payment_method === "wise") return { ok: false, message: "Order Wise tidak bisa di-refund" };
       if (!["done", "failed"].includes(rows[0].status)) return { ok: false, message: `Status ${rows[0].status}, refund hanya untuk DONE/gagal` };
       await db.query(`update public.orders set status='refunded', refunded_at=now(), refund_mode=$2 where id=$1`, [id, mode]);
-      return { ok: true, data: { net_idr: 1 } };
+      const usd = rows[0].payment_method === "paypal" && mode === "manual" ? Number(rows[0].payment_meta?.usd_base) : null;
+      return { ok: true, data: { net_idr: 1, refund_usd: usd } };
     },
   };
   return { sent, alerts, notify, orderActions, ctl };
@@ -764,9 +768,30 @@ test("refund penuh / approve / reject / cancel + permintaan refund pembeli + rat
   await A.JOKI_WORKER_ACTIONS.proof_commit(bayu, { order_id: o2.id, service: "Eden Run", day: 1, path: u.data.path }, actorOf(bayu));
   assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: o2.id, mode: "manual" }, adminActor)).message, /sudah mulai \(1 slot/);
   assert.match((await B.buyer_refund_request({ order_id: o2.id, verified: true, reason: "x y z" })).message, /already uploaded 1/);
+  // Wise tidak bisa refund (admin & pembeli); PayPal bisa (owner 17/12/2026)
+  const ws = await addOrder(t.db, { services: [{ name: "Eden Run" }], method: "wise" });
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: ws.id, mode: "manual" }, adminActor)).message, /Order Wise tidak bisa di-refund/);
+  assert.match((await B.buyer_refund_request({ order_id: ws.id, verified: true, reason: "x y z" })).message, /Wise payments are non-refundable/);
   const pp = await addOrder(t.db, { services: [{ name: "Eden Run" }], method: "paypal" });
-  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: pp.id, mode: "manual" }, adminActor)).message, /PayPal\/Wise/);
-  assert.match((await B.buyer_refund_request({ order_id: pp.id, verified: true, reason: "x y z" })).message, /non-refundable/);
+  // PayPal tanpa usd_base: manual ditolak SEBELUM antrean disentuh; wallet tamu ditolak seperti biasa
+  const ppNo = await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: pp.id, mode: "manual" }, adminActor);
+  assert.equal(ppNo.ok, false);
+  assert.match(ppNo.message, /tidak tercatat.*cek nominalnya manual/);
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: pp.id, mode: "wallet" }, adminActor)).message, /Order tamu/);
+  assert.equal((await q1(t.db, `select queue_status q from public.jsky_orders where order_id=$1`, [pp.id])).q, "waiting");
+  // usd_base > usd_total → ditolak (tidak boleh mengembalikan lebih dari yang dibayar)
+  await t.db.query(`update public.orders set payment_meta='{"usd_base": 9, "usd_total": 8.5}'::jsonb where id=$1`, [pp.id]);
+  assert.match((await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: pp.id, mode: "manual" }, adminActor)).message, /tidak wajar/);
+  await t.db.query(`update public.orders set payment_meta='{"usd_base": 8.5, "usd_total": 8.5}'::jsonb where id=$1`, [pp.id]);
+  const ppOk = await A.JOKI_ADMIN_ACTIONS.jsky_refund_full({ order_id: pp.id, mode: "manual" }, adminActor);
+  assert.equal(ppOk.ok, true, ppOk.message);
+  assert.match(ppOk.message, /kirim balik lewat PayPal: \$8\.50/);
+  assert.deepEqual(await q1(t.db, `select j.queue_status q, o.status::text st from public.jsky_orders j join public.orders o on o.id=j.order_id where j.order_id=$1`, [pp.id]), { q: "cancelled", st: "refunded" });
+  // pembeli PayPal boleh MEMINTA refund
+  const pp2 = await addOrder(t.db, { services: [{ name: "Eden Run" }], method: "paypal", contact: "081200000077" });
+  const ppReq = await B.buyer_refund_request({ order_id: pp2.id, verified: true, reason: "x y z" });
+  assert.equal(ppReq.ok, true, ppReq.message);
+  await A.JOKI_ADMIN_ACTIONS.jsky_refund_reject({ order_id: pp2.id, note: "tes" }, adminActor);
   // refund gagal (melempar / ditolak) → status order & antrean dikembalikan, peringatan, bisa dicoba ulang;
   // sukses → voucher dikembalikan (used_count −1, tidak minus)
   await t.db.query(`insert into public.vouchers (code, used_count) values ('HEMAT', 3)`);

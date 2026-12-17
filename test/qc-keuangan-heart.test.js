@@ -212,7 +212,9 @@ test("#1 refund_order: legacy_paypal/legacy_wise ditolak, QRIS tetap bisa", { sk
   `);
   await pg.exec(fs.readFileSync(SQL_REFUND, "utf8"));
   let n = 0;
-  for (const m of ["legacy_paypal", "legacy_wise", "paypal", "wise"]) {
+  // File SQL 14/12 ini sudah DIGANTIKAN migrasi web 2026121710_paypal_refund.sql (PayPal bisa
+  // refund — dites di test/paypal-refund.test.js); di sini hanya dijaga yang tetap ditolak.
+  for (const m of ["legacy_paypal", "legacy_wise", "wise"]) {
     const id = U(9900 + ++n);
     await pg.query("insert into public.orders (id, order_code, status, payment_method, total_idr) values ($1,$2,'done',$3,10000)", [id, `R-${n}`, m]);
     await assert.rejects(pg.query("select public.refund_order($1,'manual','tes')", [id]), /non-refundable/, m);

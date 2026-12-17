@@ -40,12 +40,14 @@ test("#1 isInternationalPayment: paypal/wise + legacy_paypal/legacy_wise (telegr
     assert.equal(TG.isInternationalPayment({ payment_method: m }), false, String(m));
     assert.equal(HL.isInternationalPayment({ payment_method: m }), false, String(m));
   }
-  // order-actions refundGuard memakai isInternationalPayment telegram
+  // Sejak 17/12/2026 guard refund memakai refundMethodBlock (src/money.js): PayPal web boleh,
+  // Wise / legacy_wise / legacy_paypal tetap ditolak.
   const oa = fs.readFileSync(new URL("../src/order-actions.js", import.meta.url), "utf8");
-  assert.match(oa, /function refundGuard\(order\) \{\n\s+if \(isInternationalPayment\(order\)\)/);
+  assert.match(oa, /function refundGuard\(order\) \{\n\s+const methodWhy = refundMethodBlock\(order\);/);
   // Heart: refundHeartOrder + refundFull + cancel menolak sebelum antrean dibatalkan
   const ha = fs.readFileSync(new URL("../src/heart/actions.js", import.meta.url), "utf8");
-  assert.ok((ha.match(/L\.isInternationalPayment\(/g) || []).length >= 3);
+  assert.ok((ha.match(/L\.refundMethodBlock\(/g) || []).length >= 3);
+  assert.ok((ha.match(/L\.refundModeBlock\(payOrd, mode\)/g) || []).length >= 2);
   const sql = fs.readFileSync(new URL("../sql/2026121411_refund_order_legacy_intl.sql", import.meta.url), "utf8");
   assert.match(sql, /in \('paypal', 'wise', 'legacy_paypal', 'legacy_wise'\)/);
 });
