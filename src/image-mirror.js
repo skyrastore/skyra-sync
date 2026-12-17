@@ -46,7 +46,9 @@ export function publicBase(env = process.env) {
 }
 
 export function maxPerRun(env = process.env) {
-  const n = Number(env.IMAGE_MIRROR_MAX_PER_RUN);
+  const raw = String(env.IMAGE_MIRROR_MAX_PER_RUN ?? "").trim();
+  if (!raw) return 20; // kosong / tidak diisi = bawaan (bukan 0)
+  const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 20;
 }
 
@@ -153,9 +155,56 @@ async function download(url, fetchImpl) {
     const buf = await readCapped(res);
     if (buf.length < MIRROR_MIN_BYTES) throw new Error("terlalu kecil");
     if (looksLikeMarkup(buf)) throw new Error("isi bukan gambar raster");
-    return { buf, ext: sniffExt(buf) || EXT_BY_CONTENT_TYPE[type] || "avif" };
+    // Jenis file HANYA dari isi (magic bytes). Header supplier tidak dipercaya: isi yang
+    // bukan avif/webp/png/jpg (gif, teks, dsb.) tidak disimpan sama sekali (QC 17/12/2026).
+    const ext = sniffExt(buf);
+    if (!ext) throw new Error("isi bukan avif/webp/png/jpg");
+    return { buf, ext };
   }
   throw new Error("terlalu banyak redirect");
+}
+
+// ── Cek alamat publik (QC 17/12/2026) ────────────────────────
+// Sebelum alamat cermin ditulis ke games.image_url, pastikan alamat itu BENAR-BENAR bisa
+// dibuka dari luar (nginx/Cloudflare meneruskan /img/g ke proses ini). Kalau tidak, kartu
+// game akan kosong. Hasil diingat: sukses 10 menit, gagal 2 menit (satu HEAD, bukan per gambar).
+// Matikan hanya bila VPS tidak bisa membuka alamat publiknya sendiri: IMAGE_MIRROR_VERIFY=off
+// (setelah dicek manual dengan curl dari luar).
+const VERIFY_OK_MS = 10 * 60 * 1000;
+const VERIFY_FAIL_MS = 2 * 60 * 1000;
+const verifyState = { okUntil: 0, failUntil: 0, warned: false };
+export async function verifyPublicUrl(publicUrl, deps = {}) {
+  const env = deps.env || process.env;
+  if (String(env.IMAGE_MIRROR_VERIFY || "").trim().toLowerCase() === "off") return true;
+  const now = deps.now ? deps.now() : Date.now();
+  if (verifyState.okUntil > now) return true;
+  if (verifyState.failUntil > now) return false;
+  const log = deps.log || ((m) => console.warn(m));
+  let ok = false;
+  let why = "";
+  try {
+    const res = await (deps.verifyFetch || globalThis.fetch)(publicUrl, { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(8000) });
+    const type = String(res.headers.get("content-type") || "").toLowerCase();
+    ok = res.status === 200 && type.startsWith("image/");
+    if (!ok) why = `HTTP ${res.status} ${type.split(";")[0] || "tanpa content-type"}`;
+  } catch (err) {
+    why = String(err?.name === "TimeoutError" ? "timeout" : err?.message || err).slice(0, 80);
+  }
+  if (ok) {
+    verifyState.okUntil = now + VERIFY_OK_MS;
+    verifyState.warned = false;
+    return true;
+  }
+  verifyState.failUntil = now + VERIFY_FAIL_MS;
+  if (!verifyState.warned) {
+    verifyState.warned = true;
+    try {
+      log(`[img-mirror] alamat publik cermin TIDAK bisa dibuka (${why}) — games.image_url tidak diubah. Cek nginx/Cloudflare untuk /img/g/.`);
+    } catch {
+      /* abaikan */
+    }
+  }
+  return false;
 }
 
 // Kunci yang baru saja gagal tidak dicoba lagi sampai masa tunggu lewat, supaya
@@ -164,6 +213,9 @@ const failedUntil = new Map();
 export function _resetMirrorState() {
   failedUntil.clear();
   warnedHosts.clear();
+  verifyState.okUntil = 0;
+  verifyState.failUntil = 0;
+  verifyState.warned = false;
 }
 
 /**
@@ -180,7 +232,14 @@ export async function mirrorImage(url, deps = {}) {
     const dir = deps.dir || mirrorDir(env);
     key = mirrorKey(url);
     const have = await existingFile(dir, key);
-    if (have) return mirrorPublicUrl(key, have, env);
+    // Tes menyuntik fetchImpl (tanpa jaringan) → verifikasi hanya jalan kalau diminta lewat deps.verify.
+    const verify = deps.verify ?? (deps.fetchImpl ? null : verifyPublicUrl);
+    const publish = async (ext) => {
+      const pub = mirrorPublicUrl(key, ext, env);
+      if (verify && !(await verify(pub, deps))) return null;
+      return pub;
+    };
+    if (have) return await publish(have);
 
     const now = deps.now ? deps.now() : Date.now();
     if ((failedUntil.get(key) || 0) > now) return null;
@@ -208,7 +267,7 @@ export async function mirrorImage(url, deps = {}) {
       await fs.promises.unlink(tmp).catch(() => {});
       throw err;
     }
-    return mirrorPublicUrl(key, got.ext, env);
+    return await publish(got.ext);
   } catch (err) {
     try {
       log(`[img-mirror] gagal ${key || "?"}: ${String(err?.name === "TimeoutError" ? "timeout" : err?.message || err).slice(0, 120)}`);

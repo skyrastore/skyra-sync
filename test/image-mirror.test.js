@@ -85,19 +85,21 @@ test("unduh sukses: file tertulis, alamat publik benar; file yang sudah ada tida
   assert.equal(d.log.lines.length, 0);
 });
 
-test("ekstensi dari ISI file (bukan header supplier); header tak dikenal → avif", async () => {
+test("ekstensi HANYA dari isi file; isi yang bukan avif/webp/png/jpg ditolak apa pun header-nya", async () => {
   M._resetMirrorState();
   const dir = newDir("ext");
   const cases = [
     ["a", PNG, "image/avif", "png"],
     ["b", JPG, "image/png", "jpg"],
     ["c", WEBP, "image/jpeg", "webp"],
-    ["d", pad(Buffer.from("zzzz")), "image/jpeg", "jpg"],
-    ["e", pad(Buffer.from("zzzz")), "image/x-unknown", "avif"],
+    ["d", pad(Buffer.from("zzzz")), "image/jpeg", null],
+    ["e", pad(Buffer.from("zzzz")), "image/x-unknown", null],
+    ["f", pad(Buffer.from("GIF89a")), "image/gif", null],
+    ["g", pad(Buffer.from("   \n<svg xmlns='http://www.w3.org/2000/svg'>")), "image/png", null],
   ];
   for (const [n, body, type, ext] of cases) {
     const u = `https://uniplay.id/cdn/${n}.avif`;
-    assert.equal(await M.mirrorImage(u, deps(dir, fakeFetch(() => resp(body, type)))), `https://api.skyra.id/img/g/${M.mirrorKey(u)}.${ext}`, n);
+    assert.equal(await M.mirrorImage(u, deps(dir, fakeFetch(() => resp(body, type)))), ext ? `https://api.skyra.id/img/g/${M.mirrorKey(u)}.${ext}` : null, n);
   }
 });
 
@@ -399,6 +401,7 @@ test("sync: baru → cermin / null; baris lama dimigrasi sesuai jatah; tidak bol
   process.env.IMAGE_MIRROR_DIR = dir;
   process.env.PUBLIC_API_BASE = "https://api.skyra.id";
   process.env.IMAGE_MIRROR_MAX_PER_RUN = "3";
+  process.env.IMAGE_MIRROR_VERIFY = "off"; // cek alamat publik diuji terpisah di bawah
   const f = fakeFetch((u) => (u.includes("barugagal") ? resp("x", "image/avif", 404) : resp(AVIF)));
   const realFetch = globalThis.fetch;
   globalThis.fetch = f;
@@ -473,9 +476,55 @@ test("sync: baru → cermin / null; baris lama dimigrasi sesuai jatah; tidak bol
     globalThis.fetch = realFetch;
     console.log = realLog;
     console.warn = realWarn;
-    for (const k of ["IMAGE_MIRROR_DIR", "PUBLIC_API_BASE", "IMAGE_MIRROR_MAX_PER_RUN"]) {
+    for (const k of ["IMAGE_MIRROR_DIR", "PUBLIC_API_BASE", "IMAGE_MIRROR_MAX_PER_RUN", "IMAGE_MIRROR_VERIFY"]) {
       if (k in saved) process.env[k] = saved[k];
       else delete process.env[k];
     }
   }
+});
+
+test("cek alamat publik: gagal → alamat cermin TIDAK dikembalikan (baris DB tidak diubah); sukses diingat; bisa dimatikan", async () => {
+  M._resetMirrorState();
+  const dir = newDir("verify");
+  const u = "https://uniplay.id/cdn/verify-large.avif";
+  const pub = `https://api.skyra.id/img/g/${M.mirrorKey(u)}.avif`;
+  const logs = [];
+  let heads = 0;
+  const mk = (status, type) => async (url, init) => {
+    heads++;
+    assert.equal(init.method, "HEAD");
+    assert.equal(url, pub);
+    return { status, headers: { get: (k) => (k === "content-type" ? type : null) } };
+  };
+  const base = { ...deps(dir, fakeFetch(() => resp(AVIF))), log: (m) => logs.push(m) };
+  let t = 1_000_000;
+  // rute belum publik (HTML 404 dari proxy) → null, file tetap tersimpan, satu peringatan
+  assert.equal(await M.mirrorImage(u, { ...base, verify: M.verifyPublicUrl, verifyFetch: mk(404, "text/html"), now: () => t }), null);
+  assert.ok(fs.existsSync(path.join(dir, `${M.mirrorKey(u)}.avif`)));
+  assert.equal(logs.filter((l) => /TIDAK bisa dibuka/.test(l)).length, 1);
+  // masih dalam masa tunggu gagal → tidak HEAD lagi, tetap null
+  assert.equal(await M.mirrorImage(u, { ...base, verify: M.verifyPublicUrl, verifyFetch: mk(200, "image/avif"), now: () => t + 1000 }), null);
+  assert.equal(heads, 1);
+  // setelah masa tunggu: 200 + image/* → alamat cermin, lalu diingat (tanpa HEAD lagi)
+  t += 3 * 60 * 1000;
+  assert.equal(await M.mirrorImage(u, { ...base, verify: M.verifyPublicUrl, verifyFetch: mk(200, "image/avif"), now: () => t }), pub);
+  assert.equal(await M.mirrorImage(u, { ...base, verify: M.verifyPublicUrl, verifyFetch: mk(500, "text/html"), now: () => t + 1000 }), pub);
+  assert.equal(heads, 2);
+  // 200 tapi bukan gambar (halaman Cloudflare) → gagal; error jaringan → gagal, tidak melempar
+  M._resetMirrorState();
+  assert.equal(await M.verifyPublicUrl(pub, { env: {}, verifyFetch: mk(200, "text/html"), log: () => {}, now: () => 1 }), false);
+  M._resetMirrorState();
+  assert.equal(await M.verifyPublicUrl(pub, { env: {}, verifyFetch: async () => { throw new Error("ECONNREFUSED"); }, log: () => {}, now: () => 1 }), false);
+  // sakelar darurat
+  M._resetMirrorState();
+  assert.equal(await M.verifyPublicUrl(pub, { env: { IMAGE_MIRROR_VERIFY: "off" }, verifyFetch: async () => { throw new Error("tidak boleh dipanggil"); } }), true);
+  M._resetMirrorState();
+});
+
+test("IMAGE_MIRROR_MAX_PER_RUN kosong = bawaan 20, bukan 0", () => {
+  assert.equal(M.maxPerRun({}), 20);
+  assert.equal(M.maxPerRun({ IMAGE_MIRROR_MAX_PER_RUN: "" }), 20);
+  assert.equal(M.maxPerRun({ IMAGE_MIRROR_MAX_PER_RUN: "  " }), 20);
+  assert.equal(M.maxPerRun({ IMAGE_MIRROR_MAX_PER_RUN: "0" }), 0);
+  assert.equal(M.maxPerRun({ IMAGE_MIRROR_MAX_PER_RUN: "5" }), 5);
 });
