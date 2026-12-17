@@ -25,6 +25,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { decideEvent, buildEmail, eventTimeMs, EVENT_COLUMN, MAX_EVENT_AGE_MS, FAIL_MAX_AGE_MS, DEFAULT_SUPPORT_WA } from "./buyer-email.js";
+import { isProductionEnv } from "./env-mode.js";
 
 const RESEND_URL = "https://api.resend.com/emails";
 const SEND_TIMEOUT_MS = 10_000;
@@ -82,8 +83,7 @@ export function mailConfig(env = process.env, bootMs = Date.now()) {
     sweepMs: Number.isFinite(sweep) && sweep >= 5000 ? sweep : 30_000,
     // Sama dengan sheet-sync.js: order saat SEMUA gateway masih sandbox
     // bukan order sungguhan → tidak dikirimi email.
-    production:
-      String(env.DOKU_ENV || "sandbox").toLowerCase() === "production" || String(env.IPAYMU_ENV || "sandbox").toLowerCase() === "production",
+    production: isProductionEnv(env),
   };
 }
 
@@ -429,7 +429,7 @@ export async function startEmailOutbox(env = process.env, deps = {}) {
     return null;
   }
   if (!cfg.production) {
-    log.log("✉️ Email pembeli: MATI (gateway masih sandbox — DOKU_ENV/IPAYMU_ENV bukan production)");
+    log.log("✉️ Email pembeli: MATI (mode uji coba — SKYRA_ENV bukan production)");
     return null;
   }
   if (cfg.startAtInvalid) log.warn("✉️ Email pembeli: MAIL_START_AT tidak valid — memakai waktu proses menyala");

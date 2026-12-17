@@ -11,6 +11,7 @@ import { supabase } from "./supabase.js";
 import { isManualOrder, pushManualOrderToSheet } from "./manual-order.js";
 import { receivedIdr, loadPaypalFeeSettings } from "./money.js";
 import { initialStocks, markPendingApplied } from "./manual-products.js";
+import { isProductionEnv } from "./env-mode.js";
 
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
@@ -21,9 +22,7 @@ const APPS_SCRIPT_SECRET = process.env.APPS_SCRIPT_SECRET;
 // swap. Now gated on EITHER gateway being production, because
 // active_payment_gateway can route through DOKU or iPaymu and either
 // path produces real settlement rows that belong in the sheet.
-const DOKU_IS_PRODUCTION = (process.env.DOKU_ENV || "sandbox").toLowerCase() === "production";
-const IPAYMU_IS_PRODUCTION = (process.env.IPAYMU_ENV || "sandbox").toLowerCase() === "production";
-const ANY_GATEWAY_IS_PRODUCTION = DOKU_IS_PRODUCTION || IPAYMU_IS_PRODUCTION;
+const ANY_GATEWAY_IS_PRODUCTION = isProductionEnv();
 
 // Merchant-absorbed fees (iPaymu QRIS 0.5%/0.7%, QRIS GoPay 0/0.7%) and the
 // PayPal DITERIMA rule live in src/money.js (env knobs IPAYMU_QRIS_FEE_PCT,

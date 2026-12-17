@@ -19,6 +19,7 @@
 
 import { receivedIdr, isIpaymuQris, PAYPAL_RATE_IDR } from "../money.js";
 import { callWithLockRetry } from "../apps-script-lock-retry.js";
+import { isProductionEnv } from "../env-mode.js";
 
 export { PAYPAL_RATE_IDR };
 const COUNTED = ["paid", "fulfilling", "done"];
@@ -53,7 +54,7 @@ export function jokiSheetRow(order, j, workerName = null, now = new Date()) {
 }
 
 function gatewayIsProduction(env = process.env) {
-  return (env.DOKU_ENV || "sandbox").toLowerCase() === "production" || (env.IPAYMU_ENV || "sandbox").toLowerCase() === "production";
+  return isProductionEnv(env);
 }
 
 export async function syncJokiSheet({ windowDays = 45, supabase, fetchImpl = fetch, env = process.env, lockSleep } = {}) {

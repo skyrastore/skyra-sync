@@ -24,6 +24,7 @@
 import { WIB_OFFSET_MS } from "./logic.js";
 import { receivedIdr, isIpaymuQris, PAYPAL_RATE_IDR } from "../money.js";
 import { callWithLockRetry } from "../apps-script-lock-retry.js";
+import { isProductionEnv } from "../env-mode.js";
 
 export { PAYPAL_RATE_IDR };
 const COUNTED = ["paid", "fulfilling", "done"];
@@ -66,9 +67,7 @@ export function heartSheetRow(order, h, workerName = null) {
 }
 
 function gatewayIsProduction(env = process.env) {
-  const doku = (env.DOKU_ENV || "sandbox").toLowerCase() === "production";
-  const ipaymu = (env.IPAYMU_ENV || "sandbox").toLowerCase() === "production";
-  return doku || ipaymu;
+  return isProductionEnv(env);
 }
 
 /**

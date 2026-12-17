@@ -967,7 +967,7 @@ test("fitur MATI saat semua gateway sandbox (order sandbox bukan order sungguhan
   assert.equal(r, null);
   assert.equal(timers, 0);
   assert.equal(db.calls.length, 0);
-  assert.match(logs[0], /sandbox/);
+  assert.match(logs[0], /uji coba/);
 });
 
 test("fitur AKTIF: timer dipasang, kunci API tidak pernah masuk log", async () => {
