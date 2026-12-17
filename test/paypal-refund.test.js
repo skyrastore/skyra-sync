@@ -240,7 +240,8 @@ test("refund_order (migrasi 2026121710): QRIS tetap, PayPal manual/wallet, Wise 
     create role service_role; create role anon; create role authenticated;
     create table public.orders (id uuid primary key, order_code text, status text, payment_method text, doku_channel text,
       total_idr numeric, admin_fee_idr numeric default 0, user_id uuid, payment_meta jsonb, refunded_at timestamptz, refund_mode text, refunded_by text, updated_at timestamptz);
-    create table public.wallet_log (user_id uuid, tx_type text, amount bigint, description text, order_id uuid);
+    -- Constraint jenis transaksi SAMA dengan live (wallet_tx_tx_type_check): 'refund_wallet' ditolak.
+    create table public.wallet_log (user_id uuid, tx_type text check (tx_type = any (array['topup','spend','refund','admin_add','admin_sub','bonus'])), amount bigint, description text, order_id uuid);
     create function public.refund_fee_idr(p_order orders) returns bigint language sql immutable as $$
       select case
         when p_order.payment_method = 'wallet' then 0
@@ -303,7 +304,7 @@ test("refund_order (migrasi 2026121710): QRIS tetap, PayPal manual/wallet, Wise 
   const r2 = await refund(pw, "wallet");
   assert.deepEqual([r2.fee_idr, r2.net_idr, r2.new_balance, r2.refund_usd], [0, 250000, 498250, null]);
   const tx = (await pg.query("select tx_type, amount::int amount from public.wallet_log where order_id=$1", [pw])).rows;
-  assert.deepEqual(tx, [{ tx_type: "refund_wallet", amount: 250000 }]);
+  assert.deepEqual(tx, [{ tx_type: "refund", amount: 250000 }]);
   assert.equal((await row(pw)).payment_meta.refund_idr, 250000);
   // PayPal wallet untuk tamu → ditolak seperti biasa
   const pg1 = await add({ method: "paypal", meta: PP });
