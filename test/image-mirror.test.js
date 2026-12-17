@@ -252,6 +252,7 @@ test("migrateSupplierImages: dry, limit, terkunci dilaporkan, Drive tidak disent
   const db = makeDb(rows());
   const r1 = await M.migrateSupplierImages({ supabase: db, limit: 2, sleepMs: 0 }, deps(dir, f));
   assert.deepEqual(r1.mirrored, ["mobile-a", "mobile-b"]);
+  assert.match(r1.sample, /^https:\/\/api\.skyra\.id\/img\/g\/[a-f0-9]{32}\.avif$/);
   assert.deepEqual(r1.pending, ["voucher-c", "rusak"]);
   const r2 = await M.migrateSupplierImages({ supabase: db, sleepMs: 0 }, deps(dir, f));
   assert.deepEqual(r2.mirrored, ["voucher-c"]);

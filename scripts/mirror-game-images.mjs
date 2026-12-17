@@ -37,6 +37,7 @@ try {
   } else {
     if (r.failed.length) console.log(`\nGagal: ${r.failed.join(", ")}`);
     if (r.pending.length) console.log(`\nBelum dikerjakan (kena --limit): ${r.pending.length}`);
+    if (r.sample) console.log(`\nCek satu dari luar VPS (harus 200 + content-type image/…):\n  curl -sI ${r.sample}`);
   }
   if (r.locked.length) console.log(`\n⚠️  Terkunci (image_locked) tapi masih alamat supplier, TIDAK diubah: ${r.locked.join(", ")}`);
   console.log(`\nRingkasan: ditemukan ${r.found} · dicerminkan ${r.mirrored.length} · gagal ${r.failed.length} · dilewati (terkunci) ${r.locked.length}${dry ? "" : ` · sisa ${r.pending.length}`}`);

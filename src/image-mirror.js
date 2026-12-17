@@ -269,7 +269,10 @@ export async function migrateSupplierImages({ supabase, dry = false, limit = Inf
     } else {
       const { error: upErr } = await supabase.from("games").update({ image_url: mirrored }).eq("id", g.id).eq("image_url", g.image_url);
       if (upErr) out.failed.push(g.slug);
-      else out.mirrored.push(g.slug);
+      else {
+        out.mirrored.push(g.slug);
+        out.sample ||= mirrored;
+      }
     }
     if (sleepMs > 0) await new Promise((r) => setTimeout(r, sleepMs));
   }
