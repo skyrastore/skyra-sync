@@ -83,3 +83,29 @@ test("email done tanpa kode (voucher / PLN): jujur 'being prepared', bukan 'comp
   const other = buildEmail({ ...base, game_slug: "mobile-free-fire", custom_data: {} }, "done");
   assert.match(other.text, /Good news/);
 });
+
+test("recheckResultCode: log yang melempar error tidak membuang kode yang sudah ketemu", async () => {
+  const { recheckResultCode } = await import("../src/result-code.js");
+  const code = await recheckResultCode({
+    check: async () => ({ voucher_code: "ABCD-1234-EFGH" }),
+    retries: 2,
+    waitMs: 0,
+    sleep: async () => {},
+    onAttempt: async () => {
+      throw new Error("log down");
+    },
+  });
+  assert.ok(code, "kode harus tetap dikembalikan");
+  const none = await recheckResultCode({
+    check: async () => {
+      throw new Error("supplier down");
+    },
+    retries: 2,
+    waitMs: 0,
+    sleep: async () => {},
+    onAttempt: async () => {
+      throw new Error("log down");
+    },
+  });
+  assert.equal(none, null);
+});

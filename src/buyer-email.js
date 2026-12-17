@@ -235,7 +235,7 @@ export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SIT
     // "completed" seolah kodenya sudah terkirim.
     const codePending = !resultCode && waitsForResultCode(order);
     const intro = codePending
-      ? `Your payment has been processed and your ${order.custom_data?.result_type === "pln_token" || resultTypeForSlug(order.game_slug) === "pln_token" ? "token" : "code"} is being prepared. It will appear on your order page. If it is not there within 15 minutes, please contact us with your order code.`
+      ? `Your payment has been processed and your ${order.custom_data?.result_type === "pln_token" || resultTypeForSlug(order.game_slug) === "pln_token" ? "token" : "code"} is being prepared. We will email it to you as soon as it is ready. If you have not received it within 15 minutes, please contact us with your order code.`
       : "Good news! Your order has been completed.";
     const codeHtml = resultCode
       ? `<div style="margin:16px 0;padding:16px;border:2px dashed #091840;border-radius:10px;background:#f5f7fc;text-align:center;">` +

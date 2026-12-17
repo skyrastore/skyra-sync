@@ -28,15 +28,24 @@ export function resultTypeForSlug(slug) {
 // Kode belum ada di jawaban confirm → tanya ulang lewat check-order beberapa kali.
 // check() → info order dari supplier; onAttempt({ attempt, found, keys?, error? }) untuk log.
 export async function recheckResultCode({ check, retries = 4, waitMs = 2500, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), onAttempt = async () => {} }) {
+  // Pencatatan log tidak boleh menggagalkan apa pun: kode yang SUDAH ketemu tetap
+  // dikembalikan, dan error log tidak boleh lolos keluar (supplier sudah dibayar).
+  const note = async (a) => {
+    try {
+      await onAttempt(a);
+    } catch {
+      /* log gagal → abaikan */
+    }
+  };
   for (let i = 0; i < retries; i++) {
     await sleep(waitMs);
     try {
       const info = await check();
       const code = pickResultCode(info);
-      await onAttempt({ attempt: i + 1, found: !!code, keys: Object.keys(info || {}) });
+      await note({ attempt: i + 1, found: !!code, keys: Object.keys(info || {}) });
       if (code) return code;
     } catch (err) {
-      await onAttempt({ attempt: i + 1, found: false, error: err?.message || String(err) });
+      await note({ attempt: i + 1, found: false, error: err?.message || String(err) });
     }
   }
   return null;
