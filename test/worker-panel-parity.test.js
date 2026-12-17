@@ -78,3 +78,19 @@ test("C5 notif Telegram assign: email pembeli tidak pernah ke grup worker (Joki 
   assert.match(HN.buildAssignMessage({ order: { order_code: "H1", phone: "0812" }, heart: { ...h, contact: "cici@example.com" } }), /WhatsApp — 0812/);
   assert.match(HN.buildAssignMessage({ order: { order_code: "H1" }, heart: { ...h, contact: "62811" } }), /WhatsApp — 62811/);
 });
+
+test("QC 17/12: catatan upah — panah di catatan biasa utuh, nama lebih panjang tetap disamarkan, email di tengah kontak dibuang", async () => {
+  const J = await import("../src/joki/logic.js");
+  const H = await import("../src/heart/logic.js");
+  for (const L of [J, H]) {
+    const f = L.financeNoteForWorker;
+    assert.equal(f("Koreksi 10 → 12 slot", "Ana", ["Budi"]), "Koreksi 10 → 12 slot");
+    assert.equal(f("Split out 3/7 slot (JK-1) → Budi", "Ana", ["Ana", "Budi"]), "Split out 3/7 slot (JK-1) → Worker lain");
+    assert.equal(f("Split in 3/7 slot (JK-1) ← Sudah Dihapus", "Ana", ["Ana"]), "Split in 3/7 slot (JK-1) ← Worker lain");
+    assert.equal(f("bareng Ana Maria", "Ana", ["Ana", "Ana Maria"]), "bareng Worker lain");
+    assert.equal(f("bonus Ana dan Rina  Putri", "Ana", ["Rina Putri"]), "bonus Ana dan Worker lain");
+    assert.equal(L.workerContact({ contact: "wa 0812 / a@b.com" }, { phone: "0812345" }), "0812345");
+    assert.equal(L.workerContact({ contact: "a@b" }, {}), null);
+    assert.equal(L.workerContact({ contact: "@igname" }, {}), "@igname");
+  }
+});
