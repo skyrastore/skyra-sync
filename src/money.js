@@ -140,7 +140,19 @@ export function paypalRefundUsd(order) {
   const total = storedUsd(meta.usd_total);
   if (base == null || base <= 0) return { usd: null, error: PAYPAL_NO_USD_MSG };
   if (total == null || base > total) return { usd: null, error: PAYPAL_USD_ODD_MSG };
-  return { usd: Math.round(base * 100) / 100, error: null };
+  // Order TANPA fee di atas harga (usd_base = usd_total: Heart / Joki Sky, USD pricelist):
+  // PayPal sudah memotong fee dari owner → yang dikembalikan dipotong perkiraan fee PayPal
+  // 5% + $0,30 (keputusan owner 17/12/2026). Dihitung dalam sen supaya pembulatannya sama
+  // persis dengan refund_order (SQL) dan lib/paypal-refund.ts di web.
+  if (base >= total) {
+    const totalCents = Math.round(total * 100);
+    const cents = totalCents - Math.round((totalCents * 5 + 3000) / 100);
+    if (cents <= 0) return { usd: null, error: PAYPAL_NO_USD_MSG, feeDeducted: true };
+    return { usd: cents / 100, error: null, feeDeducted: true };
+  }
+  const cents = Math.round(base * 100);
+  if (cents <= 0) return { usd: null, error: PAYPAL_NO_USD_MSG };
+  return { usd: cents / 100, error: null, feeDeducted: false };
 }
 
 /** Alasan refund dengan MODE ini ditolak karena metode bayar (cek sebelum antrean dibatalkan); null = boleh. */

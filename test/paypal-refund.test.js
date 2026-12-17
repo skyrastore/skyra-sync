@@ -77,9 +77,14 @@ test("refundMethodBlock: PayPal web boleh; Wise / legacy_wise / legacy_paypal di
 
 test("paypalRefundUsd: hanya usd_base tersimpan; kosong / bukan angka / > usd_total ditolak", () => {
   const P = (meta) => M.paypalRefundUsd({ payment_method: "paypal", payment_meta: meta });
-  assert.deepEqual(P({ usd_base: 6.45, usd_total: 7.07 }), { usd: 6.45, error: null });
-  assert.deepEqual(P({ usd_base: "6.45", usd_total: "7.07" }), { usd: 6.45, error: null });
-  assert.deepEqual(P({ usd_base: 3, usd_total: 3 }), { usd: 3, error: null }); // Heart/Joki: USD pricelist tanpa fee
+  assert.deepEqual(P({ usd_base: 6.45, usd_total: 7.07 }), { usd: 6.45, error: null, feeDeducted: false });
+  assert.deepEqual(P({ usd_base: "6.45", usd_total: "7.07" }), { usd: 6.45, error: null, feeDeducted: false });
+  // Heart/Joki (USD pricelist, tanpa fee di atas harga): dipotong perkiraan fee PayPal 5% + $0,30 (owner 17/12/2026)
+  assert.deepEqual(P({ usd_base: 3, usd_total: 3 }), { usd: 2.55, error: null, feeDeducted: true });
+  assert.equal(P({ usd_base: "2.90", usd_total: "2.90" }).usd, 2.45); // setengah sen dibulatkan ke atas, sama dengan SQL
+  assert.equal(P({ usd_base: 2.99, usd_total: 2.99 }).usd, 2.54);
+  assert.equal(P({ usd_base: 20, usd_total: 20 }).usd, 18.7);
+  assert.equal(P({ usd_base: 0.31, usd_total: 0.31 }).usd, null); // terlalu kecil → tidak ada yang dikirim balik
   for (const meta of [null, {}, { usd_total: 7.07 }, { usd_base: null, usd_total: 7.07 }, { usd_base: "abc", usd_total: 7.07 }, { usd_base: 0, usd_total: 7.07 }, { usd_base: true, usd_total: 7.07 }, { usd_base: "", usd_total: 7.07 }]) {
     const r = P(meta);
     assert.equal(r.usd, null, JSON.stringify(meta));
@@ -323,7 +328,7 @@ test("refund_order (migrasi 2026121710): QRIS tetap, PayPal manual/wallet, Wise 
   await assert.rejects(refund(await add({ method: "paypal", meta: { usd_base: 17.25, usd_total: 17.24 } }), "manual"), /exceeds usd_total/);
   await assert.rejects(refund(await add({ method: "paypal", meta: { usd_base: 17.25 } }), "manual"), /exceeds usd_total/);
   // Heart/Joki pricelist: usd_base = usd_total → boleh
-  assert.equal(Number((await refund(await add({ method: "paypal", meta: { usd_base: 3, usd_total: 3 } }), "manual")).refund_usd), 3);
+  assert.equal(Number((await refund(await add({ method: "paypal", meta: { usd_base: 3, usd_total: 3 } }), "manual")).refund_usd), 2.55); // pricelist: dipotong perkiraan fee PayPal
 
   // Wise, legacy_wise, legacy_paypal tetap ditolak (kedua mode)
   for (const m of ["wise", "legacy_wise", "legacy_paypal", "Wise"]) {
@@ -339,5 +344,16 @@ test("refund_order (migrasi 2026121710): QRIS tetap, PayPal manual/wallet, Wise 
   // hak akses: hanya service_role
   const acl = (await pg.query("select has_function_privilege('anon', 'public.refund_order(uuid,text,text,numeric)', 'execute') a, has_function_privilege('service_role', 'public.refund_order(uuid,text,text,numeric)', 'execute') s")).rows[0];
   assert.deepEqual([acl.a, acl.s], [false, true]);
+
+  // Heart/Joki (usd_base = usd_total): manual dipotong perkiraan fee PayPal 5% + $0,30; wallet tetap total_idr
+  for (const [usd, want] of [[3, 2.55], [2.9, 2.45], [2.99, 2.54], [20, 18.7]]) {
+    const id = await add({ method: "paypal", user: USER, total: 45000, meta: { method: "paypal", usd_base: usd, usd_total: usd, idr_total: 45000 } });
+    const r = await refund(id, "manual");
+    assert.deepEqual([r.ok, r.fee_idr, Number(r.refund_usd)], [true, 0, want], `pricelist $${usd}`);
+    assert.equal(Number(M.paypalRefundUsd({ payment_method: "paypal", payment_meta: { usd_base: usd, usd_total: usd } }).usd), want, "helper VPS = SQL");
+  }
+  await assert.rejects(refund(await add({ method: "paypal", user: USER, meta: { usd_base: 0.31, usd_total: 0.31 } }), "manual"), /no usd_base|check the amount/);
+  const hw = await refund(await add({ method: "paypal", user: USER, total: 45000, meta: { usd_base: 3, usd_total: 3 } }), "wallet");
+  assert.deepEqual([hw.fee_idr, hw.net_idr, hw.refund_usd], [0, 45000, null]);
   await pg.close();
 });
