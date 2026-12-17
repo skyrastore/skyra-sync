@@ -910,7 +910,8 @@ async function workerRatings(worker) {
   });
 }
 // Rincian upah satu bulan: kiriman (per order) + bonus/potongan/pembayaran. Tanpa harga jual.
-async function workerPayrollDetail(worker, p) {
+// admin = true → catatan asli; worker → nama worker lain di catatan disamarkan ("Worker lain").
+async function workerPayrollDetail(worker, p, { admin = false } = {}) {
   const month = /^\d{4}-\d{2}$/.test(String(p.month || "")) ? String(p.month) : L.monthKeyWib(new Date());
   // Satu set baris untuk ringkasan DAN rincian → angka per order = angka payrollMonthly
   // (order Migrated dilewati, kumulatif ≤ qty dipotong).
@@ -936,11 +937,13 @@ async function workerPayrollDetail(worker, p) {
     r.count += 1;
   }
   const { data: adj } = await supabase.from("heart_payroll_adjustments").select("kind, amount_idr, note, created_at").eq("worker_id", worker.id).eq("month", `${month}-01`).order("created_at");
+  const allNames = admin || !(adj || []).some((a) => a.note) ? [] : (await loadWorkers()).map((x) => x.name);
+  const noteOf = (n) => (admin ? n : L.financeNoteForWorker(n, worker.name, allNames));
   return ok("payroll_detail", {
     month,
     summary,
     orders: Object.values(byOrder).map((r) => ({ ...r, wage_idr: Math.round(r.wage_idr) })),
-    adjustments: (adj || []).map((a) => ({ kind: a.kind, amount_idr: Math.round(Number(a.amount_idr) || 0), note: a.note || null, created_at: a.created_at })),
+    adjustments: (adj || []).map((a) => ({ kind: a.kind, amount_idr: Math.round(Number(a.amount_idr) || 0), note: noteOf(a.note || null), created_at: a.created_at })),
   });
 }
 // Catatan worker ke pembeli (tampil di halaman order pembeli).
@@ -1819,7 +1822,7 @@ export const HEART_ADMIN_ACTIONS = {
   heart_payroll_detail: async (p) => {
     const w = await loadWorker(p.worker_id);
     if (!w) return refuse("Worker tidak ditemukan", 404);
-    return workerPayrollDetail(w, p);
+    return workerPayrollDetail(w, p, { admin: true });
   },
   heart_payroll: async (p) => {
     const w = await loadWorker(p.worker_id);

@@ -47,3 +47,34 @@ test("Pesan aksi worker Heart & Joki berbahasa Indonesia", () => {
   assert.match(joki, /String\(p\.note \?\? ""\)\.trim\(\)\.slice\(0, 300\)/);
   assert.match(heart, /String\(p\.note \?\? ""\)\.trim\(\)\.slice\(0, 300\)/);
 });
+
+// ── Batch C 17/12 ──
+test("C1 financeNoteForWorker: nama worker lain → 'Worker lain', nama sendiri utuh", () => {
+  for (const F of [JL.financeNoteForWorker, HL.financeNoteForWorker]) {
+    assert.equal(F("Split out 3/7 slot (SKY-1) → Elia", "Bayu", ["Bayu", "Elia"]), "Split out 3/7 slot (SKY-1) → Worker lain");
+    assert.equal(F("Resign split-in 2/5 slot (X) ← Nama Tak Dikenal", "Bayu", []), "Resign split-in 2/5 slot (X) ← Worker lain");
+    assert.equal(F("Split in 1/2 slot (X) ← Bayu", "Bayu", ["Bayu", "Elia"]), "Split in 1/2 slot (X) ← Bayu");
+    // nama sendiri yang memuat nama worker lain tidak rusak; kata lain yang memuat nama tidak ikut
+    assert.equal(F("bonus Ana Maria, bukan ana; banana", "Ana Maria", ["Ana", "Ana Maria"]), "bonus Ana Maria, bukan Worker lain; banana");
+    assert.equal(F("Payment for December 2026", "Bayu", ["Bayu", "Elia"]), "Payment for December 2026");
+    assert.equal(F(null, "Bayu", ["Elia"]), null);
+    assert.equal(F("a.b (Elia)", "Bayu", ["E.*", "Elia"]), "a.b (Worker lain)");
+  }
+});
+
+test("C5 notif Telegram assign: email pembeli tidak pernah ke grup worker (Joki & Heart)", async () => {
+  const JN = await import("../src/joki/notify.js");
+  const HN = await import("../src/heart/notify.js");
+  const j = { customer_name: "Ana", product_label: "Eden Run", login_method: "gandeng" };
+  const onlyEmail = JN.buildAssignMessage({ order: { order_code: "S1", email: "cici@example.com" }, j: { ...j, contact: "cici@example.com" } });
+  assert.match(onlyEmail, /Contact — —/);
+  assert.doesNotMatch(onlyEmail, /@cic|\*\*\*\*om|example/);
+  assert.match(JN.buildAssignMessage({ order: { order_code: "S1", phone: "081234567890", email: "cici@example.com" }, j: { ...j, contact: "cici@example.com" } }), /Contact — \+62\*\*\*\*\*890/);
+  assert.match(JN.buildAssignMessage({ order: { order_code: "S1" }, j: { ...j, contact: "081234567890" } }), /Contact — \+62\*\*\*\*\*890/);
+  const h = { product_type: "instant", qty: 100, customer_name: "Ana", friend_codes: [] };
+  const he = HN.buildAssignMessage({ order: { order_code: "H1", email: "cici@example.com" }, heart: { ...h, contact: "cici@example.com" } });
+  assert.match(he, /WhatsApp — —/);
+  assert.doesNotMatch(he, /example/);
+  assert.match(HN.buildAssignMessage({ order: { order_code: "H1", phone: "0812" }, heart: { ...h, contact: "cici@example.com" } }), /WhatsApp — 0812/);
+  assert.match(HN.buildAssignMessage({ order: { order_code: "H1" }, heart: { ...h, contact: "62811" } }), /WhatsApp — 62811/);
+});

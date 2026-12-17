@@ -1512,6 +1512,30 @@ test("Parity 16/12: admin rincian upah per order (jsky_payroll_detail) + batalka
   assert.match((await ADM.jsky_finance_delete({ id: rows[0].id, reason: "salah" }, adminActor)).message, /migrasi/);
 });
 
+test("Batch C 17/12 (C1): catatan finance di tab Upah worker tanpa nama worker lain; admin tetap nama asli", { skip }, async () => {
+  const t = await setupAll();
+  const bayu = await addWorker(t.db, "Bayu");
+  await addWorker(t.db, "Elia");
+  const at = "2026-12-10T05:00:00Z";
+  // catatan LAMA yang sudah tersimpan (split otomatis + ketikan admin) → disaring saat dibaca
+  await t.db.query(
+    `insert into public.jsky_finance (worker_id, happened_at, kind, amount_idr, note) values
+      ($1, $2, 'deduction', 5000, 'Split out 3/7 slot (SKY-1) → Elia'),
+      ($1, $2, 'bonus', 2000, 'Split in 3/7 slot (SKY-2) ← Sudah Dihapus'),
+      ($1, $2, 'bonus', 1000, 'bantu order elia, bonus untuk Bayu')`,
+    [bayu.id, at],
+  );
+  await A.computePayroll(bayu, { force: true });
+  const w = await A.JOKI_WORKER_ACTIONS.my_payroll_detail(bayu, { month: "2026-12" }, actorOf(bayu));
+  assert.equal(w.ok, true, w.message);
+  const notes = w.data.finance.map((f) => f.note).sort();
+  assert.deepEqual(notes, ["Split in 3/7 slot (SKY-2) ← Worker lain", "Split out 3/7 slot (SKY-1) → Worker lain", "bantu order Worker lain, bonus untuk Bayu"]);
+  assert.doesNotMatch(JSON.stringify(w.data), /Elia|Sudah Dihapus/i);
+  const adm = await A.JOKI_ADMIN_ACTIONS.jsky_payroll_detail({ worker_id: bayu.id, month: "2026-12" }, adminActor);
+  assert.ok(adm.data.finance.some((f) => f.note === "Split out 3/7 slot (SKY-1) → Elia"));
+  assert.ok(adm.data.finance.some((f) => f.note === "Split in 3/7 slot (SKY-2) ← Sudah Dihapus"));
+});
+
 test("Tahap 2 #4: GC file yatim joki-proof (> 2 jam tanpa baris aktif) + batas URL unggah 30/menit; GC hanya cron live", { skip }, async () => {
   const t = await setupAll();
   const bayu = await addWorker(t.db, "Bayu");

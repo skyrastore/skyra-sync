@@ -566,6 +566,25 @@ export function workerContact(h, order = {}) {
   }
   return null;
 }
+// Catatan finance untuk panel WORKER: nama worker lain tidak boleh ikut (catatan split otomatis
+// "… → Nama" / "← Nama", atau catatan ketikan admin yang menyebut nama). Disaring saat DIBACA
+// supaya catatan lama yang sudah tersimpan ikut aman. Admin tetap membaca catatan asli.
+const OTHER_WORKER_LABEL = "Worker lain";
+const escRx = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const nameRx = (n) => new RegExp(`(?<![\\p{L}\\p{N}])${escRx(n)}(?![\\p{L}\\p{N}])`, "giu");
+export function financeNoteForWorker(note, selfName, allNames = []) {
+  if (note == null) return note;
+  const self = String(selfName || "").trim();
+  const same = (a) => !!self && String(a).trim().toLowerCase() === self.toLowerCase();
+  // 1) Ekor panah catatan split: apa pun setelah → / ← adalah nama worker (juga worker yang sudah dihapus).
+  let s = String(note).replace(/([→←])\s*(.+)$/u, (m, arrow, nm) => (same(nm) ? m : `${arrow} ${OTHER_WORKER_LABEL}`));
+  // 2) Nama worker lain yang dikenal, sebagai kata utuh (nama sendiri dilindungi dulu).
+  const HOLD = "\u0000";
+  if (self) s = s.replace(nameRx(self), HOLD);
+  const others = [...new Set((allNames || []).map((n) => String(n || "").trim()).filter((n) => n.length >= 2 && !same(n)))].sort((a, b) => b.length - a.length);
+  for (const n of others) s = s.replace(nameRx(n), OTHER_WORKER_LABEL);
+  return self ? s.replaceAll(HOLD, self) : s;
+}
 export function nextResetAt(now = new Date(), resetHourWib = 15) {
   return new Date(skyDayStart(now, resetHourWib).getTime() + DAY_MS);
 }

@@ -6,6 +6,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { heartShadow } from "./enabled.js";
+import { workerContact } from "./logic.js";
 
 const API = "https://api.telegram.org";
 
@@ -97,7 +98,7 @@ export function buildAssignMessage({ order, heart, kind = "new", qtyOverride = n
   lines.push(`Nama — <b>${esc(heart.customer_name || "-")}</b>`);
   lines.push(`Order — <code>${esc(order.order_code)}</code>${heart.legacy_record_id ? ` (lama <code>${esc(heart.legacy_record_id)}</code>)` : ""}`);
   if (prevCode) lines.push(`Previous — <code>${esc(prevCode)}</code>`);
-  lines.push(`WhatsApp — ${esc(order.phone || heart.contact || "-")}`);
+  lines.push(`WhatsApp — ${esc(workerContact(heart, order) || "—")}`);
   lines.push("");
   const qty = qtyOverride ?? heart.qty;
   if (heart.product_type === "event") {
