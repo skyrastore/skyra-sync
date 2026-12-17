@@ -11,6 +11,8 @@
 // Pengiriman + klaim + batas harian ada di src/email-outbox.js.
 // ═══════════════════════════════════════════════════════════
 
+import { resultTypeForSlug } from "./result-code.js";
+
 export const EVENT_COLUMN = {
   paid: "email_paid_sent_at",
   done: "email_done_sent_at",
@@ -49,8 +51,7 @@ const ms = (v) => {
 };
 
 export function waitsForResultCode(order) {
-  const slug = String(order?.game_slug || "");
-  return slug.startsWith("voucher-") || slug.startsWith("ppob-token-pln");
+  return resultTypeForSlug(order?.game_slug) !== null;
 }
 
 const resultCodeOf = (order) => {
@@ -230,7 +231,12 @@ export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SIT
     const resultCode = label ? resultCodeOf(order) : "";
     const customer = resultCode && order.custom_data?.result_type === "pln_token" ? oneLine(order.custom_data?.result_customer_name, 120) : "";
     const keep = "Keep this code private. Do not share it with anyone.";
-    const intro = "Good news! Your order has been completed.";
+    // Voucher / token PLN yang kodenya belum ada setelah masa tunggu: jangan bilang
+    // "completed" seolah kodenya sudah terkirim.
+    const codePending = !resultCode && waitsForResultCode(order);
+    const intro = codePending
+      ? `Your payment has been processed and your ${order.custom_data?.result_type === "pln_token" || resultTypeForSlug(order.game_slug) === "pln_token" ? "token" : "code"} is being prepared. We will email it to you as soon as it is ready. If you have not received it within 15 minutes, please contact us with your order code.`
+      : "Good news! Your order has been completed.";
     const codeHtml = resultCode
       ? `<div style="margin:16px 0;padding:16px;border:2px dashed #091840;border-radius:10px;background:#f5f7fc;text-align:center;">` +
         `<div style="font-size:13px;color:#5b6475;margin-bottom:6px;">${escHtml(label)}</div>` +
@@ -240,10 +246,11 @@ export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SIT
         `</div>`
       : "";
     const codeText = resultCode ? `\n\n${label}: ${resultCode}${customer ? `\nCustomer name: ${customer}` : ""}\n${keep}` : "";
+    const heading = codePending ? "Your order is being prepared" : "Order completed";
     return {
-      subject: `Order completed — order ${code}`,
+      subject: codePending ? `Order update — order ${code}` : `Order completed — order ${code}`,
       html: layout({
-        heading: "Order completed",
+        heading,
         introHtml: para(intro),
         rowsHtml: row("Order code", code) + row("Item", product),
         extraHtml: codeHtml,
@@ -251,7 +258,7 @@ export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SIT
         button: "View your order",
         outroHtml: para("Thank you for shopping at Skyra Store."),
       }),
-      text: `Order completed\n\n${intro}\n\nOrder code: ${code}\nItem: ${product}${codeText}\n\nView your order: ${url}\n\nThank you for shopping at Skyra Store.${footerText}`,
+      text: `${heading}\n\n${intro}\n\nOrder code: ${code}\nItem: ${product}${codeText}\n\nView your order: ${url}\n\nThank you for shopping at Skyra Store.${footerText}`,
     };
   }
 
