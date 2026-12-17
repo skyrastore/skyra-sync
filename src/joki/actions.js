@@ -743,7 +743,8 @@ export async function computePayroll(worker, { force = false } = {}) {
 }
 
 /** Rincian upah satu bulan untuk worker sendiri (port tampilan getWorkerData lama): per order + finance. */
-async function workerPayrollDetail(w, p) {
+// admin = true → catatan finance asli (nama worker utuh); worker → nama worker lain disamarkan.
+async function workerPayrollDetail(w, p, { admin = false } = {}) {
   const month = String(p.month || "");
   if (!/^\d{4}-\d{2}$/.test(month)) return refuse("Bulan tidak valid", 400);
   const rows = [];
@@ -756,11 +757,12 @@ async function workerPayrollDetail(w, p) {
     const { data } = await sb().from("jsky_orders").select("order_id, legacy_record_id, customer_name, completed_at, queue_status").in("order_id", mine.slice(i, i + 200).map((r) => r.order_id));
     for (const j of data || []) js[j.order_id] = j;
   }
+  const allNames = admin ? [] : (await loadWorkers()).map((x) => x.name);
   return ok("payroll_detail", {
     month,
     summary: months.find((m) => m.monthKey === month) || null,
     orders: mine.map((r) => ({ order_id: r.order_id, order_code: meta[r.order_id]?.order_code || null, legacy_record_id: js[r.order_id]?.legacy_record_id || null, customer_name: js[r.order_id]?.customer_name || null, product_label: r.product_label, queue_status: js[r.order_id]?.queue_status || null, share_idr: r.share, rush_idr: r.rush, split: r.split })),
-    finance: fin.filter((f) => f.monthKey === month).map((f) => ({ kind: f.kind, amount_idr: Math.abs(f.amount_idr), note: f.note, happened_at: f.happened_at })),
+    finance: fin.filter((f) => f.monthKey === month).map((f) => ({ kind: f.kind, amount_idr: Math.abs(f.amount_idr), note: admin ? f.note : L.financeNoteForWorker(f.note, w.name, allNames), happened_at: f.happened_at })),
   });
 }
 
@@ -1691,7 +1693,7 @@ async function adminProofDelete(p, actor) {
 async function adminPayrollDetail(p) {
   const w = await loadWorker(p.worker_id);
   if (!w) return refuse("Worker tidak ditemukan.", 404);
-  return workerPayrollDetail(w, p);
+  return workerPayrollDetail(w, p, { admin: true });
 }
 
 // Notif Telegram "order baru" yang gagal terkirim (3 percobaan langsung habis) → dicoba lagi

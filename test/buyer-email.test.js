@@ -922,7 +922,7 @@ test("mailConfig: MAIL_FAIL_GRACE_MS, MAIL_SUPPORT_WA, MAIL_START_AT terlalu lam
   assert.equal(mailConfig({ MAIL_START_AT: iso(T0 + 61 * MIN) }, T0).startAtStale, false);
 });
 
-test("saat menyala: satu peringatan (Indonesia) untuk MAIL_START_AT yang terlalu lampau dan MAIL_DAILY_CAP tidak valid — tetap AKTIF", async () => {
+test("saat menyala: MAIL_START_AT lampau TANPA order tertunda → tidak ada peringatan MAIL_START_AT; MAIL_DAILY_CAP tidak valid tetap diperingatkan — tetap AKTIF", async () => {
   const warns = [];
   const timers = [];
   const db = makeDb({ orders: [] });
@@ -932,8 +932,8 @@ test("saat menyala: satu peringatan (Indonesia) untuk MAIL_START_AT yang terlalu
   );
   assert.ok(r?.outbox, "tidak diblokir");
   assert.equal(timers.length, 1);
-  assert.equal(warns.filter((w) => /MAIL_START_AT/.test(w)).length, 1);
-  assert.match(warns.find((w) => /MAIL_START_AT/.test(w)), /lebih dari 1 jam sebelum proses menyala/);
+  assert.deepEqual(await r.pendingCheck, { count: 0, truncated: false });
+  assert.equal(warns.filter((w) => /MAIL_START_AT/.test(w)).length, 0);
   assert.equal(warns.filter((w) => /MAIL_DAILY_CAP/.test(w)).length, 1);
   assert.match(warns.find((w) => /MAIL_DAILY_CAP/.test(w)), /tidak valid.*default 90/);
   assert.doesNotMatch(warns.join("\n"), /re_secret_value/);
@@ -976,14 +976,64 @@ test("fitur AKTIF: timer dipasang, kunci API tidak pernah masuk log", async () =
   const timers = [];
   const log = { log: (...a) => logs.push(a.join(" ")), warn: (...a) => logs.push(a.join(" ")), error: (...a) => logs.push(a.join(" ")) };
   const r = await startEmailOutbox(
-    { RESEND_API_KEY: "re_secret_value", IPAYMU_ENV: "production", MAIL_START_AT: "2026-12-17T00:00:00Z" },
+    { RESEND_API_KEY: "re_secret_value", IPAYMU_ENV: "production", MAIL_START_AT: new Date(Date.now() - 5 * MIN).toISOString() },
     { db, notifyAdmin: async () => {}, log, setInterval: (fn, ms) => { timers.push(ms); return 1; } },
   );
   assert.ok(r?.outbox);
   assert.deepEqual(timers, [30_000]);
-  assert.equal(db.calls.length, 0, "tidak ada query saat boot");
+  assert.equal(await r.pendingCheck, null);
+  assert.equal(db.calls.length, 0, "tidak ada query saat boot (MAIL_START_AT belum lampau)");
   assert.match(logs.join("\n"), /AKTIF/);
   assert.doesNotMatch(logs.join("\n"), /re_secret_value/);
+});
+
+test("C7 saat menyala (MAIL_START_AT lampau): peringatan hanya kalau ada order yang akan dikirimi email — satu baris berisi jumlah, tanpa kode/email, tanpa mengirim", async () => {
+  const now = Date.now();
+  const startAt = new Date(now - 3 * 24 * 60 * MIN).toISOString();
+  const env = { RESEND_API_KEY: "re_secret_value", IPAYMU_ENV: "production", MAIL_START_AT: startAt };
+  const run = async (db) => {
+    const out = [];
+    const log = { log: (...a) => out.push(a.join(" ")), warn: (...a) => out.push(a.join(" ")), error: (...a) => out.push(a.join(" ")) };
+    let fetched = 0;
+    const r = await startEmailOutbox(env, { db, notifyAdmin: async () => {}, log, fetchImpl: async () => { fetched++; return { status: 200 }; }, setInterval: () => 1 });
+    const p = await r.pendingCheck;
+    return { out, p, fetched };
+  };
+  // 2 jatuh tempo (paid + done); sisanya TIDAK dihitung: sudah dikirimi, sebelum MAIL_START_AT, > 24 jam, alamat tidak valid.
+  const rows = [
+    order({ id: "p1", order_code: "SKY-P1", email: "satu@example.com", paid_at: iso(now - 10 * MIN) }),
+    order({ id: "d1", order_code: "SKY-D1", email: "dua@example.com", status: "done", paid_at: iso(now - 30 * MIN), fulfilled_at: iso(now - 20 * MIN), email_paid_sent_at: iso(now - 29 * MIN) }),
+    order({ id: "s1", order_code: "SKY-S1", paid_at: iso(now - 10 * MIN), email_paid_sent_at: iso(now - 9 * MIN) }),
+    order({ id: "o1", order_code: "SKY-O1", paid_at: iso(now - 5 * 24 * 60 * MIN) }),
+    order({ id: "o2", order_code: "SKY-O2", paid_at: iso(now - 30 * 60 * MIN) }),
+    order({ id: "b1", order_code: "SKY-B1", email: "bukan-email", paid_at: iso(now - 10 * MIN) }),
+  ];
+  const db = makeDb({ orders: rows });
+  const a = await run(db);
+  assert.deepEqual(a.p, { count: 2, truncated: false });
+  const warn = a.out.filter((l) => /PERINGATAN/.test(l));
+  assert.equal(warn.length, 1);
+  assert.match(warn[0], /PERINGATAN — 2 order sejak MAIL_START_AT .* akan dikirimi/);
+  assert.doesNotMatch(a.out.join("\n"), /SKY-|example\.com|re_secret_value/);
+  assert.equal(a.out.filter((l) => /AKTIF — sapuan tiap 30 dtk, batas 90\/hari, hanya kejadian sejak /.test(l)).length, 1);
+  // baca saja: tidak ada email terkirim, tidak ada kolom email_*_sent_at yang berubah
+  assert.equal(a.fetched, 0);
+  assert.equal(db.calls.filter((c) => c.op !== "select").length, 0);
+  assert.equal(rows[0].email_paid_sent_at, null);
+  assert.equal(rows[1].email_done_sent_at, null);
+
+  // tidak ada yang tertunda → tidak ada baris tambahan, AKTIF tetap
+  const b = await run(makeDb({ orders: [rows[2], rows[3], rows[4]] }));
+  assert.deepEqual(b.p, { count: 0, truncated: false });
+  assert.equal(b.out.length, 1);
+  assert.match(b.out[0], /AKTIF/);
+
+  // query gagal / melempar → diam, proses tetap menyala
+  const broken = { from: () => { throw new Error("db mati"); } };
+  const c = await run(broken);
+  assert.equal(c.p, null);
+  assert.equal(c.out.length, 1);
+  assert.match(c.out[0], /AKTIF/);
 });
 
 test("sendViaResend: klasifikasi hasil, tidak pernah melempar", async () => {

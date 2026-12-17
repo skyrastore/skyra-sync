@@ -557,7 +557,8 @@ export function checkFriendCodes(values, special) {
 export const WORKER_QUEUE_STATUSES = ["preorder", "running", "paused", "expired"];
 // Catatan worker ke pembeli hanya boleh diubah selama order masih berjalan.
 export const WORKER_NOTE_STATUSES = ["waiting", "preorder", "running", "paused", "expired"];
-const EMAIL_LIKE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Email DI MANA PUN dalam teks kontak ("wa 0812… / a@b.com", "a@b") → kontak itu tidak dipakai (QC 17/12/2026).
+export const EMAIL_LIKE = /[^\s@]+@[^\s@]+/;
 // Kontak untuk worker: WA/handle saja. Email pembeli tidak pernah dikirim ke worker.
 export function workerContact(h, order = {}) {
   for (const v of [h?.contact, order?.phone]) {
@@ -565,6 +566,31 @@ export function workerContact(h, order = {}) {
     if (c && !EMAIL_LIKE.test(c)) return c;
   }
   return null;
+}
+// Catatan finance untuk panel WORKER: nama worker lain tidak boleh ikut (catatan split otomatis
+// "… → Nama" / "← Nama", atau catatan ketikan admin yang menyebut nama). Disaring saat DIBACA
+// supaya catatan lama yang sudah tersimpan ikut aman. Admin tetap membaca catatan asli.
+const OTHER_WORKER_LABEL = "Worker lain";
+const escRx = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export function financeNoteForWorker(note, selfName, allNames = []) {
+  if (note == null) return note;
+  const self = String(selfName || "").trim().replace(/\s+/g, " ");
+  const same = (a) => !!self && String(a).trim().replace(/\s+/g, " ").toLowerCase() === self.toLowerCase();
+  let s = String(note);
+  // 1) Ekor panah HANYA pada catatan split otomatis ("Split out …" / "Split in …", juga "Resign split-…"):
+  //    di situ apa pun setelah → / ← adalah nama worker (termasuk worker yang sudah dihapus).
+  //    Catatan ketikan admin seperti "Koreksi 10 → 12 slot" tidak disentuh (QC 17/12/2026).
+  if (/^\s*(resign\s+)?split[\s-]+(out|in)\b/i.test(s)) {
+    s = s.replace(/([→←])\s*(\S.*)$/u, (m, arrow, nm) => (same(nm) ? m : `${arrow} ${OTHER_WORKER_LABEL}`));
+  }
+  // 2) Nama yang dikenal, SATU kali jalan, terpanjang dulu, nama sendiri ikut di daftar:
+  //    "Ana Maria" dicocokkan sebelum "Ana", jadi nama sendiri yang lebih pendek tidak
+  //    melindungi nama orang lain yang lebih panjang. Spasi ganda di catatan ditoleransi.
+  const names = [...new Set([self, ...(allNames || [])].map((n) => String(n || "").trim().replace(/\s+/g, " ")).filter((n) => n.length >= 2))].sort((a, b) => b.length - a.length);
+  if (!names.length) return s;
+  const alt = names.map((n) => escRx(n).replace(/ /g, "\\s+")).join("|");
+  const rx = new RegExp(`(?<![\\p{L}\\p{N}])(?:${alt})(?![\\p{L}\\p{N}])`, "giu");
+  return s.replace(rx, (m) => (same(m) ? m : OTHER_WORKER_LABEL));
 }
 export function nextResetAt(now = new Date(), resetHourWib = 15) {
   return new Date(skyDayStart(now, resetHourWib).getTime() + DAY_MS);

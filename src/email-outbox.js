@@ -74,7 +74,8 @@ export function mailConfig(env = process.env, bootMs = Date.now()) {
     // tidak ada order lama yang ikut terkirim).
     startAtMs: Number.isFinite(parsed) ? parsed : bootMs,
     startAtInvalid: !!rawStart && !Number.isFinite(parsed),
-    // Jauh sebelum proses menyala → order lama sejak waktu itu ikut dikirimi email.
+    // Jauh sebelum proses menyala → order lama sejak waktu itu BISA ikut dikirimi email
+    // (saat menyala dihitung dulu; peringatan hanya kalau memang ada).
     startAtStale: Number.isFinite(parsed) && parsed < bootMs - START_AT_STALE_MS,
     dailyCap: capOk ? cap : DEFAULT_DAILY_CAP,
     dailyCapInvalid: !!rawCap && !capOk,
@@ -176,7 +177,26 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
     const seen = new Set();
     const rows = [];
     for (const r of results) for (const o of r.data || []) if (!seen.has(o.id)) { seen.add(o.id); rows.push(o); }
-    return { rows, failedComplete };
+    // truncated: ada query yang kena limit → jumlah sebenarnya bisa lebih banyak.
+    return { rows, failedComplete, truncated: results.some((r) => (r.data || []).length >= BATCH_LIMIT) };
+  }
+
+  // Hanya BACA (dipakai saat proses menyala): berapa order yang akan dikirimi email menurut
+  // aturan yang sama dengan sapuan (query + decideEvent). Tidak mengklaim, tidak mengirim,
+  // tidak mengubah state. Gagal baca → null. Dibatasi limit query (maks. 4 × 20 baris).
+  async function countPending(t = now()) {
+    try {
+      const sel = await selectCandidates(t);
+      if (sel.error) return null;
+      let count = 0;
+      for (const order of sel.rows) {
+        const d = decideEvent(order, { now: t, startAt: cfg.startAtMs });
+        if (d.event && !d.invalidEmail) count++;
+      }
+      return { count, truncated: !!sel.truncated };
+    } catch {
+      return null;
+    }
   }
 
   // Jumlah email yang sudah diklaim hari ini (UTC) — dibaca dari DB saat proses
@@ -416,7 +436,7 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
     }
   }
 
-  return { sweep, state };
+  return { sweep, state, countPending };
 }
 
 // Dipanggil sekali dari index.js. Tanpa RESEND_API_KEY: tidak ada query,
@@ -433,12 +453,6 @@ export async function startEmailOutbox(env = process.env, deps = {}) {
     return null;
   }
   if (cfg.startAtInvalid) log.warn("✉️ Email pembeli: MAIL_START_AT tidak valid — memakai waktu proses menyala");
-  if (cfg.startAtStale) {
-    log.warn(
-      `✉️ Email pembeli: PERINGATAN — MAIL_START_AT (${new Date(cfg.startAtMs).toISOString()}) lebih dari 1 jam sebelum proses menyala. ` +
-        `Order sejak waktu itu yang belum dikirimi email akan ikut dikirimi. Kalau tidak disengaja, ubah MAIL_START_AT lalu restart.`,
-    );
-  }
   if (cfg.dailyCapInvalid) log.warn(`✉️ Email pembeli: MAIL_DAILY_CAP tidak valid (harus angka ≥ 1) — memakai default ${cfg.dailyCap}/hari`);
   const db = deps.db || (await import("./supabase.js")).supabase;
   const notifyAdmin = deps.notifyAdmin || (await import("./telegram.js")).notifyAdmin;
@@ -447,8 +461,26 @@ export async function startEmailOutbox(env = process.env, deps = {}) {
     `✉️ Email pembeli: AKTIF — sapuan tiap ${Math.round(cfg.sweepMs / 1000)} dtk, batas ${cfg.dailyCap}/hari, ` +
       `hanya kejadian sejak ${new Date(cfg.startAtMs).toISOString()}`,
   );
+  // MAIL_START_AT adalah waktu go-live yang tetap → "jauh sebelum proses menyala" itu normal
+  // setelah hari pertama. Peringatan hanya dicetak kalau MEMANG ada order yang akan dikirimi
+  // email (hitungan baca-saja, tanpa kode order / alamat email). Tidak ditunggu: proses
+  // menyala tidak tertahan; query gagal → diam saja, sapuan berjalan seperti biasa.
+  const pendingCheck = cfg.startAtStale
+    ? outbox
+        .countPending()
+        .then((p) => {
+          if (p && p.count > 0) {
+            log.warn(
+              `✉️ Email pembeli: PERINGATAN — ${p.count}${p.truncated ? "+" : ""} order sejak MAIL_START_AT (${new Date(cfg.startAtMs).toISOString()}) belum dikirimi email dan akan dikirimi. ` +
+                `Kalau tidak disengaja, ubah MAIL_START_AT lalu restart.`,
+            );
+          }
+          return p;
+        })
+        .catch(() => null)
+    : Promise.resolve(null);
   const timer = (deps.setInterval || setInterval)(() => {
     outbox.sweep().catch((e) => log.error("[email] sapuan error:", e?.message || e));
   }, cfg.sweepMs);
-  return { outbox, timer };
+  return { outbox, timer, pendingCheck };
 }

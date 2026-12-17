@@ -109,6 +109,19 @@ test("#5 kiriman live pada order Migrated tercatat upah 0; history & rincian bul
   assert.equal(det.data.orders.find((o) => o.order_code === `QC-${seq}`).wage_idr, 10000);
 });
 
+// Batch C 17/12 (C1): catatan penyesuaian di tab Upah worker tanpa nama worker lain; admin tetap asli.
+test("C1 rincian upah Heart: nama worker lain di catatan disamarkan untuk worker, utuh untuk admin", { skip }, async () => {
+  const w = await worker(W1);
+  const month = L.monthKeyWib(new Date());
+  await db.query(`insert into public.heart_payroll_adjustments (worker_id, month, kind, amount_idr, note) values ($1, $2, 'bonus', 1500, 'gantikan Sari 2 hari (Budi)')`, [W1, `${month}-01`]);
+  const det = await A.HEART_WORKER_ACTIONS.my_payroll_detail(w, { month });
+  const mine = det.data.adjustments.find((a) => a.amount_idr === 1500);
+  assert.equal(mine.note, "gantikan Worker lain 2 hari (Budi)");
+  assert.doesNotMatch(JSON.stringify(det.data.adjustments), /Sari/);
+  const adm = await A.HEART_ADMIN_ACTIONS.heart_payroll_detail({ worker_id: W1, month }, admin);
+  assert.equal(adm.data.adjustments.find((a) => a.amount_idr === 1500).note, "gantikan Sari 2 hari (Budi)");
+});
+
 // ═══ #6 koreksi dibukukan di bulan kiriman asli ═══════════════
 test("#6 heart_adjust_delivery: bulan asli belum dibayar → koreksi di bulan asli; sudah dibayar → dibawa ke bulan berjalan", { skip }, async () => {
   const o = await newOrder({ qty: 100, type: "reguler", worker: W2 });

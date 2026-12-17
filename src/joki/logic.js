@@ -609,10 +609,37 @@ export const totalOutstanding = (months) => (months || []).reduce((a, m) => a + 
 const TAG_RE = /\[(Instagram|WhatsApp|Telegram|Facebook|Discord|Twitter|TikTok|Email)\]\s*|Pay:\w+\s*|\[(RETURNING|REORDER|Sched|EX|SPLIT|RUSH|INRUSH|GIFT|VC)[^\]]*\]\s*/gi;
 export const cleanNotes = (s) => String(s || "").replace(TAG_RE, "").trim();
 
+// Catatan finance untuk panel WORKER: nama worker lain tidak boleh ikut (catatan split otomatis
+// "… → Nama" / "← Nama", atau catatan ketikan admin yang menyebut nama). Disaring saat DIBACA
+// supaya catatan lama yang sudah tersimpan ikut aman. Admin tetap membaca catatan asli.
+const OTHER_WORKER_LABEL = "Worker lain";
+const escRx = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export function financeNoteForWorker(note, selfName, allNames = []) {
+  if (note == null) return note;
+  const self = String(selfName || "").trim().replace(/\s+/g, " ");
+  const same = (a) => !!self && String(a).trim().replace(/\s+/g, " ").toLowerCase() === self.toLowerCase();
+  let s = String(note);
+  // 1) Ekor panah HANYA pada catatan split otomatis ("Split out …" / "Split in …", juga "Resign split-…"):
+  //    di situ apa pun setelah → / ← adalah nama worker (termasuk worker yang sudah dihapus).
+  //    Catatan ketikan admin seperti "Koreksi 10 → 12 slot" tidak disentuh (QC 17/12/2026).
+  if (/^\s*(resign\s+)?split[\s-]+(out|in)\b/i.test(s)) {
+    s = s.replace(/([→←])\s*(\S.*)$/u, (m, arrow, nm) => (same(nm) ? m : `${arrow} ${OTHER_WORKER_LABEL}`));
+  }
+  // 2) Nama yang dikenal, SATU kali jalan, terpanjang dulu, nama sendiri ikut di daftar:
+  //    "Ana Maria" dicocokkan sebelum "Ana", jadi nama sendiri yang lebih pendek tidak
+  //    melindungi nama orang lain yang lebih panjang. Spasi ganda di catatan ditoleransi.
+  const names = [...new Set([self, ...(allNames || [])].map((n) => String(n || "").trim().replace(/\s+/g, " ")).filter((n) => n.length >= 2))].sort((a, b) => b.length - a.length);
+  if (!names.length) return s;
+  const alt = names.map((n) => escRx(n).replace(/ /g, "\\s+")).join("|");
+  const rx = new RegExp(`(?<![\\p{L}\\p{N}])(?:${alt})(?![\\p{L}\\p{N}])`, "giu");
+  return s.replace(rx, (m) => (same(m) ? m : OTHER_WORKER_LABEL));
+}
+
 /** Kartu order untuk panel worker — kolom whitelist (TANPA harga jual / voucher / kredensial). */
 // Kontak untuk worker (sama dengan Heart workerContact): WA / handle utuh, email pembeli TIDAK
-// pernah dikirim ke worker. Notif Telegram tetap memakai maskContact.
-const EMAIL_LIKE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// pernah dikirim ke worker. Notif Telegram memakai kontak yang sama, lalu di-maskContact.
+// Email DI MANA PUN dalam teks kontak ("wa 0812… / a@b.com", "a@b") → kontak itu tidak dipakai (QC 17/12/2026).
+export const EMAIL_LIKE = /[^\s@]+@[^\s@]+/;
 export function workerContact(j, order = {}) {
   for (const v of [j?.contact, order?.phone]) {
     const c = String(v || "").trim();

@@ -6,6 +6,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { heartShadow } from "./enabled.js";
+import { EMAIL_LIKE } from "./logic.js";
 
 const API = "https://api.telegram.org";
 
@@ -97,7 +98,9 @@ export function buildAssignMessage({ order, heart, kind = "new", qtyOverride = n
   lines.push(`Nama — <b>${esc(heart.customer_name || "-")}</b>`);
   lines.push(`Order — <code>${esc(order.order_code)}</code>${heart.legacy_record_id ? ` (lama <code>${esc(heart.legacy_record_id)}</code>)` : ""}`);
   if (prevCode) lines.push(`Previous — <code>${esc(prevCode)}</code>`);
-  lines.push(`WhatsApp — ${esc(order.phone || heart.contact || "-")}`);
+  // Urutan lama dipertahankan (nomor checkout dulu, baru kontak Heart); email tidak pernah ikut.
+  const wa = [order.phone, heart.contact].map((v) => String(v || "").trim()).find((c) => c && !EMAIL_LIKE.test(c));
+  lines.push(`WhatsApp — ${esc(wa || "—")}`);
   lines.push("");
   const qty = qtyOverride ?? heart.qty;
   if (heart.product_type === "event") {

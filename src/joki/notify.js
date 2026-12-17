@@ -9,7 +9,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { jokiShadow } from "./enabled.js";
-import { maskContact, cleanNotes } from "./logic.js";
+import { maskContact, cleanNotes, workerContact } from "./logic.js";
 import { giftLabel } from "./logic.js";
 
 const API = "https://api.telegram.org";
@@ -90,7 +90,9 @@ export function buildAssignMessage({ order, j, kind = "new", prevCode = null, sp
   lines.push(`Order — <code>${esc(order?.order_code || "")}</code>${j.legacy_record_id ? ` (lama <code>${esc(j.legacy_record_id)}</code>)` : ""}`);
   if (prevCode) lines.push(`Previous — <code>${esc(prevCode)}</code>`);
   if (split?.remaining) lines.push(`Sisa — <b>${split.remaining}/${split.total} slot</b>`);
-  lines.push(`Contact — ${esc(maskContact(j.contact || order?.phone || order?.email || ""))}`);
+  // Kontak aman-worker (sama dengan panel): email pembeli tidak pernah ke grup worker, walau dimask.
+  const wc = workerContact(j, order || {});
+  lines.push(`Contact — ${wc ? esc(maskContact(wc)) : "—"}`);
   const sched = j.schedule === "before" ? "Before Reset (today)" : "After Reset (setelah reset Sky)";
   lines.push(`⏰ Schedule — <b>${esc(sched)}</b>`);
   lines.push("");
