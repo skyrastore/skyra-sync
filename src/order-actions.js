@@ -21,6 +21,7 @@ import { supabase } from "./supabase.js";
 import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
 import { buyerCancelledUnpaid } from "./buyer-cancelled.js";
 import { reviveServiceQueue } from "./revive-service-queue.js";
+import { recordAlert } from "./admin-alerts.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { pushOrderToSheet, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
 import { isManualOrder, isLegacyManual, isLegacyNoRef, isLegacyWithRef } from "./manual-order.js";
@@ -191,7 +192,16 @@ async function confirmPaid(id, _extra, actor) {
   }
   // Antrean Heart/Joki yang ikut dibatalkan pembeli kembali "waiting" SEBELUM router
   // dipanggil (baris yang sama, tanpa worker → sama dengan order yang baru dibayar).
-  if (buyerCancelled) await reviveServiceQueue(id, supabase);
+  if (buyerCancelled) {
+    const rv = await reviveServiceQueue(id, supabase);
+    // Order sudah "paid" tapi antreannya gagal dihidupkan → jangan diam: owner harus tahu,
+    // karena router tidak akan memberi worker dan tombol tandai bayar sudah hilang (QC 17/12/2026).
+    if (rv?.failed?.length) {
+      sideEffect(id, "reviveAlert", () =>
+        recordAlert(`⚠️ Order ${order.order_code} sudah ditandai DIBAYAR (dibatalkan pembeli lalu dibayar), tapi antrean ${rv.failed.includes("heart_orders") ? "Heart" : "Joki"} GAGAL dihidupkan lagi. Order belum masuk antrean worker — cek di panel dan kabari CCH.`, { level: "important", title: "Antrean gagal dihidupkan" }),
+      );
+    }
+  }
   if (order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
     const { error } = await supabase.rpc("increment_voucher_usage", { p_code: order.voucher_code });
     if (error) console.error(`[admin:confirm_paid] increment_voucher_usage failed for ${order.voucher_code}:`, error.message);

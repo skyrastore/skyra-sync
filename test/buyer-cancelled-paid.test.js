@@ -252,3 +252,23 @@ test("gopay: pending tetap auto-konfirmasi, expired tetap alert KEDALUWARSA (tid
   assert.match(e.alerts[0], /KEDALUWARSA/);
   assert.deepEqual(decideGopayMatch([{ id: "x", status: "cancelled" }]), { action: "none" });
 });
+
+test("QC: reviveServiceQueue melaporkan kegagalan update antrean (bukan diam)", async () => {
+  const { reviveServiceQueue } = await import("../src/revive-service-queue.js");
+  const mk = (behaviour) => ({
+    from: (table) => ({
+      update: () => ({
+        eq: () => ({
+          eq: () => ({ select: async () => behaviour(table) }),
+          is: async () => ({ error: null }),
+        }),
+      }),
+    }),
+  });
+  const failed = await reviveServiceQueue("o1", mk((t) => (t === "heart_orders" ? { data: null, error: { message: "boom" } } : { data: [], error: null })));
+  assert.deepEqual(failed.failed, ["heart_orders"]);
+  assert.deepEqual(failed.revived, []);
+  const okRes = await reviveServiceQueue("o1", mk((t) => (t === "heart_orders" ? { data: [{ order_id: "o1" }], error: null } : { data: [], error: null })));
+  assert.deepEqual(okRes.revived, ["heart_orders"]);
+  assert.deepEqual(okRes.failed, []);
+});
