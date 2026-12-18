@@ -28,7 +28,8 @@ const APPS_SCRIPT_SECRET = () => process.env.APPS_SCRIPT_SECRET;
 export const GIFT_SLUG = "sky-via-gift";
 export const MANUAL_SLUG = "manual";
 // Order lama yang diimpor: hanya yang masuk RINGKASAN (sejak 03/12/2026).
-export const LEGACY_SINCE = "2026-12-03";
+// 18/12/2026: mundur ke 01/12 — pre-order 02/12 (jadwal kirim 18/12) tadinya tidak ikut ke panel.
+export const LEGACY_SINCE = "2026-12-01";
 
 export const isManualOrder = (o) => o?.order_source === "manual";
 export const isLegacyManual = (o) => isManualOrder(o) && o?.manual_meta?.origin === "sheet";
@@ -547,6 +548,15 @@ export async function handleManual(action, params, actor, deps = {}) {
 // Baris ORDER BY MANUAL sejak LEGACY_SINCE → orders origin 'sheet'.
 // Baris yang N-nya = order panel (manual_ref milik origin 'panel') dilewati
 // → tidak ada duplikat. Baris lama yang berubah di sheet ikut diperbarui.
+const wibDay = (iso) => new Date(Date.parse(iso) + 7 * 3600 * 1000).toISOString().slice(0, 10);
+// "GF-261202-120705-126" → 2026-12-02 12:07:05 WIB. Bukan pola itu → null.
+export function refTimeIso(ref) {
+  const m = /^[A-Z]{2,3}-(\d{2})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:-|$)/.exec(String(ref || ""));
+  if (!m) return null;
+  const d = new Date(`20${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}+07:00`);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 export function legacyRowToOrder(row, ref) {
   const { game, item } = splitLabel(row.produk);
   const gift = isGiftLabel(row.produk);
@@ -554,7 +564,11 @@ export function legacyRowToOrder(row, ref) {
   const qty = Math.min(100, Math.max(1, Math.floor(Number(row.qty) || 1)));
   const status = dbStatusFromSheet(row.status);
   const at = row.tgl_input || row.tanggal;
-  const atIso = at ? new Date(at).toISOString() : new Date().toISOString();
+  const dateIso = at ? new Date(at).toISOString() : new Date().toISOString();
+  // Kolom TANGGAL hanya berisi tanggal (jam 00:00). Jam sebenarnya ada di ID ORDER,
+  // supaya urutan order manual vs web di panel sesuai siapa yang order duluan.
+  const refIso = refTimeIso(ref);
+  const atIso = refIso && wibDay(refIso) === wibDay(dateIso) ? refIso : dateIso;
   const custom = { buyer_name: String(row.nama || "").trim() || "—" };
   if (gift && row.gifter) custom.gifter_code = String(row.gifter);
   const friendSudah = /SUDAH|LAMA/i.test(String(row.friend || ""));

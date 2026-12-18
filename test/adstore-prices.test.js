@@ -126,3 +126,38 @@ test("startAdstorePrices: jadwal env salah tidak membuat proses mati", () => {
   assert.ok(t);
   t.stop();
 });
+
+test("item baru: peringatan memuat nama + usul kategori tanpa harga; dipindah → info; tertahan → 1×/hari", async () => {
+  A._resetAdstoreAlerts();
+  const alerts = [];
+  const many = Array.from({ length: 15 }, (_, i) => ({ paket: `Item ${i + 1}`, kategori: i ? "EVENT" : "" }));
+  const pages = { "petit-planet": { ok: true, html: page([["300 Starberry", "75735"]]) } };
+  const d = deps({ pages, alerts, script: () => ({ success: true, changed: [], held: [], new_items: many, promoted: [{ paket: "Starberry XL", item: "Starberry Jumbo" }], blocked: [{ paket: "Sun Pack", reason: "tabel penuh" }], staging: "ok" }) });
+  const r = await A.checkSource(A.ADSTORE_SOURCES[3], d);
+  assert.equal(r.ok, true);
+  assert.equal(alerts.length, 3);
+  assert.match(alerts[0].text, /15 item belum dijual di web: Item 1 \(usul kategori: LAINNYA\), Item 2 \(usul kategori: EVENT\)/);
+  assert.match(alerts[0].text, /dan 3 lainnya/);
+  assert.match(alerts[0].text, /tab ITEM BARU/);
+  assert.equal(alerts[0].meta.kind, "adstore_new_item");
+  assert.match(alerts[1].text, /Starberry Jumbo sudah dipindahkan/);
+  assert.equal(alerts[1].meta.level, "info");
+  assert.match(alerts[2].text, /Sun Pack \(tabel penuh\)/);
+  for (const a of alerts) assert.doesNotMatch(a.text, /\d{4,}|Rp/, "peringatan tidak boleh memuat harga supplier");
+  // Jam berikutnya: tidak ada item baru lagi, yang tertahan masih sama → tidak ada notif tambahan.
+  const d2 = deps({ pages, alerts, script: () => ({ success: true, changed: [], held: [], new_items: [], promoted: [], blocked: [{ paket: "Sun Pack", reason: "tabel penuh" }], staging: "ok" }) });
+  await A.checkSource(A.ADSTORE_SOURCES[3], d2);
+  assert.equal(alerts.length, 3);
+});
+
+test("item baru: script lama (tanpa field baru) → tidak ada notif; tab gagal diproses → peringatan", async () => {
+  A._resetAdstoreAlerts();
+  const alerts = [];
+  const pages = { heartopia: { ok: true, html: page([["300 Heart Diamond", "82500"]]) } };
+  await A.checkSource(A.ADSTORE_SOURCES[1], deps({ pages, alerts }));
+  assert.equal(alerts.length, 0);
+  await A.checkSource(A.ADSTORE_SOURCES[1], deps({ pages, alerts, script: () => ({ success: true, changed: [], held: [], new_items: [], staging: "error: x" }) }));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].text, /ITEM BARU gagal diproses/);
+  assert.equal(A.listNames([1, 2, 3], String, 2), "1, 2, dan 1 lainnya");
+});
