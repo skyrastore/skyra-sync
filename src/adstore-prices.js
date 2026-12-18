@@ -156,6 +156,40 @@ async function alertOnce(src, kind, text, deps) {
   return true;
 }
 
+// Daftar nama untuk peringatan: paling banyak `max`, sisanya dijumlahkan.
+export function listNames(items, fmt, max = 12) {
+  const shown = items.slice(0, max).map(fmt);
+  return shown.join(", ") + (items.length > max ? `, dan ${items.length - max} lainnya` : "");
+}
+
+// Item baru di adstore (belum ada di sheet) ditampung Apps Script di tab ITEM BARU.
+// Peringatan TIDAK memuat harga — panel peringatan dilihat admin, harga supplier hanya di sheet owner.
+async function reportNewItems(src, data, deps) {
+  const rec = deps.recordAlert || recordAlert;
+  const fresh = Array.isArray(data?.new_items) ? data.new_items.filter((x) => x?.paket) : [];
+  const promoted = Array.isArray(data?.promoted) ? data.promoted.filter((x) => x?.paket) : [];
+  const blocked = Array.isArray(data?.blocked) ? data.blocked.filter((x) => x?.paket) : [];
+  if (fresh.length) {
+    // Tiap item hanya ditampung sekali, jadi peringatan ini tidak berulang tiap jam.
+    await rec(
+      `Item baru di adstore: ${src.label}\n${fresh.length} item belum dijual di web: ${listNames(fresh, (x) => `${x.paket} (usul kategori: ${x.kategori || "LAINNYA"})`)}.\nBuka tab ITEM BARU di sheet LPH: isi USD supaya tampil di web, atau beri status ABAIKAN.`,
+      { kind: "adstore_new_item", level: "important", title: `Item baru di adstore: ${src.label}` },
+    );
+  }
+  if (promoted.length) {
+    await rec(
+      `Item baru masuk tabel: ${src.label}\n${listNames(promoted, (x) => x.item || x.paket)} sudah dipindahkan ke tabel harga dan tampil di web setelah sinkron berikutnya.`,
+      { kind: "adstore_new_item", level: "info", title: `Item baru masuk tabel: ${src.label}` },
+    );
+  }
+  if (blocked.length) {
+    await alertOnce(src, "blocked", `Item baru belum bisa dipindahkan: ${src.label}\n${listNames(blocked, (x) => `${x.paket} (${x.reason || "cek tab ITEM BARU"})`)}. Cek kolom STATUS di tab ITEM BARU.`, deps);
+  }
+  if (typeof data?.staging === "string" && data.staging.startsWith("error")) {
+    await alertOnce(src, "staging", `Cek harga adstore: ${src.label}\nHarga sudah di-update, tapi tab ITEM BARU gagal diproses (${data.staging.slice(0, 120)}).`, deps);
+  }
+}
+
 export async function checkSource(src, deps = {}) {
   const read = await readSource(src, deps);
   if (!read.ok) {
@@ -177,6 +211,7 @@ export async function checkSource(src, deps = {}) {
   if (data?.low_coverage) {
     await alertOnce(src, "coverage", `Cek harga adstore: ${src.label}\nBanyak paket di sheet tidak ditemukan di adstore (${data.matched}/${data.rows}). Mungkin nama paket berubah — cek manual https://adstore.id/games/${src.slug}`, deps);
   }
+  await reportNewItems(src, data, deps);
   if (changed.length) console.log(`💲 adstore ${src.label}: ${changed.length} harga berubah → ${changed.map((c) => `${c.paket} ${c.old}→${c.new}`).join(", ")}`);
   return { slug: src.slug, ok: true, changed: changed.length, held: held.length };
 }
