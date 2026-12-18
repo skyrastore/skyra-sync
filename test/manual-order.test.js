@@ -113,7 +113,7 @@ test("payload sheet: status mapping & kolom yang boleh ditulis saja", () => {
   assert.equal(M.sheetStatus({ status: "done", refunded_at: "x" }), "CANCEL / REFUND");
 });
 
-test("impor lama: sejak 03/12, dedup N, order panel tidak terduplikasi, idempoten", async () => {
+test("impor lama: sejak 01/12, dedup N, order panel tidak terduplikasi, idempoten", async () => {
   db.tables.orders.length = 0;
   db.tables.orders.push({ id: "p1", order_code: "MN-261213-120000-AAAA", manual_ref: "MN-261213-120000-AAAA", order_source: "manual", manual_meta: { origin: "panel" }, status: "paid", total_idr: 40000, custom_data: {} });
   const rows = [
@@ -125,7 +125,7 @@ test("impor lama: sejak 03/12, dedup N, order panel tidak terduplikasi, idempote
   ];
   const deps = { fetchManualSheet: async () => ({ success: true, rows, catalog: [], gifters: [] }) };
   const a = await M.importLegacyManual(deps);
-  assert.equal(a.inserted, 3, "2 Sindi beda kunci + Levi; LoLen < 03/12 dilewati");
+  assert.equal(a.inserted, 3, "2 Sindi beda kunci + Levi; LoLen < 01/12 dilewati");
   assert.equal(a.skippedPanel, 1, "baris tulisan panel tidak diimpor ulang");
   assert.equal(a.skippedOld, 1);
   assert.equal(db.tables.orders.length, 4);
@@ -329,4 +329,24 @@ test("manual_create_multi: kunci bentrok tapi isian beda / sebagian → tolak, b
   assert.equal(r.ok, false);
   assert.equal(r.status, 409);
   assert.equal(db.tables.orders.length, 1);
+});
+
+test("impor lama: pre-order 02/12 ikut; jam order diambil dari ID ORDER (urutan manual vs web)", async () => {
+  db.tables.orders.length = 0;
+  const rows = [
+    { row: 16, tanggal: "2026-12-02T00:00:00+07:00", nama: "Kevy", produk: "SKY GIFT | Wondrous Snowflake", status: "PENDING", gifter: "SELRA 1", id_order: "GF-261202-120705-126", harga: 72500, qty: 1, friend: "SUDAH BERTEMAN", jadwal: "2026-12-18T15:00:00+07:00" },
+    { row: 60, tanggal: "2026-12-05T00:00:00+07:00", nama: "Beda Hari", produk: "SKY GIFT | Jeans", status: "PENDING", id_order: "GF-261204-235959-60", harga: 1000, qty: 1 },
+  ];
+  const a = await M.importLegacyManual({ fetchManualSheet: async () => ({ success: true, rows, catalog: [], gifters: [] }) });
+  assert.equal(a.inserted, 2);
+  assert.equal(a.skippedOld, 0);
+  const kevy = db.tables.orders.find((o) => o.manual_ref === "GF-261202-120705-126");
+  assert.equal(kevy.status, "paid");
+  assert.equal(kevy.created_at, "2026-12-02T05:07:05.000Z");
+  assert.equal(kevy.paid_at, "2026-12-02T05:07:05.000Z");
+  assert.equal(kevy.scheduled_send_at, "2026-12-18T08:00:00.000Z");
+  // ID dari hari lain → tetap pakai tanggal kolom (jam tidak diketahui).
+  assert.equal(db.tables.orders.find((o) => o.manual_ref === "GF-261204-235959-60").created_at, "2026-12-04T17:00:00.000Z");
+  assert.equal(M.refTimeIso("LEGACY-20261205-ABC-1"), null);
+  assert.equal(M.refTimeIso("MN-261218-104559-XHJD"), "2026-12-18T03:45:59.000Z");
 });
