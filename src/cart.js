@@ -132,7 +132,8 @@ export async function qrisPayable(db, cols, build) {
   // gagal baca DB biasa: "lookup_failed" + alert cek manual). Jangan pakai bentuk lama.
   if (state === "unknown") return { data: null, error: { code: "CART_SCHEMA_UNKNOWN", message: "cek kolom cart gagal — pencarian order dibatalkan" } };
   if (state === "missing") return build(base(), "total_idr");
-  const withCart = `${cols}, cart_id, cart_index, cart_size, cart_code, cart_total_idr, payment_meta`;
+  // payment_meta hanya ditambahkan bila pemanggil belum memintanya (jangan dobel di select).
+  const withCart = `${cols}, cart_id, cart_index, cart_size, cart_code, cart_total_idr${/(^|,)\s*payment_meta\s*(,|$)/.test(cols) ? "" : ", payment_meta"}`;
   const sel = () => db.from("orders").select(withCart).eq("payment_method", "qris_gopay");
   let singles;
   let carts;

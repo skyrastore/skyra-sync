@@ -154,7 +154,8 @@ test("cancel_pending satu baris → seluruh keranjang batal, voucher dilepas sek
   assert.match(r.message, /Keranjang dibatalkan \(3 item\)/);
   assert.deepEqual(st(), ["cancelled", "cancelled", "cancelled"]);
   assert.deepEqual([db.tables.vouchers_claimed[0].used_at, db.tables.vouchers_claimed[0].used_order_id], [null, null]);
-  assert.equal(db.tables.admin_audit_log.filter((a) => a.action === "cancel_pending").length, 3);
+  // batal dari baris BUKAN pertama: tepat satu baris audit per item (tidak dobel, tidak ada yang terlewat)
+  assert.deepEqual(db.tables.admin_audit_log.filter((a) => a.action === "cancel_pending").map((a) => a.order_id).sort(), [A, B, D].sort());
   for (const c of ["SKY-C-1", "SKY-C-2", "SKY-C-3"]) assert.equal(fx.filter((x) => x === `sheet:${c}:cancelled`).length, 1, c);
 });
 
