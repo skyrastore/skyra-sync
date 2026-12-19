@@ -31,16 +31,23 @@ function makeSupabase(orders, opts = {}) {
       };
     }
     const q = { _f: [] };
-    const chain = ["select", "eq", "gte", "lte", "or", "limit", "in", "maybeSingle"];
+    const chain = ["select", "eq", "gte", "lte", "or", "limit", "in", "maybeSingle", "is"];
     for (const m of chain) q[m] = (...a) => { q._f.push([m, a]); return q; };
     q.then = (res) => {
       const eqs = q._f.filter(([m]) => m === "eq").map(([, a]) => a);
+      // .is(kolom, null) — pencocokan QRIS sadar keranjang: order tunggal = cart_id is null,
+      // tagihan keranjang = cart_index 1 dengan nominal di cart_total_idr.
+      const iss = q._f.filter(([m]) => m === "is").map(([, a]) => a);
+      const isCartQuery = eqs.some(([k]) => k === "cart_index");
       const ins = q._f.find(([m]) => m === "in");
-      let rows = orders.filter((o) => eqs.every(([k, v]) => String(o[k]) === String(v)));
+      let rows = orders.filter((o) => eqs.every(([k, v]) => String(o[k]) === String(v)) && iss.every(([k, v]) => (v === null ? o[k] == null : o[k] === v)));
       if (ins) rows = rows.filter((o) => ins[1][1].includes(o.status));
       else if (q._f.some(([m]) => m === "or")) rows = rows.filter((o) => ["pending_payment", "expired"].includes(o.status));
       const gte = q._f.find(([m]) => m === "gte"); const lte = q._f.find(([m]) => m === "lte");
-      if (gte && lte) rows = orders.filter((o) => o.status === "pending_payment" && o.total_idr >= gte[1][1] && o.total_idr <= lte[1][1]);
+      if (gte && lte) {
+        const col = gte[1][0];
+        rows = orders.filter((o) => o.status === "pending_payment" && (isCartQuery ? o.cart_index === 1 : o.cart_id == null) && o[col] >= gte[1][1] && o[col] <= lte[1][1]);
+      }
       return Promise.resolve({ data: rows, error: null }).then(res);
     };
     return q;

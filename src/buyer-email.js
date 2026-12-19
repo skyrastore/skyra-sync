@@ -201,7 +201,11 @@ const para = (text) => `<p style="margin:0 0 12px;">${escHtml(text)}</p>`;
  * Bangun email untuk satu kejadian. event: "paid" | "done" | "fail";
  * variant (khusus fail): "failed" | "refunded".
  */
-export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SITE_URL, supportWa = DEFAULT_SUPPORT_WA } = {}) {
+// cartItems (khusus event "paid", order = baris PERTAMA keranjang): semua baris keranjang
+// ({ order_code, product_name, qty, total_idr }) → SATU email "payment received" yang
+// mendaftar tiap item; total = cart_total_idr (nominal satu pembayaran itu).
+export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SITE_URL, supportWa = DEFAULT_SUPPORT_WA, cartItems = null } = {}) {
+  if (event === "paid" && Array.isArray(cartItems) && cartItems.length > 0) return buildCartPaidEmail(order, cartItems, { siteUrl });
   const code = oneLine(order.order_code, 60);
   const product = productLine(order);
   const url = orderUrl(order, siteUrl);
@@ -283,4 +287,36 @@ export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SIT
   }
 
   throw new Error(`buildEmail: event tidak dikenal (${event})`);
+}
+
+function buildCartPaidEmail(order, cartItems, { siteUrl }) {
+  const code = oneLine(order.cart_code || order.order_code, 60);
+  const url = orderUrl({ order_code: code }, siteUrl);
+  const game = oneLine(order.game_name) || "Order";
+  const items = cartItems.map((it) => {
+    const qty = Math.max(1, Math.round(Number(it.qty) || 1));
+    return { label: `${oneLine(it.product_name) || "Item"}${qty > 1 ? ` × ${qty}` : ""}`, total: fmtIDR(it.total_idr) };
+  });
+  const total = fmtIDR(order.cart_total_idr ?? cartItems.reduce((n, it) => n + (Number(it.total_idr) || 0), 0));
+  const intro = "Thank you for your order! We have received your payment.";
+  const next = "We are processing your items. Each item is completed separately; you can follow the status on the order page.";
+  const count = `${items.length} item${items.length === 1 ? "" : "s"}`;
+  return {
+    subject: `Payment received — order ${code}`,
+    html: layout({
+      heading: "Payment received",
+      introHtml: para(intro),
+      rowsHtml:
+        row("Order code", code) + row("Game", game) + row("Items", count) +
+        items.map((it, i) => row(`Item ${i + 1}`, `${it.label} — ${it.total}`)).join("") +
+        row("Total paid", total),
+      url,
+      button: "View your order",
+      outroHtml: para(next),
+    }),
+    text:
+      `Payment received\n\n${intro}\n\nOrder code: ${code}\nGame: ${game}\nItems: ${count}\n` +
+      items.map((it, i) => `Item ${i + 1}: ${it.label} — ${it.total}`).join("\n") +
+      `\nTotal paid: ${total}\n\n${next}\n\nView your order: ${url}\n\n${FOOTER_1}\n${FOOTER_2}`,
+  };
 }

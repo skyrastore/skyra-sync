@@ -20,12 +20,20 @@
 // Env (VPS): RESEND_API_KEY (kosong = fitur MATI), MAIL_FROM, MAIL_REPLY_TO,
 // MAIL_START_AT, MAIL_DAILY_CAP, MAIL_SWEEP_INTERVAL_MS, MAIL_FAIL_GRACE_MS,
 // MAIL_SUPPORT_WA. Kunci API tidak pernah ditulis ke log.
+//
+// Keranjang (cart, 19/12/2026): SATU email "payment received" per keranjang yang mendaftar
+// semua item. Baris keranjang MANA PUN yang jatuh tempo "paid" boleh memicunya (jadi email
+// tidak hilang bila baris pertama sudah done lebih dulu); kunci kirim-sekali = kolom
+// email_paid_sent_at di baris PERTAMA (cart_id = id), diklaim atomik tanpa syarat status.
+// Baris lain baru ditandai SETELAH email keranjang benar-benar terkirim (atau ditolak
+// permanen). Email "completed" / "failed-refunded" tetap per item.
 // Butuh migrasi 2026121620_buyer_emails.sql; sebelum migrasi dijalankan
 // TIDAK ADA email yang dikirim.
 // ═══════════════════════════════════════════════════════════
 
 import { decideEvent, buildEmail, eventTimeMs, EVENT_COLUMN, MAX_EVENT_AGE_MS, FAIL_MAX_AGE_MS, DEFAULT_SUPPORT_WA } from "./buyer-email.js";
 import { isProductionEnv } from "./env-mode.js";
+import { cartColumnsReady, loadCartRows } from "./cart.js";
 
 const RESEND_URL = "https://api.resend.com/emails";
 const SEND_TIMEOUT_MS = 10_000;
@@ -34,6 +42,8 @@ const CONFIG_PAUSE_MS = 10 * 60 * 1000;
 const QUOTA_PAUSE_MS = 60 * 60 * 1000;
 const DEFAULT_DAILY_CAP = 90;
 export const FAIL_GRACE_MS = 15 * 60 * 1000;
+// Klaim email keranjang yang lebih tua dari ini dianggap sudah selesai (terkirim / dilepas).
+const CART_CLAIM_SETTLE_MS = 2 * 60 * 1000;
 const FAIL_SEEN_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 const START_AT_STALE_MS = 60 * 60 * 1000;
 // Jeda coba ulang per order setelah gagal sementara.
@@ -144,16 +154,25 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
   };
   const failGraceMs = Number.isFinite(cfg.failGraceMs) && cfg.failGraceMs >= 0 ? cfg.failGraceMs : FAIL_GRACE_MS;
 
+  const CART_COLS = ", cart_id, cart_index, cart_size, cart_code, cart_total_idr";
+  let cols = ORDER_COLS;
   const base = () =>
     db
       .from("orders")
-      .select(ORDER_COLS)
+      .select(cols)
       .not("email", "is", null)
       .neq("email", "")
       .or("order_source.is.null,order_source.neq.manual")
       .is("custom_data->>legacy_record_id", null);
 
   async function selectCandidates(t) {
+    // Kolom cart hanya diminta bila migrasi 2026121910 sudah di-apply.
+    // Cek kolom gagal (DB tidak terbaca) → sapuan ini dilewati seperti gagal baca biasa.
+    try {
+      cols = (await cartColumnsReady(db)) ? ORDER_COLS + CART_COLS : ORDER_COLS;
+    } catch (e) {
+      return { error: { code: "CART_SCHEMA_UNKNOWN", message: e?.message || "cek kolom cart gagal" } };
+    }
     const startIso = new Date(cfg.startAtMs).toISOString();
     // paid/done/refund: kejadian setelah MAIL_START_AT DAN belum lewat 24 jam.
     const freshIso = new Date(Math.max(cfg.startAtMs, t - MAX_EVENT_AGE_MS)).toISOString();
@@ -207,7 +226,10 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
     const dayIso = `${day}T00:00:00.000Z`;
     let total = 0;
     for (const col of Object.values(EVENT_COLUMN)) {
-      const { count, error } = await db.from("orders").select("id", { count: "exact", head: true }).gte(col, dayIso);
+      let q = db.from("orders").select("id", { count: "exact", head: true }).gte(col, dayIso);
+      // Keranjang: hanya baris pertama yang benar-benar dikirimi email "paid".
+      if (col === EVENT_COLUMN.paid && cols !== ORDER_COLS) q = q.or("cart_id.is.null,cart_index.eq.1");
+      const { count, error } = await q;
       if (error) return { error };
       total += Number(count || 0);
     }
@@ -257,12 +279,22 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
   }
 
   // plainFailed: email "not completed" hanya sah selama order MASIH failed tanpa refund.
-  async function claim(order, col, statuses, iso, plainFailed = false) {
-    let q = db.from("orders").update({ [col]: iso }).eq("id", order.id).is(col, null).in("status", plainFailed ? ["failed"] : statuses);
+  // anyStatus (klaim email keranjang di baris pertama): tanpa syarat status — baris pertama
+  // boleh saja sudah done; yang dijaga hanya "belum pernah diklaim".
+  async function claim(order, col, statuses, iso, plainFailed = false, anyStatus = false) {
+    let q = db.from("orders").update({ [col]: iso }).eq("id", order.id).is(col, null);
+    if (!anyStatus) q = q.in("status", plainFailed ? ["failed"] : statuses);
     if (plainFailed) q = q.is("refunded_at", null);
     const { data, error } = await q.select("id");
     if (error) return { error };
     return { won: Array.isArray(data) && data.length > 0 };
+  }
+
+  // Email keranjang sudah terkirim (atau ditolak permanen) → tandai semua baris lain supaya
+  // tidak dibaca ulang. Gagal menandai tidak membuat email ganda: kuncinya ada di baris pertama.
+  async function markCartPaidSent(cartId, iso) {
+    const { error } = await db.from("orders").update({ email_paid_sent_at: iso }).eq("cart_id", cartId).is("email_paid_sent_at", null);
+    if (error) log.error(`[email] tandai baris keranjang ${cartId} gagal:`, error.message);
   }
 
   async function release(order, col, iso) {
@@ -342,23 +374,55 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
         return { sent, skipped: "cap" };
       }
 
+      // Keranjang, email "paid": SATU email untuk seluruh keranjang. target = baris yang
+      // diklaim/dilepas (baris pertama keranjang); order tunggal: order itu sendiri.
+      let cartItems = null;
+      let target = order;
+      let backoffKeyOf = backoffKey;
+      const isCartPaid = d.event === "paid" && !!order.cart_id;
+      if (isCartPaid) {
+        const rows = await loadCartRows(db, order.cart_id, "id, order_code, product_name, qty, total_idr, cart_index, status, email_paid_sent_at");
+        const anchor = rows && rows.find((r) => r.id === order.cart_id);
+        if (!rows || !anchor || rows.length !== Number(order.cart_size)) {
+          // Gagal baca item keranjang → coba lagi di sapuan berikutnya (belum ada yang diklaim).
+          log.warn(`[email] ${order.order_code}: item keranjang belum terbaca — ditunda`);
+          handled++;
+          continue;
+        }
+        if (anchor.email_paid_sent_at) {
+          // Email keranjang sedang/sudah dikirim proses lain. Baris ini hanya ditandai bila
+          // klaim itu sudah lama (≥ 2 menit: pengirimnya pasti sudah selesai atau melepas).
+          if (order.id !== anchor.id && now() - Date.parse(anchor.email_paid_sent_at) >= CART_CLAIM_SETTLE_MS) {
+            const c = await claim(order, col, CLAIM_STATUSES[d.event], iso, plainFailed);
+            if (c.error) { log.error("[email] klaim gagal:", c.error.message); return { sent, skipped: "error" }; }
+          }
+          handled++;
+          continue;
+        }
+        backoffKeyOf = `cart:${order.cart_id}:paid`;
+        const cb = state.backoff.get(backoffKeyOf);
+        if (cb && now() < cb.nextAt) { handled++; continue; }
+        cartItems = rows;
+        target = { ...order, id: anchor.id, order_code: order.cart_code || anchor.order_code };
+      }
+
       // Bangun isi DULU: kalau template melempar error, belum ada yang diklaim.
       let mail;
       try {
-        mail = buildEmail(order, d.event, d.variant, { supportWa: cfg.supportWa });
+        mail = buildEmail(order, d.event, d.variant, { supportWa: cfg.supportWa, cartItems });
       } catch (e) {
         log.error(`[email] ${order.order_code}: gagal menyusun email ${d.event}:`, e?.message || e);
         handled++;
         continue;
       }
 
-      const c = await claim(order, col, CLAIM_STATUSES[d.event], iso, plainFailed);
+      const c = await claim(target, col, CLAIM_STATUSES[d.event], iso, plainFailed, isCartPaid);
       if (c.error) { log.error("[email] klaim gagal:", c.error.message); return { sent, skipped: "error" }; }
       handled++;
       if (!c.won) continue; // proses/sapuan lain sudah mengambilnya, atau status berubah
 
       const r = await sendViaResend(
-        { apiKey: cfg.apiKey, from: cfg.from, replyTo: cfg.replyTo, to: d.to, ...mail, idempotencyKey: `${order.order_code}-${d.event}${d.variant ? `-${d.variant}` : ""}` },
+        { apiKey: cfg.apiKey, from: cfg.from, replyTo: cfg.replyTo, to: d.to, ...mail, idempotencyKey: `${target.order_code}-${d.event}${d.variant ? `-${d.variant}` : ""}` },
         fetchImpl,
       );
 
@@ -367,13 +431,16 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
         retryStreak = 0;
         state.sentToday++;
         state.configAlerted = false; // Resend sehat lagi → 401/403 berikutnya diperingatkan lagi
-        state.backoff.delete(backoffKey);
+        state.backoff.delete(backoffKeyOf);
         state.failSeen.delete(order.id);
-        log.log(`[email] ${order.order_code}: ${d.event}${d.variant ? `/${d.variant}` : ""} terkirim`);
+        log.log(`[email] ${target.order_code}: ${d.event}${d.variant ? `/${d.variant}` : ""} terkirim`);
+        // Baru SEKARANG baris keranjang lain ditandai (email keranjangnya sudah terkirim).
+        if (isCartPaid) await markCartPaidSent(order.cart_id, iso);
       } else if (r.kind === "reject") {
         // 4xx (alamat ditolak, dsb.) — klaim dipertahankan, tidak dicoba lagi.
-        state.backoff.delete(backoffKey);
+        state.backoff.delete(backoffKeyOf);
         state.failSeen.delete(order.id);
+        if (isCartPaid) await markCartPaidSent(order.cart_id, iso);
         log.error(`[email] ${order.order_code}: ${d.event} DITOLAK Resend (HTTP ${r.status}${r.detail ? ` ${r.detail}` : ""}) — tidak dicoba lagi`);
       } else {
         // Sementara (jaringan/5xx), kuota (429) atau konfigurasi (401/403): lepas
@@ -381,8 +448,10 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
         // (24 jam; "failed" tanpa refund: 7 hari sejak dibayar).
         const at = eventTimeMs(order, d.event);
         const tooOld = Number.isFinite(at) && now() - at > (plainFailed ? FAIL_MAX_AGE_MS : MAX_EVENT_AGE_MS);
-        if (tooOld) log.error(`[email] ${order.order_code}: ${d.event} gagal (HTTP ${r.status}) dan kejadiannya sudah terlalu lama — berhenti mencoba`);
-        else await release(order, col, iso);
+        if (tooOld) {
+          log.error(`[email] ${order.order_code}: ${d.event} gagal (HTTP ${r.status}) dan kejadiannya sudah terlalu lama — berhenti mencoba`);
+          if (isCartPaid) await markCartPaidSent(order.cart_id, iso);
+        } else await release(target, col, iso);
         if (r.kind === "config") {
           state.pausedUntil = now() + CONFIG_PAUSE_MS;
           log.error(`[email] Resend menolak kredensial/domain (HTTP ${r.status}${r.detail ? ` ${r.detail}` : ""}) — jeda 10 menit`);
@@ -407,9 +476,9 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
         // Gagal sementara untuk SATU order: beri jeda order ini (5 menit, berlipat
         // sampai 1 jam) dan lanjut ke order berikutnya — satu email bermasalah
         // tidak boleh menahan antrean.
-        const prev = state.backoff.get(backoffKey);
+        const prev = state.backoff.get(backoffKeyOf);
         const delayMs = prev ? Math.min(prev.delayMs * 2, RETRY_BACKOFF_MAX_MS) : RETRY_BACKOFF_MIN_MS;
-        state.backoff.set(backoffKey, { nextAt: now() + delayMs, delayMs });
+        state.backoff.set(backoffKeyOf, { nextAt: now() + delayMs, delayMs });
         retried++;
         log.warn(
           `[email] ${order.order_code}: ${d.event} gagal sementara (HTTP ${r.status}${r.detail ? ` ${r.detail}` : ""}) — dicoba lagi ±${Math.round(delayMs / 60_000)} menit lagi`,

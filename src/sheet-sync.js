@@ -9,7 +9,8 @@ import { isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { isManualOrder, pushManualOrderToSheet } from "./manual-order.js";
-import { receivedIdr, loadPaypalFeeSettings } from "./money.js";
+import { receivedIdr, loadPaypalFeeSettings, storeAbsorbedFeeIdr } from "./money.js";
+import { cartFeeShares, loadCartRows } from "./cart.js";
 import { initialStocks, markPendingApplied } from "./manual-products.js";
 import { isProductionEnv } from "./env-mode.js";
 
@@ -424,7 +425,17 @@ export async function pushOrderToSheet(orderInput) {
   const paypalSettings = pm === "paypal" && !(Number(order.payment_meta?.usd_base) > 0)
     ? await loadPaypalFeeSettings(supabase)
     : {};
-  const diterimaIdr = receivedIdr(order, paypalSettings);
+  // Keranjang (cart) QRIS GoPay: fee MDR dihitung SEKALI dari total keranjang lalu dibagi
+  // ke tiap baris sesuai total barisnya (jumlah bagian = fee keranjang, tepat). Gagal baca
+  // baris lain → aturan per baris di money.js (tier tetap dari total keranjang).
+  let cartStoreFee;
+  if (order.cart_id && isQrisGopay) {
+    const cartRows = await loadCartRows(supabase, order.cart_id, "id, cart_index, total_idr");
+    if (cartRows && cartRows.length === Number(order.cart_size)) {
+      cartStoreFee = cartFeeShares(cartRows, (t) => storeAbsorbedFeeIdr({ payment_method: "qris_gopay", total_idr: t })).get(order.id);
+    }
+  }
+  const diterimaIdr = receivedIdr(order, paypalSettings, cartStoreFee == null ? {} : { storeFeeIdr: cartStoreFee });
   const storeFeeIdr = (Number(order.total_idr) || 0) - feeIdr - diterimaIdr;
 
   const body = {

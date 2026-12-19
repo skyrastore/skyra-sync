@@ -170,9 +170,11 @@ function stubDb(orders, audits) {
     }
     const src = table === "admin_audit_log" ? audits : orders;
     const q = { _f: [] };
-    for (const m of ["select", "eq", "gte", "lte", "or", "limit", "in"]) q[m] = (...a) => { q._f.push([m, a]); return q; };
+    for (const m of ["select", "eq", "gte", "lte", "or", "limit", "in", "is"]) q[m] = (...a) => { q._f.push([m, a]); return q; };
     q.then = (res) => {
       let rows = src.filter((o) => q._f.filter(([m]) => m === "eq").every(([, [k, v]]) => String(o[k]) === String(v)));
+      // .is(kolom, null) — dipakai pencocokan QRIS yang sadar keranjang (cart_id is null).
+      for (const [, [k, v]] of q._f.filter(([m]) => m === "is")) rows = rows.filter((o) => (v === null ? o[k] == null : o[k] === v));
       for (const [, [k, vs]] of q._f.filter(([m]) => m === "in")) rows = rows.filter((o) => vs.includes(o[k]));
       for (const [, [k, v]] of q._f.filter(([m]) => m === "gte")) rows = rows.filter((o) => o[k] == null || o[k] >= v);
       for (const [, [k, v]] of q._f.filter(([m]) => m === "lte")) rows = rows.filter((o) => o[k] <= v);

@@ -40,10 +40,17 @@ export function isIpaymuQris(order) {
 }
 
 /** Fee yang DIPOTONG dari uang masuk tanpa dibayar pembeli (MDR QRIS). */
+// Baris keranjang (cart) QRIS GoPay: pembayarannya SATU sebesar cart_total_idr, jadi tier
+// fee ditentukan total keranjang; tanpa data baris lain, fee baris = ceil(total baris × pct)
+// (sama dengan refund_fee_idr di DB). ORDER WEB memakai pembagian tepat (cartFeeShares di
+// cart.js) lewat opts.storeFeeIdr pada receivedIdr.
 export function storeAbsorbedFeeIdr(order) {
   const total = Number(order?.total_idr) || 0;
   if (isIpaymuQris(order)) return Math.ceil(total * (total > IPAYMU_QRIS_TIER_IDR ? IPAYMU_QRIS_FEE_PCT_HIGH : IPAYMU_QRIS_FEE_PCT));
-  if (method(order) === "qris_gopay") return total > QRIS_GOPAY_FEE_TIER_IDR ? Math.ceil(total * QRIS_GOPAY_FEE_PCT) : 0;
+  if (method(order) === "qris_gopay") {
+    const billed = order?.cart_id ? Number(order?.cart_total_idr) || total : total;
+    return billed > QRIS_GOPAY_FEE_TIER_IDR ? Math.ceil(total * QRIS_GOPAY_FEE_PCT) : 0;
+  }
   return 0;
 }
 
@@ -77,6 +84,8 @@ export function receivedIdr(order, settings = {}, opts = {}) {
     return usd != null ? Math.round(usd * PAYPAL_RATE_IDR) : total;
   }
   if (m === "wallet" || m === "wise" || m === "legacy_wise" || m === "manual" || m === "legacy_qris" || m === "") return total;
+  // opts.storeFeeIdr: bagian fee baris keranjang yang sudah dihitung tepat oleh pemanggil.
+  if (m === "qris_gopay" && Number.isFinite(opts.storeFeeIdr)) return total - Math.round(opts.storeFeeIdr);
   if (isIpaymuQris(order) || m === "qris_gopay") return total - storeAbsorbedFeeIdr(order);
   // iPaymu VA / retail, DOKU, lainnya: admin fee dibayar pembeli lalu dipotong gateway.
   return total - Math.round(Number(order?.admin_fee_idr) || 0);

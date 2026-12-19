@@ -11,6 +11,7 @@ import { supabase } from "./supabase.js";
 import { fulfillOrder, recheckUniPlayOrder } from "./fulfill.js";
 import { notifyNewOrder, notifyPaid, notifyFulfilled, notifyFailed, notifyAdmin } from "./telegram.js";
 import { pushOrderToSheet, pokeStockRecompute } from "./sheet-sync.js";
+import { cartSchemaState } from "./cart.js";
 
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 5000);
 
@@ -43,7 +44,12 @@ const pendingNotified = new Set();
 let lastSeenCreatedAt = new Date().toISOString();
 
 async function pollNewPendingOrders() {
-  const { data, error } = await supabase
+  // Keranjang (cart): satu keranjang = SATU kartu, diumumkan lewat baris pertamanya
+  // (notifyNewOrder menandai semua baris keranjang). Baris lain tidak ikut diambil, jadi
+  // tidak bisa memenuhi limit(20) dan menahan order lain. Cek kolom gagal → putaran dilewati.
+  const cartState = await cartSchemaState(supabase);
+  if (cartState === "unknown") return;
+  let q = supabase
     .from("orders")
     .select("*")
     .eq("status", "pending_payment")
@@ -51,9 +57,12 @@ async function pollNewPendingOrders() {
     // jangan kirim kartu "pending" sementara ke Telegram.
     .neq("payment_method", "wallet")
     .is("tg_pending_notified_at", null)
-    .gt("created_at", lastSeenCreatedAt)
-    .order("created_at", { ascending: true })
-    .limit(20);
+    // gte (bukan gt): order dengan created_at SAMA dengan penanda terakhir (baris-baris
+    // keranjang, dua checkout di milidetik yang sama) tidak boleh terlewat. Yang sudah
+    // diumumkan tersaring oleh tg_pending_notified_at + pendingNotified.
+    .gte("created_at", lastSeenCreatedAt);
+  if (cartState === "ready") q = q.or("cart_id.is.null,cart_index.eq.1");
+  const { data, error } = await q.order("created_at", { ascending: true }).limit(20);
 
   if (error) {
     console.error("Poll pending error:", error);
@@ -61,6 +70,9 @@ async function pollNewPendingOrders() {
   }
   if (!data?.length) return;
 
+  // Penanda hanya maju selama belum ada kartu yang gagal di putaran ini (data urut naik),
+  // supaya order yang gagal diumumkan tidak tertinggal di belakang penanda.
+  let canAdvance = true;
   for (const order of data) {
     if (pendingNotified.has(order.id)) continue;
     if (String(order.payment_method || "").toLowerCase() === "wallet") continue;
@@ -71,12 +83,13 @@ async function pollNewPendingOrders() {
       // notifyNewOrder stamps tg_pending_notified_at + tg_message_id on
       // success, so a pm2 restart no longer re-sends the card (#30).
       await notifyNewOrder(order);
-      if (order.created_at > lastSeenCreatedAt) lastSeenCreatedAt = order.created_at;
+      if (canAdvance && order.created_at > lastSeenCreatedAt) lastSeenCreatedAt = order.created_at;
     } catch (e) {
       console.error("notifyNewOrder error:", e);
       // Release so the next tick retries — admin shouldn't miss an order
       // because of one transient Telegram timeout.
       pendingNotified.delete(order.id);
+      canAdvance = false;
     }
   }
 }
@@ -272,4 +285,11 @@ export function startPoller() {
   setInterval(() => {
     fulfillingTick().catch((e) => console.error("Fulfilling tick error:", e));
   }, FULFILLING_POLL_INTERVAL_MS);
+}
+
+// Untuk tes (test/cart-poller.test.js).
+export const _pollNewPendingOrders = pollNewPendingOrders;
+export function _setLastSeenForTest(iso) {
+  lastSeenCreatedAt = iso;
+  pendingNotified.clear();
 }
