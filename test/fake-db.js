@@ -33,6 +33,7 @@ export function makeDb(tables) {
       },
       eq(c, v) { filters.push((r) => colVal(r, c) === v); return q; },
       neq(c, v) { filters.push((r) => colVal(r, c) !== v); return q; },
+      lt(c, v) { filters.push((r) => colVal(r, c) != null && colVal(r, c) < v); return q; },
       in(c, vs) { filters.push((r) => vs.includes(colVal(r, c))); return q; },
       is(c, v) { filters.push((r) => (v === null ? colVal(r, c) == null : colVal(r, c) === v)); return q; },
       order() { return q; },

@@ -25,10 +25,15 @@
 //     yang sama dan sudah tercatat 'matched' tidak dikonfirmasi lagi
 //     (kolom gopay_mutations.posted_at, migrasi 2026121610; tanpa kolom itu
 //     pengaman persisten dilewati dan perilaku lama tetap jalan).
+//   - Keranjang (cart, 19/12): satu keranjang ditagih SEKALI sebesar cart_total_idr.
+//     Nominal dicocokkan ke tagihan itu (baris pertama keranjang), TIDAK PERNAH ke
+//     total_idr baris keranjang (itu hanya pecahan tagihan). Konfirmasi baris pertama
+//     menandai seluruh keranjang (confirm_paid + trigger DB orders_cart_cascade).
 // ═══════════════════════════════════════════════════════════
 
 import crypto from "node:crypto";
 import { buyerCancelledUnpaid } from "./buyer-cancelled.js";
+import { qrisPayable, cartLabel } from "./cart.js";
 
 const MAX_BODY_BYTES = 4096;
 const RATE_LIMIT_PER_MIN = 30;
@@ -193,14 +198,13 @@ export function makeGopayNotifyHandler(deps) {
   }
 
   async function nearMissOrders(amount, since) {
-    const { data, error } = await supabase
-      .from("orders")
-      .select("order_code, total_idr, payment_meta")
-      .eq("payment_method", "qris_gopay")
-      .gte("total_idr", amount - 1000)
-      .lte("total_idr", amount + 1000)
-      .or(`status.eq.pending_payment,and(status.eq.expired,created_at.gte.${since})`)
-      .limit(10);
+    const { data, error } = await qrisPayable(supabase, "order_code, total_idr, payment_meta", (q, col) =>
+      q
+        .gte(col, amount - 1000)
+        .lte(col, amount + 1000)
+        .or(`status.eq.pending_payment,and(status.eq.expired,created_at.gte.${since})`)
+        .limit(10),
+    );
     if (error || !data) return [];
     return data.filter((o) => {
       const base = Number(o.payment_meta?.base_total_idr ?? (Number(o.total_idr) - Number(o.payment_meta?.unique_code_idr || 0)));
@@ -322,13 +326,9 @@ export function makeGopayNotifyHandler(deps) {
       // pembayaran BARU. Jangan diam: bila ada order lain yang masih menunggu bayar dengan
       // nominal sama, kabari admin supaya dicek manual (tetap tidak dikonfirmasi otomatis).
       try {
-        const { data: other } = await supabase
-          .from("orders")
-          .select("order_code")
-          .eq("payment_method", "qris_gopay")
-          .eq("status", "pending_payment")
-          .eq("total_idr", amount)
-          .limit(3);
+        const { data: other } = await qrisPayable(supabase, "order_code", (q, col) =>
+          q.eq("status", "pending_payment").eq(col, amount).limit(3),
+        );
         const others = (other || []).map((o) => o.order_code).filter((c) => c && c !== dup.order_code);
         if (others.length) {
           await alert(`💰 Notif QRIS GoPay <b>Rp${Number(amount).toLocaleString("id-ID")}</b> dianggap kiriman ulang (${esc(dup.order_code || "?")}), tapi ada order lain yang masih menunggu bayar dengan nominal sama: <code>${esc(others.join(", "))}</code>. Cek mutasi GoPay; kalau memang pembayaran baru, konfirmasi manual dari panel admin.`);
@@ -339,13 +339,14 @@ export function makeGopayNotifyHandler(deps) {
       return respond(res, 200, { ok: true, matched: false, duplicate: true, already: dup.order_code || null });
     }
     const since = new Date(Date.now() - EXPIRED_LOOKBACK_MS).toISOString();
-    const { data: rows, error } = await supabase
-      .from("orders")
-      .select("id, order_code, status, total_idr, created_at, custom_data")
-      .eq("payment_method", "qris_gopay")
-      .eq("total_idr", amount)
-      .or(`status.eq.pending_payment,and(status.eq.expired,created_at.gte.${since})`)
-      .limit(5);
+    // Tagihan QRIS bernominal sama persis: order tunggal (total_idr) + keranjang
+    // (cart_total_idr, baris pertama). Lihat qrisPayable di cart.js.
+    const { data: rows, error } = await qrisPayable(supabase, "id, order_code, status, total_idr, created_at, custom_data", (q, col) =>
+      q
+        .eq(col, amount)
+        .or(`status.eq.pending_payment,and(status.eq.expired,created_at.gte.${since})`)
+        .limit(5),
+    );
     if (error) {
       console.error("[gopay] lookup failed:", error.message);
       await logMutation(n, amount, "lookup_failed");
@@ -362,7 +363,7 @@ export function makeGopayNotifyHandler(deps) {
       const o = decision.order;
       console.log(`[gopay] ${amount} cocok dengan ${o.order_code} tapi order sudah expired, tidak dikonfirmasi otomatis`);
       await logMutation(n, amount, "unmatched", { candidates: [{ order_code: o.order_code, total_idr: Number(o.total_idr), status: o.status }] });
-      await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — nominalnya cocok dengan order <code>${esc(o.order_code)}</code> yang sudah KEDALUWARSA, jadi tidak dikonfirmasi otomatis. Kalau pembayaran ini memang untuk order itu, konfirmasi manual dari panel admin (Lainnya › Mutasi GoPay).`);
+      await alert(`💰 Uang masuk <b>${fmtIDR(amount)}</b> via QRIS GoPay — nominalnya cocok dengan order <code>${esc(o.order_code)}</code>${esc(cartLabel(o))} yang sudah KEDALUWARSA, jadi tidak dikonfirmasi otomatis. Kalau pembayaran ini memang untuk order itu, konfirmasi manual dari panel admin (Lainnya › Mutasi GoPay).`);
       return respond(res, 200, { ok: true, matched: false, candidates: 1, expired: o.order_code });
     }
 
@@ -370,14 +371,9 @@ export function makeGopayNotifyHandler(deps) {
       if (decision.action === "none") {
         // Notif telat/ganda untuk order yang barusan sudah dikonfirmasi → diam.
         const recent = new Date(Date.now() - RECENT_CONFIRM_MS).toISOString();
-        const { data: done } = await supabase
-          .from("orders")
-          .select("order_code")
-          .eq("payment_method", "qris_gopay")
-          .eq("total_idr", amount)
-          .in("status", ["paid", "fulfilling", "done"])
-          .gte("paid_at", recent)
-          .limit(1);
+        const { data: done } = await qrisPayable(supabase, "order_code", (q, col) =>
+          q.eq(col, amount).in("status", ["paid", "fulfilling", "done"]).gte("paid_at", recent).limit(1),
+        );
         if (done && done.length) {
           console.log(`[gopay] ${amount} already confirmed (${done[0].order_code}), notif ignored`);
           await logMutation(n, amount, "already", { order_code: done[0].order_code });
@@ -429,7 +425,7 @@ export function makeGopayNotifyHandler(deps) {
       return respond(res, 200, { ok: false, matched: true, order_code: order.order_code, message: result?.message });
     }
     const name = order.custom_data?.buyer_name || order.custom_data?.nickname || order.custom_data?.username || "";
-    await alert(`✅ Auto-konfirmasi QRIS GoPay <b>${fmtIDR(amount)}</b> → <code>${esc(order.order_code)}</code>${name ? " " + esc(name) : ""}`);
+    await alert(`✅ Auto-konfirmasi QRIS GoPay <b>${fmtIDR(amount)}</b> → <code>${esc(order.order_code)}</code>${esc(cartLabel(order))}${name ? " " + esc(name) : ""}`);
     console.log(`[gopay] auto-confirmed ${order.order_code} (${amount})`);
     await logMutation(n, amount, "matched", { order_code: order.order_code });
     return respond(res, 200, { ok: true, matched: true, order_code: order.order_code });

@@ -19,6 +19,7 @@ import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG, JOKI_PRODUCT_MSG, JOKI_SUPPLIER } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
 import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
+import { hasVoucherClaim, loadCartRows } from "./cart.js";
 import { buyerCancelledUnpaid } from "./buyer-cancelled.js";
 import { reviveServiceQueue } from "./revive-service-queue.js";
 import { recordAlert } from "./admin-alerts.js";
@@ -158,6 +159,8 @@ async function confirmPaid(id, _extra, actor) {
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (jokiConfirmBlocked(cur)) return refuseJoki();
+  // Keranjang: satu pembayaran untuk semua baris → seluruh keranjang ditandai sekaligus.
+  if (cur.cart_id) return confirmPaidCart(cur, keepMethod, actor);
   // Idempotent: a retried click (e.g. after a timeout) must not look like
   // a failure when the payment is already confirmed.
   if (["paid", "fulfilling", "done"].includes(cur.status)) return ok(`Sudah dibayar (status: ${cur.status})`, cur);
@@ -215,6 +218,81 @@ async function confirmPaid(id, _extra, actor) {
   return ok("Ditandai sudah bayar", order);
 }
 
+// ── confirm_paid untuk baris keranjang (cart) ──
+// Keputusan (owner 19/12/2026): menandai SATU baris keranjang sudah bayar = seluruh
+// keranjang, karena pembayarannya memang satu. Update dijalankan di baris PERTAMA
+// (cart_id = id baris pertama) supaya semua jalur mengunci baris yang sama lebih dulu;
+// trigger DB orders_cart_cascade menandai baris lain dalam transaksi yang sama (semua
+// atau tidak sama sekali — bila ada baris yang tidak bisa dibayar, tidak ada yang berubah).
+// Efek samping yang dihitung SEKALI per keranjang: pemakaian voucher & reservasi voucher.
+// Per baris: audit, kartu Telegram, push Sheet (tiap baris = satu baris ORDER WEB).
+const PAID_STATES = ["paid", "fulfilling", "done"];
+async function confirmPaidCart(cur, keepMethod, actor) {
+  const before = (await loadCartRows(supabase, cur.cart_id)) || [];
+  const n = before.length;
+  const anchor = before.find((r) => r.id === cur.cart_id);
+  if (!anchor || n !== Number(anchor.cart_size)) return refuse("Data keranjang tidak lengkap — cek manual", 409);
+  const tag = `keranjang ${anchor.cart_code}, ${n} item`;
+  if (before.every((r) => PAID_STATES.includes(r.status) || r.paid_at)) return ok(`Sudah dibayar (${tag})`, cur);
+  const paidAt = new Date().toISOString();
+  const preselect = anchor.game_slug === "sky-via-gift" && anchor.custom_data?.friend_preselected === true && !anchor.scheduled_send_at;
+  const { data: paidAnchor, error } = await supabase
+    .from("orders")
+    .update({
+      status: "paid",
+      paid_at: paidAt,
+      payment_method: keepMethod || keepsPaymentMethodOnConfirm(anchor) ? anchor.payment_method : "manual",
+      ...(preselect ? { friend_added_at: anchor.friend_added_at || paidAt, scheduled_send_at: paidAt } : {}),
+    })
+    .eq("id", anchor.id)
+    // Sama dengan order tunggal: hanya dari menunggu bayar / kedaluwarsa. Keranjang yang
+    // dibatalkan admin tidak bisa ditandai bayar.
+    .in("status", ["pending_payment", "expired"])
+    .select()
+    .maybeSingle();
+  const after = (await loadCartRows(supabase, cur.cart_id)) || [];
+  const allPaid = after.length === n && after.every((r) => PAID_STATES.includes(r.status) || r.paid_at);
+  if (!paidAnchor) {
+    if (allPaid) return ok(`Sudah dibayar (${tag})`, after.find((r) => r.id === cur.id) || cur);
+    if (error) console.error(`[admin:confirm_paid] keranjang ${anchor.cart_code} gagal:`, error.message);
+    const st = after.find((r) => r.id === anchor.id)?.status || anchor.status;
+    return refuse(`Tidak bisa dikonfirmasi (${tag}, status: ${st})${error ? ". Ada item keranjang yang tidak bisa ditandai bayar — tidak ada yang diubah." : ""}`);
+  }
+  if (!allPaid) {
+    // Tidak boleh terjadi (trigger DB menjamin serempak). Kalau terjadi: trigger belum
+    // terpasang → jangan diam.
+    sideEffect(anchor.id, "cartAlert", () =>
+      recordAlert(`⚠️ Keranjang ${anchor.cart_code}: baris pertama sudah DIBAYAR tapi ada item lain yang belum ikut. Cek migrasi 2026121910 (trigger orders_cart_cascade) dan tandai item lain secara manual.`, { level: "important", title: "Keranjang terbayar sebagian" }),
+    );
+  }
+  if (hasVoucherClaim(paidAnchor)) {
+    const { error: vErr } = await supabase.rpc("increment_voucher_usage", { p_code: paidAnchor.voucher_code });
+    if (vErr) console.error(`[admin:confirm_paid] increment_voucher_usage failed for ${paidAnchor.voucher_code}:`, vErr.message);
+  }
+  if (before.some((r) => r.status === "expired")) sideEffect(anchor.id, "reclaimVoucher", () => reclaimVoucherOnRevive(paidAnchor));
+  for (const row of after) {
+    const was = before.find((r) => r.id === row.id);
+    if (!was || was.status === row.status) continue;
+    await audit(actor, "confirm_paid", row.id, snap(was), snap(row));
+    sideEffect(row.id, "notifyPaid", () => notifyPaid(row));
+    sideEffect(row.id, "pushOrderToSheet", () => pushOrderToSheet(row));
+  }
+  return ok(`Ditandai sudah bayar (${tag})`, after.find((r) => r.id === cur.id) || paidAnchor);
+}
+
+// Baris keranjang lain yang ikut berubah (trigger DB) setelah satu baris dibatalkan:
+// catat audit + push Sheet per baris. Reservasi voucher dilepas pemanggil (sekali).
+async function afterCartCancelled(order, actor) {
+  const rows = (await loadCartRows(supabase, order.cart_id)) || [];
+  for (const row of rows) {
+    if (row.id === order.id || row.status !== "cancelled") continue;
+    await audit(actor, "cancel_pending", row.id, { status: "pending_payment" }, snap(row));
+    sideEffect(row.id, "renderCancelledCard", () => renderCancelledCard(row));
+    sideEffect(row.id, "pushOrderToSheet", () => pushOrderToSheet(row));
+  }
+  return rows.length;
+}
+
 // ── cancel_pending (Telegram: cancel → cancel_yes) ──
 async function cancelPending(id, _extra, actor) {
   const cur = await load(id);
@@ -236,6 +314,12 @@ async function cancelPending(id, _extra, actor) {
   await audit(actor, "cancel_pending", id, snap(cur), snap(order));
   sideEffect(id, "renderCancelledCard", () => renderCancelledCard(order));
   sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
+  // Keranjang belum dibayar: tagihannya satu → membatalkan satu baris = seluruh keranjang
+  // (trigger DB). Baris lain ikut dicatat & dikirim ke Sheet.
+  if (order.cart_id) {
+    const n = await afterCartCancelled(order, actor);
+    return ok(`Keranjang dibatalkan (${n} item)`, order);
+  }
   return ok("Order dibatalkan", order);
 }
 

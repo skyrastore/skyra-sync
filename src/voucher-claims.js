@@ -4,16 +4,20 @@
 //    kalau voucher itu sudah dipakai order lain → owner diberi peringatan (diskon dobel).
 //  - order DIBATALKAN admin → reservasi dilepas (sama seperti expirer).
 // VIP (voucher_discount_idr = 0) tidak pernah memesan reservasi → dilewati.
+// Keranjang (cart, 19/12/2026): SATU reservasi untuk seluruh keranjang, kuncinya cart_id
+// (= id baris pertama) — baris mana pun yang dioper ke sini memakai kunci yang sama.
 import { supabase as defaultDb } from "./supabase.js";
+import { hasVoucherClaim, voucherClaimKey } from "./cart.js";
 
-const hasClaim = (o) => !!(o && o.voucher_code && o.user_id && Number(o.voucher_discount_idr || 0) > 0);
+const hasClaim = (o) => !!(o && o.user_id && hasVoucherClaim(o));
 
 export async function reclaimVoucherOnRevive(order, deps = {}) {
   if (!hasClaim(order)) return { skipped: true };
   const db = deps.supabase || defaultDb;
   const now = new Date().toISOString();
-  const base = () => db.from("vouchers_claimed").update({ used_at: now, used_order_id: order.id }).eq("user_id", order.user_id).eq("voucher_code", order.voucher_code);
-  let { data, error } = await base().eq("used_order_id", order.id).select("voucher_code");
+  const key = voucherClaimKey(order);
+  const base = () => db.from("vouchers_claimed").update({ used_at: now, used_order_id: key }).eq("user_id", order.user_id).eq("voucher_code", order.voucher_code);
+  let { data, error } = await base().eq("used_order_id", key).select("voucher_code");
   if (!error && (!data || data.length === 0)) ({ data, error } = await base().is("used_at", null).select("voucher_code"));
   if (error) {
     console.error(`[voucher] reclaim gagal ${order.order_code}:`, error.message);
@@ -40,7 +44,7 @@ export async function releaseVoucherClaim(order, deps = {}) {
     .update({ used_at: null, used_order_id: null })
     .eq("user_id", order.user_id)
     .eq("voucher_code", order.voucher_code)
-    .eq("used_order_id", order.id);
+    .eq("used_order_id", voucherClaimKey(order));
   if (error) console.error(`[voucher] release gagal ${order.order_code}:`, error.message);
   return { ok: !error };
 }

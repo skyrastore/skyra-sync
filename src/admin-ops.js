@@ -25,6 +25,7 @@ import { postBalanceUpdate } from "./nightly-balance.js";
 import { fetchOwnerReport, isOwner, addExpense } from "./owner-report.js";
 import { withRequestClaim, parseRequestId, outcomeUnknown } from "./request-claim.js";
 import { buyerCancelledUnpaid } from "./buyer-cancelled.js";
+import { cartColumnsReady } from "./cart.js";
 
 // Produk/game Heart diatur dari menu Heart (pricelist & cutover), bukan dari toggle umum.
 export const HEART_GAME_SLUG = "heart-sky-service";
@@ -355,7 +356,10 @@ export async function handleOps(action, params, actor, deps = {}) {
       const force = p.force === true;
       let order = null;
       if (code) {
-        const { data: o } = await db.from("orders").select("id, order_code, status, total_idr, payment_method, paid_at, refunded_at").eq("order_code", code).maybeSingle();
+        // Keranjang (cart): yang ditagih = cart_total_idr (satu pembayaran untuk semua baris),
+        // bukan total_idr baris yang kodenya diketik admin.
+        const cartCols = (await cartColumnsReady(db)) ? ", cart_id, cart_size, cart_total_idr" : "";
+        const { data: o } = await db.from("orders").select(`id, order_code, status, total_idr, payment_method, paid_at, refunded_at${cartCols}`).eq("order_code", code).maybeSingle();
         if (!o) return refuse(`Order ${code} tidak ditemukan`, 404);
         // 'cancelled' hanya diterima bila order itu dibatalkan PEMBELI saat belum dibayar
         // (H2 17/12, buyer-cancelled.js); confirm_paid memeriksa hal yang sama lagi.
@@ -367,9 +371,10 @@ export async function handleOps(action, params, actor, deps = {}) {
         // membayar tanpa kode unik (base ≤ nominal < base + 1000, lihat nearMissOrders).
         // Selisih ≥ Rp1.000 = kemungkinan salah order → wajib centang "paksa".
         if (["pending_payment", "expired", "cancelled"].includes(o.status) && !force) {
-          const diff = Math.abs(Number(m.amount_idr || 0) - Number(o.total_idr || 0));
+          const billed = Number((o.cart_id ? o.cart_total_idr : o.total_idr) || 0);
+          const diff = Math.abs(Number(m.amount_idr || 0) - billed);
           if (diff >= 1000) {
-            return refuse(`Nominal mutasi Rp${Number(m.amount_idr || 0).toLocaleString("id-ID")} beda dengan total order Rp${Number(o.total_idr || 0).toLocaleString("id-ID")}. Centang "paksa" kalau memang benar.`, 409);
+            return refuse(`Nominal mutasi Rp${Number(m.amount_idr || 0).toLocaleString("id-ID")} beda dengan total ${o.cart_id ? `keranjang (${Number(o.cart_size) || "?"} item)` : "order"} Rp${billed.toLocaleString("id-ID")}. Centang "paksa" kalau memang benar.`, 409);
           }
         }
         order = o;

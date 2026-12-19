@@ -8,6 +8,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
+import { hasVoucherClaim } from "./cart.js";
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
@@ -663,8 +664,10 @@ export function refundBreakdown(order) {
   else if (order?.payment_method === "ipaymu" && /QRIS/i.test(order?.doku_channel || ""))
     fee = Math.ceil(total * (total > 100000 ? 0.007 : 0.005));
   // QRIS GoPay merchant: free up to Rp100k, 0.7% above (merchant-absorbed).
+  // Baris keranjang (cart): tier ditentukan total keranjang yang dibayar sekali
+  // (cart_total_idr), fee dihitung dari total baris — sama dengan refund_fee_idr di DB.
   else if (order?.payment_method === "qris_gopay")
-    fee = total > 100000 ? Math.ceil(total * 0.007) : 0;
+    fee = Number(order?.cart_total_idr ?? total) > 100000 ? Math.ceil(total * 0.007) : 0;
   else fee = Number(order?.admin_fee_idr || 0);
   return { fee, net: Math.max(0, total - fee) };
 }
@@ -1026,7 +1029,8 @@ async function handleCallback(cb) {
       // Bump vouchers.used_count on manual paid confirmation (fixes
       // skyrastore/skyra-marketplace#13). VIP vouchers (vip_mode=true)
       // land with voucher_discount_idr=0 — gate on >0 to skip them.
-      if (order.voucher_code && Number(order.voucher_discount_idr || 0) > 0) {
+      // Baris keranjang (cart): voucher dihitung walau bagian diskon baris ini 0 (hasVoucherClaim).
+      if (hasVoucherClaim(order)) {
         const { error: rpcErr } = await supabase.rpc("increment_voucher_usage", {
           p_code: order.voucher_code,
         });

@@ -18,6 +18,7 @@ import cron from "node-cron";
 import { supabase } from "./supabase.js";
 import { pushOrderToSheet } from "./sheet-sync.js";
 import { recoverStuckWalletOrders, walletSpendState } from "./wallet-recovery.js";
+import { cartColumnsReady, hasVoucherClaim, loadCartRows, voucherClaimKey } from "./cart.js";
 
 const EXPIRY_HOURS = Number(process.env.ORDER_EXPIRY_HOURS) || 24;
 // iPaymu payment links are created with expired=60 minutes (ipaymu.js),
@@ -35,7 +36,8 @@ export async function expireStaleOrders() {
   const cutoff = new Date(Date.now() - EXPIRY_HOURS * 60 * 60 * 1000).toISOString();
   const ipaymuCutoff = new Date(Date.now() - IPAYMU_EXPIRY_MINUTES * 60 * 1000).toISOString();
   const qrisCutoff = new Date(Date.now() - QRIS_GOPAY_EXPIRY_MINUTES * 60 * 1000).toISOString();
-  const COLS = "id, order_code, user_id, voucher_code, voucher_discount_idr, created_at, payment_method";
+  // Keranjang (cart): kolom cart_id hanya diminta bila migrasi 2026121910 sudah di-apply.
+  const COLS = "id, order_code, user_id, voucher_code, voucher_discount_idr, created_at, payment_method" + ((await cartColumnsReady(supabase)) ? ", cart_id" : "");
 
   // Fetch first so we can release vouchers + push sheet updates per row.
   // A bulk UPDATE would be faster but loses the per-row side effects.
@@ -83,8 +85,10 @@ export async function expireStaleOrders() {
     // di-expire diam-diam: pembeli sudah bayar. wallet-recovery.js yang
     // menanganinya (tandai paid / peringatan admin). Tanpa potongan → expire
     // seperti biasa; gagal baca → lewati putaran ini.
+    // Keranjang: potongan saldo dicatat sekali pada cart_id (= id baris pertama), jadi
+    // baris mana pun diperiksa terhadap potongan keranjangnya.
     if (String(order.payment_method || "").toLowerCase() === "wallet") {
-      const spend = await walletSpendState(order, { supabase });
+      const spend = await walletSpendState(order.cart_id ? { ...order, id: order.cart_id } : order, { supabase });
       if (spend !== "none") {
         console.warn(`[expirer] ${order.order_code} (wallet) dilewati: potongan saldo ${spend === "spent" ? "sudah ada" : "tidak bisa dicek"}`);
         continue;
@@ -97,7 +101,9 @@ export async function expireStaleOrders() {
     const { data: updated, error: updErr } = await supabase
       .from("orders")
       .update({ status: "expired" })
-      .eq("id", order.id)
+      // Keranjang: selalu lewat baris PERTAMA (cart_id = id baris pertama) supaya urutan
+      // kunci barisnya sama dengan konfirmasi bayar; baris lain ikut lewat trigger DB.
+      .eq("id", order.cart_id || order.id)
       .eq("status", "pending_payment")
       // Match telegram.js pattern: return every column so pushOrderToSheet
       // gets the full shape it expects. An explicit column list bit us
@@ -123,13 +129,16 @@ export async function expireStaleOrders() {
     // toward max_uses. Skip for VIP (voucher_discount_idr=0 with
     // voucher_code set is the marker) because VIP never reserves
     // per-user anyway.
-    if (order.voucher_code && order.user_id && Number(order.voucher_discount_idr || 0) > 0) {
+    // Keranjang: satu reservasi untuk seluruh keranjang (kunci = cart_id). Baris pertama
+    // yang di-expire di sini melepasnya; baris lain ikut expired lewat trigger DB dan
+    // dilewati di putaran loop berikutnya (update-nya tidak mengenai apa-apa).
+    if (order.user_id && hasVoucherClaim(order)) {
       const { error: relErr } = await supabase
         .from("vouchers_claimed")
         .update({ used_at: null, used_order_id: null })
         .eq("user_id", order.user_id)
         .eq("voucher_code", order.voucher_code)
-        .eq("used_order_id", order.id);
+        .eq("used_order_id", voucherClaimKey(order));
       if (relErr) {
         console.error(
           `[expirer] voucher release failed for ${order.order_code}:`,
@@ -148,6 +157,21 @@ export async function expireStaleOrders() {
         `[expirer] sheet push failed for ${order.order_code}:`,
         e?.message || e,
       );
+    }
+
+    // Keranjang: baris lain sudah ikut expired (trigger orders_cart_cascade) → kirim
+    // status mereka ke Sheet juga, karena loop ini tidak akan memprosesnya lagi.
+    if (updated.cart_id) {
+      const siblings = (await loadCartRows(supabase, updated.cart_id)) || [];
+      for (const row of siblings) {
+        if (row.id === updated.id || row.status !== "expired") continue;
+        flipped++;
+        try {
+          await pushOrderToSheet(row);
+        } catch (e) {
+          console.error(`[expirer] sheet push failed for ${row.order_code}:`, e?.message || e);
+        }
+      }
     }
   }
 

@@ -20,12 +20,17 @@
 // Env (VPS): RESEND_API_KEY (kosong = fitur MATI), MAIL_FROM, MAIL_REPLY_TO,
 // MAIL_START_AT, MAIL_DAILY_CAP, MAIL_SWEEP_INTERVAL_MS, MAIL_FAIL_GRACE_MS,
 // MAIL_SUPPORT_WA. Kunci API tidak pernah ditulis ke log.
+//
+// Keranjang (cart, 19/12/2026): SATU email "payment received" per keranjang, dikirim
+// lewat baris PERTAMA (cart_id = id) dan mendaftar semua item; baris lain hanya ditandai
+// selesai tanpa kirim. Email "completed" / "failed-refunded" tetap per item.
 // Butuh migrasi 2026121620_buyer_emails.sql; sebelum migrasi dijalankan
 // TIDAK ADA email yang dikirim.
 // ═══════════════════════════════════════════════════════════
 
 import { decideEvent, buildEmail, eventTimeMs, EVENT_COLUMN, MAX_EVENT_AGE_MS, FAIL_MAX_AGE_MS, DEFAULT_SUPPORT_WA } from "./buyer-email.js";
 import { isProductionEnv } from "./env-mode.js";
+import { cartColumnsReady, loadCartRows } from "./cart.js";
 
 const RESEND_URL = "https://api.resend.com/emails";
 const SEND_TIMEOUT_MS = 10_000;
@@ -144,16 +149,20 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
   };
   const failGraceMs = Number.isFinite(cfg.failGraceMs) && cfg.failGraceMs >= 0 ? cfg.failGraceMs : FAIL_GRACE_MS;
 
+  const CART_COLS = ", cart_id, cart_index, cart_size, cart_code, cart_total_idr";
+  let cols = ORDER_COLS;
   const base = () =>
     db
       .from("orders")
-      .select(ORDER_COLS)
+      .select(cols)
       .not("email", "is", null)
       .neq("email", "")
       .or("order_source.is.null,order_source.neq.manual")
       .is("custom_data->>legacy_record_id", null);
 
   async function selectCandidates(t) {
+    // Kolom cart hanya diminta bila migrasi 2026121910 sudah di-apply.
+    cols = (await cartColumnsReady(db)) ? ORDER_COLS + CART_COLS : ORDER_COLS;
     const startIso = new Date(cfg.startAtMs).toISOString();
     // paid/done/refund: kejadian setelah MAIL_START_AT DAN belum lewat 24 jam.
     const freshIso = new Date(Math.max(cfg.startAtMs, t - MAX_EVENT_AGE_MS)).toISOString();
@@ -207,7 +216,10 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
     const dayIso = `${day}T00:00:00.000Z`;
     let total = 0;
     for (const col of Object.values(EVENT_COLUMN)) {
-      const { count, error } = await db.from("orders").select("id", { count: "exact", head: true }).gte(col, dayIso);
+      let q = db.from("orders").select("id", { count: "exact", head: true }).gte(col, dayIso);
+      // Keranjang: hanya baris pertama yang benar-benar dikirimi email "paid".
+      if (col === EVENT_COLUMN.paid && cols !== ORDER_COLS) q = q.or("cart_id.is.null,cart_index.eq.1");
+      const { count, error } = await q;
       if (error) return { error };
       total += Number(count || 0);
     }
@@ -342,10 +354,29 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
         return { sent, skipped: "cap" };
       }
 
+      // Keranjang, email "paid": satu email untuk seluruh keranjang lewat baris pertama.
+      let cartItems = null;
+      if (d.event === "paid" && order.cart_id) {
+        if (order.id !== order.cart_id) {
+          // Bukan baris pertama → tandai selesai tanpa kirim (itemnya ada di email keranjang).
+          const c = await claim(order, col, CLAIM_STATUSES[d.event], iso, plainFailed);
+          if (c.error) { log.error("[email] klaim gagal:", c.error.message); return { sent, skipped: "error" }; }
+          handled++;
+          continue;
+        }
+        cartItems = await loadCartRows(db, order.cart_id, "order_code, product_name, qty, total_idr, cart_index");
+        if (!cartItems || cartItems.length !== Number(order.cart_size)) {
+          // Gagal baca item keranjang → coba lagi di sapuan berikutnya (belum ada yang diklaim).
+          log.warn(`[email] ${order.order_code}: item keranjang belum terbaca — ditunda`);
+          handled++;
+          continue;
+        }
+      }
+
       // Bangun isi DULU: kalau template melempar error, belum ada yang diklaim.
       let mail;
       try {
-        mail = buildEmail(order, d.event, d.variant, { supportWa: cfg.supportWa });
+        mail = buildEmail(order, d.event, d.variant, { supportWa: cfg.supportWa, cartItems });
       } catch (e) {
         log.error(`[email] ${order.order_code}: gagal menyusun email ${d.event}:`, e?.message || e);
         handled++;
