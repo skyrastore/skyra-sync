@@ -313,9 +313,12 @@ async function cancelPending(id, _extra, actor) {
     return refuse(`Tidak bisa dibatalkan (status: ${fresh?.status || cur.status}). Hanya order yang belum dibayar.`);
   }
   sideEffect(id, "releaseVoucher", () => releaseVoucherClaim(order));
-  await audit(actor, "cancel_pending", id, snap(cur), snap(order));
-  sideEffect(id, "renderCancelledCard", () => renderCancelledCard(order));
-  sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
+  // Keranjang: `order` = baris PERTAMA (yang di-update), belum tentu baris yang diklik.
+  // Audit ditulis untuk baris yang benar-benar di-update; baris lain (termasuk yang
+  // diklik) dicatat afterCartCancelled — tepat satu baris audit per item.
+  await audit(actor, "cancel_pending", order.id, snap(order.id === cur.id ? cur : { ...order, status: "pending_payment" }), snap(order));
+  sideEffect(order.id, "renderCancelledCard", () => renderCancelledCard(order));
+  sideEffect(order.id, "pushOrderToSheet", () => pushOrderToSheet(order));
   // Keranjang belum dibayar: tagihannya satu → membatalkan satu baris = seluruh keranjang
   // (trigger DB). Baris lain ikut dicatat & dikirim ke Sheet.
   if (order.cart_id) {

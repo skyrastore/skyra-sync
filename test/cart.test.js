@@ -266,6 +266,25 @@ test("gopay: cek kolom cart GAGAL (bukan 'kolom tidak ada') → pencarian digaga
   }
 });
 
+test("qrisPayable: payment_meta tidak diminta dua kali di select", async () => {
+  const selects = [];
+  const db = {
+    from: () => {
+      const q = {};
+      q.select = (cols) => { selects.push(cols); return q; };
+      for (const m of ["eq", "is", "gte", "lte", "or"]) q[m] = () => q;
+      q.limit = async () => ({ data: [], error: null });
+      return q;
+    },
+  };
+  await C.qrisPayable(db, "order_code, total_idr, payment_meta", (q) => q.limit(1));
+  await C.qrisPayable(db, "order_code", (q) => q.limit(1));
+  const withMeta = selects.filter((c) => c.startsWith("order_code, total_idr, payment_meta"));
+  assert.ok(withMeta.length >= 2);
+  for (const c of selects) assert.ok((c.match(/payment_meta/g) || []).length <= 1, c);
+  assert.ok(selects.some((c) => c.startsWith("order_code, cart_id") && c.endsWith(", payment_meta")));
+});
+
 // ── Email: satu "payment received" per keranjang ─────────────
 test("email keranjang: satu email mendaftar semua item, total = nominal satu pembayaran, tanpa data internal", () => {
   const anchor = {
