@@ -1057,13 +1057,14 @@ test("sendViaResend: klasifikasi hasil, tidak pernah melempar", async () => {
 });
 
 // ── Keranjang (cart): satu email "payment received" per keranjang ──
-test("outbox keranjang: SATU email paid lewat baris pertama (mendaftar semua item); baris lain ditandai tanpa kirim", async () => {
-  const cart = (i, over = {}) =>
-    order({
-      id: `c${i}`, order_code: `SKY-20261217-CART0${i}`, product_name: `Item ${i}`, qty: i, total_idr: 50041,
-      cart_id: "c1", cart_index: i, cart_size: 3, cart_code: "SKY-20261217-CART01", cart_total_idr: 150123, ...over,
-    });
-  const rows = [cart(2), cart(1), cart(3)];
+const cartRow = (i, over = {}) =>
+  order({
+    id: `c${i}`, order_code: `SKY-20261217-CART0${i}`, product_name: `Item ${i}`, qty: i, total_idr: 50041,
+    cart_id: "c1", cart_index: i, cart_size: 3, cart_code: "SKY-20261217-CART01", cart_total_idr: 150123, ...over,
+  });
+
+test("outbox keranjang: SATU email paid (mendaftar semua item); baris lain ditandai SETELAH terkirim; completed tetap per item", async () => {
+  const rows = [cartRow(2), cartRow(1), cartRow(3)];
   const single = order({ id: "s1", order_code: "SKY-20261217-SINGLE" });
   const db = makeDb({ orders: [...rows, single] });
   const sent = [];
@@ -1076,15 +1077,69 @@ test("outbox keranjang: SATU email paid lewat baris pertama (mendaftar semua ite
   assert.match(cartMail.body.text, /Item 1: Item 1 — Rp50\.041\nItem 2: Item 2 × 2 — Rp50\.041\nItem 3: Item 3 × 3 — Rp50\.041/);
   assert.match(cartMail.body.text, /Total paid: Rp150\.123/);
   assert.equal(sent.filter((m) => /CART0[23]/.test(m.body.subject)).length, 0);
-  // semua baris keranjang ditandai → sapuan berikutnya tidak mengirim apa-apa
   for (const r of rows) assert.equal(ts(r.email_paid_sent_at), T0, r.order_code);
   assert.deepEqual(await ob.sweep(), { sent: 0 });
   assert.equal(sent.length, 2);
-  // email "completed" tetap per item
   rows[0].status = "done";
   rows[0].fulfilled_at = new Date(T0).toISOString();
   assert.deepEqual(await ob.sweep(), { sent: 1 });
   assert.match(sent[2].body.subject, /^Order completed — order SKY-20261217-CART02/);
+});
+
+test("outbox keranjang: baris PERTAMA sudah done sebelum email paid terkirim → email keranjang TETAP dikirim (lewat baris lain), sekali", async () => {
+  const doneAt = new Date(T0 - 30_000).toISOString();
+  const rows = [cartRow(1, { status: "done", fulfilled_at: doneAt, email_done_sent_at: doneAt }), cartRow(2), cartRow(3)];
+  const db = makeDb({ orders: rows });
+  const sent = [];
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent) });
+  assert.deepEqual(await ob.sweep(), { sent: 1 });
+  assert.match(sent[0].body.subject, /^Payment received — order SKY-20261217-CART01/);
+  assert.match(sent[0].body.text, /Items: 3 items/);
+  for (const r of rows) assert.equal(ts(r.email_paid_sent_at), T0, r.order_code); // kunci di baris pertama + baris lain
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.equal(sent.length, 1);
+});
+
+test("outbox keranjang: kirim GAGAL sementara → tidak ada baris yang ditandai; dicoba lagi dan terkirim sekali", async () => {
+  const rows = [cartRow(1), cartRow(2), cartRow(3)];
+  const db = makeDb({ orders: rows });
+  let fail = true;
+  const sent = [];
+  let t = T0;
+  const fetchImpl = async (url, init) => {
+    if (fail) return { status: 500, json: async () => ({}) };
+    return okFetch(sent)(url, init);
+  };
+  const ob = outboxOf(db, { fetchImpl, now: () => t });
+  const r1 = await ob.sweep();
+  assert.equal(r1.sent, 0);
+  for (const r of rows) assert.equal(r.email_paid_sent_at ?? null, null, r.order_code); // tidak ada yang ditandai
+  // masih dalam jeda coba-ulang → tidak ada percobaan, tetap tidak ada yang ditandai
+  t = T0 + 60_000;
+  await ob.sweep();
+  for (const r of rows) assert.equal(r.email_paid_sent_at ?? null, null, r.order_code);
+  fail = false;
+  t = T0 + 6 * 60_000;
+  assert.deepEqual(await ob.sweep(), { sent: 1 });
+  assert.equal(sent.length, 1);
+  for (const r of rows) assert.equal(ts(r.email_paid_sent_at), t, r.order_code);
+});
+
+test("outbox keranjang: klaim email keranjang sedang dipegang proses lain → baris lain TIDAK ditandai dulu (baru setelah 2 menit)", async () => {
+  const claimedAt = new Date(T0 - 10_000).toISOString();
+  const rows = [cartRow(1, { email_paid_sent_at: claimedAt }), cartRow(2), cartRow(3)];
+  const db = makeDb({ orders: rows });
+  const sent = [];
+  let t = T0;
+  const ob = outboxOf(db, { fetchImpl: okFetch(sent), now: () => t });
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.equal(rows[1].email_paid_sent_at ?? null, null);
+  assert.equal(rows[2].email_paid_sent_at ?? null, null);
+  t = T0 + 3 * 60_000;
+  assert.deepEqual(await ob.sweep(), { sent: 0 });
+  assert.equal(sent.length, 0); // tidak pernah email kedua
+  assert.equal(ts(rows[1].email_paid_sent_at), t);
+  assert.equal(ts(rows[2].email_paid_sent_at), t);
 });
 
 test("outbox keranjang: item keranjang belum lengkap terbaca → ditunda, tidak ada yang diklaim/dikirim", async () => {

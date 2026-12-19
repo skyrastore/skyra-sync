@@ -58,28 +58,48 @@ export function cartFeeShares(rows, feeOfTotal) {
 }
 
 // ── Kolom cart sudah ada? (migrasi 2026121910) ───────────────
-// VPS versi ini boleh jalan SEBELUM migrasi di-apply: selama kolomnya belum ada, semua
-// query memakai bentuk lama (tanpa kolom cart) dan tidak ada order keranjang yang mungkin
-// ada. Hasil "ada" disimpan selamanya; "belum ada" dicek lagi tiap 5 menit.
+// VPS versi ini boleh jalan SEBELUM migrasi di-apply. cartSchemaState():
+//   "ready"   kolom cart ada → query sadar keranjang;
+//   "missing" Postgres/PostgREST menjawab TEGAS bahwa kolomnya tidak ada → belum mungkin
+//             ada order keranjang → bentuk query lama aman;
+//   "unknown" pengecekan gagal karena sebab lain (jaringan, DB down, fetch melempar) →
+//             pemanggil WAJIB menggagalkan pekerjaannya (JANGAN jatuh ke bentuk lama:
+//             dengan bentuk lama nominal uang masuk bisa cocok dengan pecahan satu baris
+//             keranjang).
+// "ready" disimpan selamanya; "missing" dicek lagi tiap 5 menit; "unknown" tidak disimpan.
 const READY_RECHECK_MS = 5 * 60 * 1000;
-const readyCache = new WeakMap(); // db → { ready, at }
+const readyCache = new WeakMap(); // db → { state, at }
 const isMissingColumn = (error) =>
-  !!error && (error.code === "42703" || error.code === "PGRST204" || /cart_(id|index|size|code|total_idr)/i.test(String(error.message || "")));
+  !!error && (error.code === "42703" || (error.code === "PGRST204" && /cart_id/i.test(String(error.message || ""))) || /column .*cart_id.* does not exist/i.test(String(error.message || "")));
 
-export async function cartColumnsReady(db, now = Date.now()) {
-  if (!db) return false;
+export async function cartSchemaState(db, now = Date.now()) {
+  if (!db) return "unknown";
   const hit = readyCache.get(db);
-  if (hit && (hit.ready || now - hit.at < READY_RECHECK_MS)) return hit.ready;
-  let ready = false;
+  if (hit && (hit.state === "ready" || now - hit.at < READY_RECHECK_MS)) return hit.state;
+  let state;
   try {
     const { error } = await db.from("orders").select("cart_id").limit(1);
-    if (!error) ready = true;
-    else if (!isMissingColumn(error)) return false; // gagal baca sementara → jangan di-cache
+    if (!error) state = "ready";
+    else if (isMissingColumn(error)) state = "missing";
+    else return "unknown";
   } catch {
-    return false;
+    return "unknown";
   }
-  readyCache.set(db, { ready, at: now });
-  return ready;
+  readyCache.set(db, { state, at: now });
+  return state;
+}
+// true = kolom ada, false = tegas belum ada. Pengecekan gagal → MELEMPAR error (pemanggil
+// menggagalkan putarannya dan mencoba lagi nanti), tidak pernah diam-diam "false".
+export class CartSchemaUnknownError extends Error {
+  constructor() {
+    super("cek kolom cart gagal (DB tidak terbaca)");
+    this.code = "CART_SCHEMA_UNKNOWN";
+  }
+}
+export async function cartColumnsReady(db, now = Date.now()) {
+  const state = await cartSchemaState(db, now);
+  if (state === "unknown") throw new CartSchemaUnknownError();
+  return state === "ready";
 }
 export function _resetCartReadyForTest(db) {
   if (db) readyCache.delete(db);
@@ -107,13 +127,23 @@ export async function loadCartRows(db, cartId, cols = "*") {
 // total_idr = cart_total_idr, base/kode unik = angka keranjang, cart_lines = jumlah baris.
 export async function qrisPayable(db, cols, build) {
   const base = () => db.from("orders").select(cols).eq("payment_method", "qris_gopay");
-  if (!(await cartColumnsReady(db))) return build(base(), "total_idr");
+  const state = await cartSchemaState(db);
+  // Tidak tahu apakah ada keranjang → GAGALKAN pencarian (pemanggil memperlakukannya seperti
+  // gagal baca DB biasa: "lookup_failed" + alert cek manual). Jangan pakai bentuk lama.
+  if (state === "unknown") return { data: null, error: { code: "CART_SCHEMA_UNKNOWN", message: "cek kolom cart gagal — pencarian order dibatalkan" } };
+  if (state === "missing") return build(base(), "total_idr");
   const withCart = `${cols}, cart_id, cart_index, cart_size, cart_code, cart_total_idr, payment_meta`;
   const sel = () => db.from("orders").select(withCart).eq("payment_method", "qris_gopay");
-  const [singles, carts] = await Promise.all([
-    build(sel().is("cart_id", null), "total_idr"),
-    build(sel().eq("cart_index", 1), "cart_total_idr"),
-  ]);
+  let singles;
+  let carts;
+  try {
+    [singles, carts] = await Promise.all([
+      build(sel().is("cart_id", null), "total_idr"),
+      build(sel().eq("cart_index", 1), "cart_total_idr"),
+    ]);
+  } catch (e) {
+    return { data: null, error: { code: "QRIS_LOOKUP_THREW", message: e?.message || String(e) } };
+  }
   const error = singles?.error || carts?.error || null;
   if (error) return { data: null, error };
   return { data: [...(singles.data || []), ...(carts.data || []).map(asCartBill)], error: null };
@@ -135,3 +165,48 @@ export function asCartBill(row) {
 
 // Label untuk pesan admin: "SKY-… (keranjang 3 item)".
 export const cartLabel = (o) => (o && o.cart_id ? ` (keranjang ${Number(o.cart_lines || o.cart_size) || "?"} item)` : "");
+
+// ── Tanda "VPS ini sadar keranjang" untuk web ────────────────
+// /api/orders/cart di web MENOLAK checkout keranjang kecuali baris settings ini ada dan
+// masih segar (web: lib/cart.ts CART_VPS_READY_KEY / cartVpsReady, batas 15 menit). VPS
+// menulisnya saat menyala lalu tiap 5 menit, HANYA bila kolom cart sudah ada (migrasi
+// 2026121910 di-apply). Jadi urutan deploy dipaksa: migrasi → VPS → baru web bisa membuat
+// keranjang. VPS mati / versi lama → tanda basi → web berhenti menerima keranjang baru.
+// PENTING: selama masih ada keranjang yang menunggu bayar / bisa dibayar telat (≤ 24 jam),
+// VPS TIDAK BOLEH di-rollback ke versi sebelum cart: versi lama mencocokkan uang masuk QRIS
+// ke total_idr per baris.
+export const CART_VPS_READY_KEY = "cart_vps_ready";
+export const CART_VPS_VERSION = 1;
+export const CART_VPS_HEARTBEAT_MS = 5 * 60 * 1000;
+
+export async function writeCartVpsReady(db, now = Date.now()) {
+  let state;
+  try {
+    state = await cartSchemaState(db, now);
+  } catch {
+    state = "unknown";
+  }
+  if (state !== "ready") return { written: false, reason: state };
+  try {
+    const at = new Date(now).toISOString();
+    const { error } = await db
+      .from("settings")
+      .upsert({ key: CART_VPS_READY_KEY, value: JSON.stringify({ v: CART_VPS_VERSION, at }), updated_at: at }, { onConflict: "key" });
+    if (error) return { written: false, reason: error.message };
+    return { written: true };
+  } catch (e) {
+    return { written: false, reason: e?.message || String(e) };
+  }
+}
+
+export function startCartVpsHeartbeat(db, { log = console, setIntervalFn = setInterval } = {}) {
+  let last = null;
+  const beat = async () => {
+    const r = await writeCartVpsReady(db);
+    const now = r.written ? "aktif" : `belum (${r.reason})`;
+    if (now !== last) log.log(`🛒 Keranjang: tanda siap untuk web ${now}`);
+    last = now;
+  };
+  beat().catch(() => {});
+  return setIntervalFn(() => { beat().catch(() => {}); }, CART_VPS_HEARTBEAT_MS);
+}

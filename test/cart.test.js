@@ -63,11 +63,11 @@ test("fee QRIS keranjang: dihitung SEKALI dari total keranjang, dibagi tepat ke 
   assert.equal(storeAbsorbedFeeIdr({ payment_method: "qris_gopay", total_idr: 150000 }), 1050);
 });
 
-test("cartColumnsReady: kolom belum ada → false (bentuk query lama), ada → true dan di-cache", async () => {
+test("cek kolom cart: 'missing' hanya bila DB menjawab tegas kolom tidak ada; gagal baca = 'unknown' (tidak di-cache, melempar)", async () => {
   let calls = 0;
-  const mk = (error) => ({ from: () => ({ select: () => ({ limit: async () => { calls++; return { data: [], error }; } }) }) });
+  const mk = (error, thrown) => ({ from: () => ({ select: () => ({ limit: async () => { calls++; if (thrown) throw new Error("fetch failed"); return { data: [], error }; } }) }) });
   const missing = mk({ code: "42703", message: "column orders.cart_id does not exist" });
-  assert.equal(await C.cartColumnsReady(missing, 1000), false);
+  assert.equal(await C.cartSchemaState(missing, 1000), "missing");
   assert.equal(await C.cartColumnsReady(missing, 2000), false);
   assert.equal(calls, 1); // di-cache 5 menit
   assert.equal(await C.cartColumnsReady(missing, 1000 + 5 * 60 * 1000 + 1), false);
@@ -76,11 +76,33 @@ test("cartColumnsReady: kolom belum ada → false (bentuk query lama), ada → t
   assert.equal(await C.cartColumnsReady(ready), true);
   assert.equal(await C.cartColumnsReady(ready), true);
   assert.equal(calls, 3);
-  // gagal baca sementara → false, tidak di-cache
-  const flaky = mk({ code: "XX000", message: "db down" });
-  assert.equal(await C.cartColumnsReady(flaky), false);
-  assert.equal(await C.cartColumnsReady(flaky), false);
-  assert.equal(calls, 5);
+  // gagal baca (error lain / fetch melempar) → "unknown": tidak pernah dianggap "belum ada kolom"
+  for (const db of [mk({ code: "XX000", message: "db down" }), mk({ code: "PGRST301", message: "JWT expired" }), mk(null, true), mk({ message: "upstream timeout" })]) {
+    assert.equal(await C.cartSchemaState(db), "unknown");
+    await assert.rejects(C.cartColumnsReady(db), /cek kolom cart gagal/);
+  }
+  assert.equal(calls, 11); // tidak di-cache
+  assert.equal(await C.cartSchemaState(null), "unknown");
+});
+
+test("tanda VPS siap (settings.cart_vps_ready): hanya ditulis bila kolom cart ada; isi versi + waktu", async () => {
+  const writes = [];
+  const mk = (probeError) => ({
+    from: (t) =>
+      t === "settings"
+        ? { upsert: async (row, opts) => { writes.push([row, opts]); return { error: null }; } }
+        : { select: () => ({ limit: async () => ({ data: [], error: probeError }) }) },
+  });
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  assert.deepEqual(await C.writeCartVpsReady(mk({ code: "42703", message: "column orders.cart_id does not exist" }), now), { written: false, reason: "missing" });
+  assert.deepEqual(await C.writeCartVpsReady(mk({ code: "XX000", message: "db down" }), now), { written: false, reason: "unknown" });
+  assert.equal(writes.length, 0);
+  assert.deepEqual(await C.writeCartVpsReady(mk(null), now), { written: true });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0].key, "cart_vps_ready");
+  assert.deepEqual(JSON.parse(writes[0][0].value), { v: 1, at: "2026-12-19T10:00:00.000Z" });
+  assert.deepEqual(writes[0][1], { onConflict: "key" });
+  assert.equal(C.CART_VPS_HEARTBEAT_MS, 5 * 60 * 1000);
 });
 
 // ── QRIS GoPay: pencocokan nominal ───────────────────────────
@@ -205,6 +227,45 @@ test("gopay: salah nominal dekat total keranjang → 'near' memakai angka keranj
   assert.equal(r2.body.near, undefined);
 });
 
+test("gopay: cek kolom cart GAGAL (bukan 'kolom tidak ada') → pencarian digagalkan, TIDAK jatuh ke bentuk lama", async () => {
+  // Bentuk lama (total_idr saja) akan mencocokkan Rp50.041 dengan satu baris keranjang.
+  for (const mode of ["error", "throw"]) {
+    _resetGuardsForTest();
+    const inner = gopayDb(cartRows());
+    const db = {
+      inserts: inner.inserts,
+      from: (table) => {
+        const q = inner.from(table);
+        if (table !== "orders") return q;
+        const select = q.select;
+        q.select = (cols) => {
+          if (cols === "cart_id") {
+            return { limit: async () => { if (mode === "throw") throw new Error("fetch failed"); return { data: null, error: { code: "57014", message: "statement timeout" } }; } };
+          }
+          return select(cols);
+        };
+        return q;
+      },
+    };
+    const alerts = [];
+    const confirmed = [];
+    const h = makeGopayNotifyHandler({ supabase: db, confirmPaid: async (id) => { confirmed.push(id); return { ok: true }; }, notifyAdmin: async (t) => alerts.push(t), respond: (_r, status, body) => ({ status, body }) });
+    const send = (amount) => {
+      const r = Readable.from([Buffer.from(JSON.stringify({ title: "Pembayaran QRIS diterima", text: `Rp${amount.toLocaleString("id-ID")} di Skyra Store`, app: "GoPay Merchant", posted_at: String(Math.random()) }))]);
+      r.headers = { "x-skyra-key": "s3cret", "content-type": "application/json" };
+      return h(r, {});
+    };
+    for (const amount of [50041, 150123]) {
+      const r = await send(amount);
+      assert.equal(r.body.matched, false, `${mode} ${amount}`);
+      assert.equal(r.body.message, "lookup failed");
+    }
+    assert.deepEqual(confirmed, []);
+    assert.deepEqual(db.inserts.map((m) => m.result), ["lookup_failed", "lookup_failed"]);
+    assert.match(alerts.join("\n"), /gagal mencari order, cek manual/);
+  }
+});
+
 // ── Email: satu "payment received" per keranjang ─────────────
 test("email keranjang: satu email mendaftar semua item, total = nominal satu pembayaran, tanpa data internal", () => {
   const anchor = {
@@ -270,6 +331,7 @@ async function freshDb() {
       values (p_user_id, p_tx_type, p_amount_idr, v_balance, p_description, p_related_order_id, p_midtrans_order_id);
       return jsonb_build_object('balance', v_balance, 'ok', true);
     end $f$;
+    create or replace function public.generate_order_code() returns text language sql as $f$ select 'SKY-20261219-' || upper(substr(md5(random()::text), 1, 6)) $f$;
     insert into auth.users (id) values ('${U1}'), ('${U2}');
   `);
   await db.exec(fs.readFileSync(MIG, "utf8"));
@@ -460,4 +522,40 @@ test("SQL: fee refund baris keranjang QRIS memakai tier total keranjang; order t
   assert.equal(await fee(`order_code = 'SKY-S1'`), 0);
   assert.equal(await fee(`order_code = 'SKY-S2'`), Math.ceil(150123 * 0.007));
   assert.equal(await fee(`order_code = 'SKY-S3'`), 0);
+});
+
+test("SQL: paid_at kosong di baris yang diubah → diisi trigger, sama untuk seluruh keranjang", { skip }, async () => {
+  const db = await freshDb();
+  await addCart(db, "a", [1000, 2000, 3000]);
+  await db.query(`update public.orders set status = 'paid' where id = $1`, [uid("a", 2)]); // tanpa paid_at
+  const rows = (await db.query(`select status::text s, paid_at from public.orders where cart_id = $1 order by cart_index`, [uid("a", 1)])).rows;
+  assert.deepEqual(rows.map((r) => r.s), ["paid", "paid", "paid"]);
+  assert.ok(rows.every((r) => r.paid_at));
+  assert.equal(new Set(rows.map((r) => new Date(r.paid_at).toISOString())).size, 1);
+});
+
+test("SQL: baris keranjang yang dibatalkan sebelum bayar TIDAK bisa ditandai paid satu per satu (cancelled → paid diblokir)", { skip }, async () => {
+  const db = await freshDb();
+  await addCart(db, "a", [1000, 2000]);
+  await db.query(`update public.orders set status = 'cancelled' where id = $1`, [uid("a", 1)]);
+  assert.deepEqual(await statuses(db, "a"), ["cancelled", "cancelled"]);
+  await assert.rejects(db.query(`update public.orders set status = 'paid', paid_at = now() where id = $1`, [uid("a", 2)]), /cancelled cart line cannot be marked paid/);
+  assert.deepEqual(await statuses(db, "a"), ["cancelled", "cancelled"]);
+  // order tunggal: cancelled → paid tetap seperti dulu (dipakai alur batal-oleh-pembeli Heart/Joki)
+  await db.exec(`insert into public.orders (order_code, game_slug, game_name, product_name, product_price_idr, subtotal_idr, total_idr, phone, payment_method, status) values ('SKY-S1','x','G','P',1,1,1000,'08','qris_gopay','cancelled')`);
+  await db.exec(`update public.orders set status = 'paid', paid_at = now() where order_code = 'SKY-S1'`);
+  assert.equal((await db.query(`select status::text s from public.orders where order_code = 'SKY-S1'`)).rows[0].s, "paid");
+});
+
+test("SQL: generate_order_codes(n) — n kode berbeda dalam satu panggilan, 1..20, hanya service_role", { skip }, async () => {
+  const db = await freshDb();
+  const codes = (await db.query(`select public.generate_order_codes(20) c`)).rows[0].c;
+  assert.equal(codes.length, 20);
+  assert.equal(new Set(codes).size, 20);
+  for (const c of codes) assert.match(c, /^SKY-\d{8}-[0-9A-F]{6}$/);
+  assert.equal((await db.query(`select public.generate_order_codes(1) c`)).rows[0].c.length, 1);
+  await assert.rejects(db.query(`select public.generate_order_codes(0)`), /1\.\.20/);
+  await assert.rejects(db.query(`select public.generate_order_codes(21)`), /1\.\.20/);
+  const acl = (await db.query(`select has_function_privilege('anon','public.generate_order_codes(integer)','execute') a, has_function_privilege('service_role','public.generate_order_codes(integer)','execute') c`)).rows[0];
+  assert.deepEqual([acl.a, acl.c], [false, true]);
 });

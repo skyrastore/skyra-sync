@@ -37,7 +37,15 @@ export async function expireStaleOrders() {
   const ipaymuCutoff = new Date(Date.now() - IPAYMU_EXPIRY_MINUTES * 60 * 1000).toISOString();
   const qrisCutoff = new Date(Date.now() - QRIS_GOPAY_EXPIRY_MINUTES * 60 * 1000).toISOString();
   // Keranjang (cart): kolom cart_id hanya diminta bila migrasi 2026121910 sudah di-apply.
-  const COLS = "id, order_code, user_id, voucher_code, voucher_discount_idr, created_at, payment_method" + ((await cartColumnsReady(supabase)) ? ", cart_id" : "");
+  // Cek kolom gagal (DB tidak terbaca) → putaran ini dilewati; dicoba lagi 5 menit lagi.
+  let cartReady;
+  try {
+    cartReady = await cartColumnsReady(supabase);
+  } catch (e) {
+    console.error("[expirer] dilewati:", e?.message || e);
+    return { flipped: 0 };
+  }
+  const COLS = "id, order_code, user_id, voucher_code, voucher_discount_idr, created_at, payment_method" + (cartReady ? ", cart_id" : "");
 
   // Fetch first so we can release vouchers + push sheet updates per row.
   // A bulk UPDATE would be faster but loses the per-row side effects.

@@ -301,7 +301,9 @@ async function cancelPending(id, _extra, actor) {
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "cancelled" })
-    .eq("id", id)
+    // Keranjang: lewat baris PERTAMA (cart_id), urutan kunci sama dengan konfirmasi bayar;
+    // baris lain ikut batal lewat trigger DB.
+    .eq("id", cur.cart_id || id)
     .eq("status", "pending_payment")
     .select()
     .single();

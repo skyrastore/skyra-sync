@@ -358,7 +358,12 @@ export async function handleOps(action, params, actor, deps = {}) {
       if (code) {
         // Keranjang (cart): yang ditagih = cart_total_idr (satu pembayaran untuk semua baris),
         // bukan total_idr baris yang kodenya diketik admin.
-        const cartCols = (await cartColumnsReady(db)) ? ", cart_id, cart_size, cart_total_idr" : "";
+        let cartCols;
+        try {
+          cartCols = (await cartColumnsReady(db)) ? ", cart_id, cart_size, cart_total_idr" : "";
+        } catch {
+          return refuse("Database sedang tidak terbaca — coba lagi sebentar.", 503);
+        }
         const { data: o } = await db.from("orders").select(`id, order_code, status, total_idr, payment_method, paid_at, refunded_at${cartCols}`).eq("order_code", code).maybeSingle();
         if (!o) return refuse(`Order ${code} tidak ditemukan`, 404);
         // 'cancelled' hanya diterima bila order itu dibatalkan PEMBELI saat belum dibayar

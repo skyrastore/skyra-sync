@@ -8,7 +8,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
-import { hasVoucherClaim } from "./cart.js";
+import { hasVoucherClaim, loadCartRows } from "./cart.js";
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
@@ -202,6 +202,60 @@ function waDigits(raw) {
   return normalized.length >= 8 ? normalized : "";
 }
 
+// Aksi keranjang dari bot → order-actions (import dinamis: order-actions mengimpor modul ini).
+async function cartAction(action, orderId) {
+  try {
+    const { ORDER_ACTIONS } = await import("./order-actions.js");
+    return await ORDER_ACTIONS[action](orderId, "", { user_id: null, label: "telegram", source: "telegram" });
+  } catch (e) {
+    console.error(`[telegram] aksi keranjang ${action} gagal:`, e?.message || e);
+    return { ok: false, message: "Gagal memproses keranjang — coba dari panel admin" };
+  }
+}
+
+// Keranjang: keterangan pembayaran dari angka KERANJANG (payment_meta.cart), bukan bagian baris.
+function cartPaySuffix(o) {
+  const cm = o?.payment_meta?.cart || {};
+  if (o?.payment_method === "paypal" && cm.usd_total) return ` $${Number(cm.usd_total).toFixed(2)}`;
+  if (o?.payment_method === "qris_gopay" && cm.unique_code_idr) return ` · kode unik +${fmtIDR(cm.unique_code_idr)}`;
+  return "";
+}
+
+// SATU kartu untuk seluruh keranjang (order baru / sudah dibayar): kode keranjang, jumlah
+// item, daftar item (nama × qty, bagian), dan nominal ASLI yang dicek: total keranjang,
+// kode unik QRIS keranjang, USD PayPal keranjang. rows = semua baris keranjang.
+// Sama dengan kartu order biasa: tanpa modal / harga supplier.
+export function fmtCart(rows) {
+  const list = (rows || []).slice().sort((a, b) => (Number(a.cart_index) || 0) - (Number(b.cart_index) || 0));
+  const a = list[0];
+  if (!a) return "";
+  const pmMap = { wallet: "Wallet", paypal: "PayPal", wise: "Wise / bank transfer", qris_gopay: "QRIS GoPay (manual)", manual: "Manual (confirmed)" };
+  const statuses = [...new Set(list.map((r) => String(r.status)))];
+  const statusTxt = statuses.length === 1 ? statuses[0].toUpperCase() : "CAMPURAN";
+  const cm = a.payment_meta?.cart || {};
+  const items = list.map(
+    (r, i) =>
+      `${i + 1}. <b>${esc(r.product_name)}</b>${Number(r.qty) > 1 ? ` ×${Number(r.qty)}` : ""} — ${fmtIDR(r.total_idr)}` +
+      ` · <code>${esc(r.order_code)}</code>${statuses.length > 1 ? ` <i>(${esc(r.status)})</i>` : ""}`,
+  );
+  const cd = a.custom_data || {};
+  const rawName = [cd.name, cd.buyer_name].find((v) => typeof v === "string" && v.trim());
+  const phoneDigits = a.phone ? waDigits(a.phone) : "";
+  const phoneTxt = a.phone ? (phoneDigits ? `<a href="https://wa.me/${phoneDigits}">${esc(a.phone)}</a>` : esc(a.phone)) : null;
+  const pembeli = [rawName ? esc(rawName.trim()) : null, phoneTxt, a.email ? esc(a.email) : null].filter(Boolean).join(" · ") || "<i>(no contact)</i>";
+  return (
+    `🛒 <b>KERANJANG ${esc(statusTxt)}</b> · <code>${esc(a.cart_code || a.order_code)}</code> · ${list.length} item` +
+    `\n━━━━━━━━━━━━━━━` +
+    `\n\n<b>🎮 ITEM</b> — ${esc(a.game_name)}\n${items.join("\n")}` +
+    `\n\n<b>💳 BAYAR (satu pembayaran)</b>\n<b>${fmtIDR(a.cart_total_idr)}</b> · ${pmMap[a.payment_method] || esc(a.payment_method || "(unknown)")}${cartPaySuffix(a)}` +
+    (cm.base_total_idr != null && Number(cm.base_total_idr) !== Number(a.cart_total_idr) ? `\n<i>harga barang ${fmtIDR(cm.base_total_idr)}</i>` : "") +
+    (a.voucher_code ? `\n<i>voucher ${esc(a.voucher_code)} −${fmtIDR(cm.voucher_discount_idr ?? 0)}</i>` : "") +
+    `\n<i>Angka per item di atas hanya pembagian — yang dicek di mutasi adalah total keranjang.</i>` +
+    `\n\n<b>👤 PEMBELI</b>\n${pembeli}` +
+    `\n\n🧾 <a href="${SITE_URL}/order/${esc(a.cart_code || a.order_code)}">Invoice</a>`
+  );
+}
+
 function fmtOrder(o) {
   // Layout "B — kartu bersection" (owner pick, 10/12/2026). Order of the
   // sections follows how she works an order:
@@ -352,10 +406,20 @@ function fmtOrder(o) {
   const voucherLine = o.voucher_code
     ? `<i>voucher ${esc(o.voucher_code)} −${fmtIDR(o.voucher_discount_idr)}</i>`
     : null;
-  const bayar = section("💳 BAYAR", [
-    `<b>${fmtIDR(o.total_idr)}</b> · ${pmLabel}${usdSuffix}${originalMethod}${channelSuffix}${feeSuffix}`,
-    voucherLine,
-  ]);
+  // Baris keranjang (cart): yang DITAGIH & dicek di mutasi adalah total KERANJANG (satu
+  // pembayaran untuk semua item). total_idr baris ini hanya bagiannya — ditulis sebagai
+  // keterangan, tidak pernah sebagai nominal yang harus dibayar.
+  const bayar = o.cart_id
+    ? section("💳 BAYAR", [
+        `<b>${fmtIDR(o.cart_total_idr)}</b> · ${pmLabel}${cartPaySuffix(o)}${originalMethod}`,
+        `🛒 total keranjang <code>${esc(o.cart_code)}</code> (${Number(o.cart_size) || "?"} item, satu pembayaran)`,
+        `<i>bagian item ini: ${fmtIDR(o.total_idr)} (item ${Number(o.cart_index) || "?"}/${Number(o.cart_size) || "?"}) — bukan nominal untuk dicocokkan</i>`,
+        o.voucher_code ? `<i>voucher ${esc(o.voucher_code)} −${fmtIDR(meta.cart?.voucher_discount_idr ?? o.voucher_discount_idr)} (seluruh keranjang)</i>` : null,
+      ])
+    : section("💳 BAYAR", [
+        `<b>${fmtIDR(o.total_idr)}</b> · ${pmLabel}${usdSuffix}${originalMethod}${channelSuffix}${feeSuffix}`,
+        voucherLine,
+      ]);
 
   // ── PEMBELI ──────────────────────────────────────────────────────
   const rawName = [cd.name, cd.buyer_name].find((v) => typeof v === "string" && v.trim());
@@ -503,10 +567,36 @@ export async function notifyNewOrder(order) {
       ],
     ],
   };
-  const msg = `🔔 <b>ORDER BARU</b> (nunggu pembayaran)\n\n${fmtOrder(order)}`;
+  // Keranjang: SATU kartu untuk seluruh keranjang (dipanggil untuk baris pertama saja, lihat
+  // poller.js). Tombolnya menunjuk baris pertama; konfirmasi/batal berlaku untuk keranjang.
+  let body = fmtOrder(order);
+  if (order.cart_id) {
+    const rows = await loadCartRows(supabase, order.cart_id);
+    if (!rows || rows.length !== Number(order.cart_size)) throw new Error(`keranjang ${order.cart_code} belum terbaca lengkap`);
+    body = fmtCart(rows);
+  }
+  const msg = `🔔 <b>ORDER BARU</b> (nunggu pembayaran)\n\n${body}`;
   const result = await send(msg, { reply_markup: keyboard });
   if (result?.ok) {
     await rememberCardMessage(order.id, result.result.message_id, { markPending: true });
+    // Baris keranjang lain ikut ditandai sudah diumumkan (kartunya satu).
+    if (order.cart_id) {
+      await supabase.from("orders").update({ tg_pending_notified_at: new Date().toISOString() }).eq("cart_id", order.cart_id).is("tg_pending_notified_at", null);
+    }
+  }
+}
+
+// Keranjang dibayar: SATU kartu ringkasan pembayaran (total keranjang, kode unik / USD,
+// daftar item). Dikirim sekali, saat baris PERTAMA diumumkan. Kartu per item tetap dikirim
+// sesudahnya karena tombol kerja (Processing / DONE / gifter) memang per item; bagian BAYAR
+// kartu item menampilkan total keranjang, bukan bagian baris.
+async function sendCartPaidSummary(order) {
+  try {
+    const rows = await loadCartRows(supabase, order.cart_id);
+    if (!rows || !rows.length) return;
+    await send(`💰 <b>KERANJANG DIBAYAR</b> — ${rows.length} item, kartu per item menyusul\n\n${fmtCart(rows)}`);
+  } catch (e) {
+    console.warn(`[telegram] kartu ringkasan keranjang ${order.cart_code} gagal:`, e?.message || e);
   }
 }
 
@@ -526,6 +616,7 @@ export async function notifyPaid(order) {
     }
     return;
   }
+  if (order.cart_id && order.id === order.cart_id && !order.tg_paid_notified_at) await sendCartPaidSummary(order);
   const isManual = order.supplier === "manual" || order.supplier === "lapakgaming";
   const isSkyGift = order.game_slug === "sky-via-gift";
   const hasGifter = !!order.custom_data?.gifter_code;
@@ -995,11 +1086,19 @@ async function handleCallback(cb) {
     // Check current state first so we can give a better error
     const { data: existing } = await supabase
       .from("orders")
-      .select("status, payment_method")
+      .select("*")
       .eq("id", orderId)
       .single();
     if (!existing) {
       await answerCallback(cb.id, "Order not found");
+      return;
+    }
+    // Keranjang: lewat pintu yang sama dengan panel (order-actions confirm_paid →
+    // confirmPaidCart): update di baris PERTAMA keranjang (urutan kunci sama di semua
+    // jalur), voucher sekali, audit / kartu / Sheet per baris.
+    if (existing.cart_id) {
+      const r = await cartAction("confirm_paid", orderId);
+      await answerCallback(cb.id, r?.ok ? "Keranjang ditandai sudah bayar ✅" : String(r?.message || "Gagal").slice(0, 190));
       return;
     }
     if (["paid", "fulfilling", "done"].includes(existing.status)) {
@@ -1099,6 +1198,13 @@ async function handleCallback(cb) {
   }
 
   if (action === "cancel_yes") {
+    // Keranjang: batal lewat order-actions (baris pertama → seluruh keranjang, voucher dilepas sekali).
+    const { data: pre } = await supabase.from("orders").select("*").eq("id", orderId).maybeSingle();
+    if (pre?.cart_id) {
+      const r = await cartAction("cancel_pending", orderId);
+      await answerCallback(cb.id, r?.ok ? "Keranjang dibatalkan" : String(r?.message || "Gagal").slice(0, 190));
+      return;
+    }
     const { data: order } = await supabase
       .from("orders")
       .update({ status: "cancelled" })
@@ -2258,11 +2364,20 @@ async function handleCommand(msg) {
     if (!code) return await send("Usage: <code>/confirm &lt;ORDER_CODE&gt;</code>");
     const { data: ord, error: qErr } = await supabase
       .from("orders")
-      .select("id, order_code, status, payment_method, total_idr")
+      .select("*")
       .eq("order_code", code)
       .maybeSingle();
     if (qErr) return await send(`❌ Query failed: ${esc(qErr.message)}`);
     if (!ord) return await send(`❌ Order <code>${esc(code)}</code> not found`);
+    // Keranjang: /confirm satu kode item = seluruh keranjang, lewat order-actions.
+    if (ord.cart_id) {
+      const r = await cartAction("confirm_paid", ord.id);
+      return await send(
+        r?.ok
+          ? `✅ Keranjang <b>${esc(ord.cart_code)}</b> (${Number(ord.cart_size) || "?"} item) → <b>paid</b>\nTotal keranjang: ${fmtIDR(ord.cart_total_idr)} · ${esc(ord.payment_method)}`
+          : `⚠ Keranjang <code>${esc(ord.cart_code)}</code>: ${esc(r?.message || "gagal")}`,
+      );
+    }
     // QRIS GoPay: a late payer can still be confirmed after the 60-min
     // expiry (same as the panel / confirm_paid button).
     const okStatuses = ord.payment_method === "qris_gopay" ? ["pending_payment", "expired"] : ["pending_payment"];

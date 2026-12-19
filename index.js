@@ -19,6 +19,8 @@ import { startHeartCron } from "./src/heart/cron.js";
 import { startJokiCron } from "./src/joki/cron.js";
 import { startAdstorePrices } from "./src/adstore-prices.js";
 import { startEmailOutbox } from "./src/email-outbox.js";
+import { supabase } from "./src/supabase.js";
+import { startCartVpsHeartbeat } from "./src/cart.js";
 
 const CRON_SCHEDULE = process.env.CRON_SCHEDULE || "*/15 * * * *";
 
@@ -88,6 +90,9 @@ await startJokiCron();
 
 // 10. Email pembeli (Resend) — paid / completed / failed-refunded. Mati kecuali RESEND_API_KEY diisi.
 startEmailOutbox().catch((e) => console.error("Email outbox gagal start:", e?.message || e));
+
+// 11. Keranjang (cart): tanda "VPS sadar keranjang" untuk web (settings.cart_vps_ready, tiap 5 menit).
+startCartVpsHeartbeat(supabase);
 
 console.log("\n✅ Worker running. Press Ctrl+C to stop.");
 
