@@ -463,6 +463,10 @@ export function fmtOrder(o) {
     internal.push(`metode joki: ${esc(cd.boost_ui_method || cd.boost_method)}`);
   }
   internal.push(`supplier: ${esc(o.supplier)}`);
+  // Robux USN: sumber diputuskan DB saat dibayar (migrasi web 2026122130). Chat ini = owner.
+  if (o.game_slug === "roblox-username" && o.payment_meta?.fulfil_source) {
+    internal.push(o.payment_meta.fulfil_source === "own_stock" ? "📦 stok Robux sendiri, kirim manual (jangan beli di adstore)" : "sumber: adstore");
+  }
   if (o.uniplay_order_id) internal.push(`uniplay: <code>${esc(o.uniplay_order_id)}</code>`);
   const internalBlock = section("🔧 INTERNAL", internal.map((l) => `<i>${l}</i>`));
 

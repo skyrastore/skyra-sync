@@ -5,6 +5,7 @@
 // pushOrderToSheet(): POST Apps Script → upsert row in ORDER WEB tab
 // ═══════════════════════════════════════════════════════════
 
+import { ownStockModalIdr } from "./robux-stock.js";
 import { isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
@@ -405,6 +406,10 @@ export async function pushOrderToSheet(orderInput) {
       console.warn(`[sheet-sync] joki-mlbb ${order.order_code}: modal tidak ada di order_cost_ledger`);
     }
   }
+  // Robux USN dari stok sendiri: modal = alokasi FIFO lot stok panel (robux_stock_allocations),
+  // bukan harga adstore. Dikirim juga sebagai modal_override_idr.
+  const ownStockModal = await ownStockModalIdr(order);
+  if (ownStockModal != null) costIdrTotal = ownStockModal;
   if (costIdrTotal == null && order.product_id && order.game_slug !== "sky-via-gift") {
     try {
       const { data: prod } = await supabase
@@ -471,6 +476,12 @@ export async function pushOrderToSheet(orderInput) {
       // (joki-mlbb boost etc.) — sheet falls back to its ARRAYFORMULA
       // lookup in that case.
       cost_idr: costIdrTotal,
+      // Robux USN (owner 21/12/2026): sumber kirim + modal stok sendiri. Apps Script lama
+      // mengabaikan key ini; ORDER WEB perlu memakai modal_override_idr bila terisi.
+      ...(order.game_slug === "roblox-username" && order.payment_meta?.fulfil_source ? {
+        fulfil_source: order.payment_meta.fulfil_source,
+        modal_override_idr: ownStockModal,
+      } : {}),
       // Sheet METODE column = "<method> / <channel>": QRIS GoPay shows
       // as a single readable label.
       payment_method: isQrisGopay ? "QRIS GoPay" : (order.payment_method || "doku"),
