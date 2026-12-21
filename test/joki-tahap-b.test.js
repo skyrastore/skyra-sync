@@ -1355,33 +1355,29 @@ test("Tahap 2 #2: proof_delete hanya worker efektif + order running (split/reass
   assert.equal(t.storage.from("joki-proof")._has(c2.path), false);
 });
 
-test("Parity 16/12 #3: susulan boleh — slot terisi per layanan ≤ jumlah hari Sky sejak diterima (hari diterima = hari 1); bonus terpisah; RPC atomik", { skip }, async () => {
+test("Upload Joki tanpa batas harian (owner 21/12); slot tidak bisa dobel; RPC p_max_slots tetap atomik bila dipakai", { skip }, async () => {
   const t = await setupAll();
   await setReset(t, 15);
   const bayu = await addWorker(t.db, "Bayu");
   const o = await addOrder(t.db, { services: [{ name: "1 Week CR Grey" }, { name: "Eden Run", qty: 2 }] });
   await route(); // diterima 09:00 WIB 15/12 (hari Sky 14/12 15:00 → 15/12 15:00) = hari ke-1
-  // hari 1: CR day 1 OK, CR day 2 ditolak (cap 1), Eden (layanan lain) OK
-  assert.equal((await upload(t, bayu, o.id, "CR", 1)).ok, true);
-  const no = await getUrl(t, bayu, o.id, "CR", 2);
-  assert.equal(no.status, 400);
-  assert.match(no.message, /sudah 1 slot = jumlah hari Sky sejak order diterima \(1 hari\).*15:00 WIB/);
+  // Owner 21/12/2026: TANPA batas harian — hari 1 boleh mengisi beberapa slot CR sekaligus.
+  assert.equal(L.UPLOAD_DAY_CAP_ENABLED, false);
+  assert.equal(L.uploadCapFor("2026-12-15T02:00:00Z", new Date("2026-12-15T03:00:00Z"), 15), null);
+  for (const d of [1, 2, 3, 4]) { const r = await upload(t, bayu, o.id, "CR", d); assert.equal(r.ok, true, `CR ${d} di hari 1: ${r.message}`); }
   assert.equal((await upload(t, bayu, o.id, "Eden Run", 1)).ok, true);
-  // 14:59 WIB masih hari 1; 15:00 WIB hari 2
-  t.setNow("2026-12-15T07:59:00Z");
-  assert.equal((await getUrl(t, bayu, o.id, "CR", 2)).status, 400);
-  // libur 2 hari → hari ke-4 (17/12 15:00 WIB): boleh susul CR day 2, 3, 4 sekaligus, day 5 ditolak
-  t.setNow("2026-12-17T08:01:00Z");
-  for (const d of [2, 3, 4]) assert.equal((await upload(t, bayu, o.id, "CR", d)).ok, true, `CR ${d}`);
-  assert.match((await getUrl(t, bayu, o.id, "CR", 5)).message, /sudah 4 slot.*\(4 hari\)/);
-  // tampilan worker: cap & tertinggal
-  const q = (await A.JOKI_WORKER_ACTIONS.my_queue(bayu)).data.orders.find((x) => x.order_id === o.id);
-  assert.equal(q.upload_cap, 4);
-  assert.equal(q.behind, 1); // Eden Run: min(2,4) − 1
+  // slot yang sama tetap tidak bisa dobel, dan total slot order tetap jadi batas
+  assert.equal((await getUrl(t, bayu, o.id, "CR", 4)).status, 400);
+  assert.equal((await getUrl(t, bayu, o.id, "CR", 8)).status, 400);
   // dihapus → slot kosong lagi → boleh unggah ulang di hari yang sama
   const del = (await q1(t.db, `select id from public.jsky_proofs where order_id=$1 and service='CR' and day=4`, [o.id])).id;
   assert.equal((await A.JOKI_WORKER_ACTIONS.proof_delete(bayu, { proof_id: del }, actorOf(bayu))).ok, true);
   assert.equal((await upload(t, bayu, o.id, "CR", 4)).ok, true);
+  // hari ke-4: tampilan worker tanpa cap; "tertinggal" tetap dihitung dari hari berjalan
+  t.setNow("2026-12-17T08:01:00Z");
+  const q = (await A.JOKI_WORKER_ACTIONS.my_queue(bayu)).data.orders.find((x) => x.order_id === o.id);
+  assert.equal(q.upload_cap, null);
+  assert.equal(q.behind, 1); // Eden Run: min(2,4) − 1
   // foto lama (migrasi) ikut dihitung sebagai slot terisi
   await t.db.query(`insert into public.jsky_proofs (order_id, worker_id, service, day, legacy_url, source, uploaded_at) values ($1,$2,'Eden Run',2,'https://lh3.example/x','migrated',$3)`, [o.id, bayu.id, "2026-12-17T08:10:00Z"]);
   // RPC: batas atomik (p_max_slots) → day_cap; tanpa p_max_slots & p_day_start = tanpa batas hari
@@ -1407,15 +1403,13 @@ test("Parity 16/12 #3: susulan boleh — slot terisi per layanan ≤ jumlah hari
   assert.equal(L.uploadedThisSkyDay(ps, "CR", false, Date.parse("2026-12-15T08:00:00Z")), true);
 });
 
-test("Parity 16/12 #3b: auto-complete tetap jalan dengan batas hari (slot terakhir di hari berikutnya); bonus pakai batas sendiri", { skip }, async () => {
+test("Upload Joki tanpa batas harian #2: semua slot boleh diisi di hari yang sama → order langsung selesai", { skip }, async () => {
   const t = await setupAll();
   await setReset(t, 15);
   const bayu = await addWorker(t.db, "Bayu");
   const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 2 }] });
   await route();
   assert.equal((await upload(t, bayu, o.id, "Eden Run", 1)).data.completed, false);
-  assert.match((await getUrl(t, bayu, o.id, "Eden Run", 2)).message, /hari Sky/);
-  t.setNow(T0.getTime() + 864e5);
   assert.equal((await upload(t, bayu, o.id, "Eden Run", 2)).data.completed, true);
   assert.equal((await q1(t.db, `select queue_status from public.jsky_orders where order_id=$1`, [o.id])).queue_status, "done");
 });

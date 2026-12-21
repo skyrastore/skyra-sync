@@ -437,6 +437,16 @@ export function dayLimitMessage(service, isBonus, resetHour = 15) {
   return `${isBonus ? "Bonus " : ""}${service} sudah di-upload hari ini. Maksimal 1 slot per layanan per hari Sky — upload berikutnya setelah reset ${String(resetHour).padStart(2, "0")}:00 WIB.`;
 }
 
+// Owner 21/12/2026: upload foto TIDAK lagi dibatasi per hari untuk CR, Other maupun In Rush —
+// worker boleh mengisi beberapa slot sekaligus dalam satu hari (tetap tidak bisa melebihi
+// total slot order). Batas 16/12 (slot terisi ≤ jumlah hari Sky berjalan) dimatikan lewat
+// saklar ini; `behind` (tertinggal berapa hari) tetap dihitung untuk pengingat.
+export const UPLOAD_DAY_CAP_ENABLED = false;
+/** Batas slot terisi per layanan saat ini; null = tanpa batas harian. */
+export function uploadCapFor(assignedAt, now = new Date(), resetHour = 15) {
+  return UPLOAD_DAY_CAP_ENABLED ? elapsedSkyDays(assignedAt, now, resetHour) : null;
+}
+
 // ── Batas hari berjalan (susulan boleh) ──
 /** Nomor hari Sky (hari berganti di jam reset WIB). */
 export function skyDayIndex(t, resetHour = 15) {

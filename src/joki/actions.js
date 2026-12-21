@@ -360,8 +360,8 @@ async function workerQueue(w) {
     const ps = proofs.filter((p) => p.order_id === j.order_id).map((p) => ({ ...p, worker_name: names[p.worker_id] || "" }));
     const slots = L.slotsForOrder(j, ps, others);
     const view = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots, w.name), isSplitHolder: j.split_worker_id === w.id, workerNames: namesForWorker(names, w.id), payrollEarned: earnedSoFar(j, slots, w.name, rates), prevCode: prev[j.reorder_of] });
-    const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
-    return { ...view, ...L.dueToday({ j, slots, proofs: ps, lastResetMs: lastReset }), upload_cap: cap, behind: L.uploadBehind(slots, cap) };
+    const elapsed = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
+    return { ...view, ...L.dueToday({ j, slots, proofs: ps, lastResetMs: lastReset }), upload_cap: L.uploadCapFor(j.assigned_at, nowDate(), st.resetHour), behind: L.uploadBehind(slots, elapsed) };
   });
   return ok("queue", { orders, reset_hour_wib: st.resetHour, next_reset_at: next.toISOString() });
 }
@@ -429,8 +429,8 @@ async function workerOrderDetail(w, p) {
   const slots = await slotsFor(j, proofs, names);
   const prev = await prevCodes([j]);
   const view0 = L.workerOrderView(j, meta[j.order_id], { slots: slotSummary(slots, w.name), isSplitHolder: j.split_worker_id === w.id, workerNames: namesForWorker(names, w.id), payrollEarned: earnedSoFar(j, slots, w.name, await ratesMap()), prevCode: prev[j.reorder_of] });
-  const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
-  const view = { ...view0, upload_cap: cap, behind: L.uploadBehind(slots, cap) };
+  const elapsed = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
+  const view = { ...view0, upload_cap: L.uploadCapFor(j.assigned_at, nowDate(), st.resetHour), behind: L.uploadBehind(slots, elapsed) };
   const { data: cred } = await sb().from("jsky_credentials").select("purged_at, ciphertext").eq("order_id", j.order_id).maybeSingle();
   return ok("detail", {
     order: view,
@@ -460,8 +460,9 @@ async function uploadContext(w, p) {
   const slots = await slotsFor(j, proofs);
   const st = await getSettings();
   const dayStart = skyDayStart(nowDate(), st.resetHour);
-  // Susulan boleh: batas = jumlah hari Sky sejak diterima (hari diterima = hari ke-1).
-  const cap = L.elapsedSkyDays(j.assigned_at, nowDate(), st.resetHour);
+  // Tanpa batas harian sejak 21/12/2026 (L.UPLOAD_DAY_CAP_ENABLED = false → cap null); bila
+  // saklar dinyalakan lagi: batas = jumlah hari Sky sejak diterima (hari diterima = hari ke-1).
+  const cap = L.uploadCapFor(j.assigned_at, nowDate(), st.resetHour);
   const why = L.slotUploadError({ order: j, slots, service, day, isBonus, others: await otherNames(), resetHour: st.resetHour, cap });
   if (why) return { error: refuse(why, 400) };
   // Batas atomik untuk RPC: jumlah baris bukti aktif layanan ini sekarang + sisa jatah (cap −
