@@ -30,7 +30,8 @@ import { handleAdminAction } from "./admin-api.js";
 import { handleWorkerAction } from "./heart/api.js";
 import { handleJokiWorkerAction, handleJokiBuyer } from "./joki/api.js";
 import { makeGopayNotifyHandler } from "./gopay-notify.js";
-import { ORDER_ACTIONS } from "./order-actions.js";
+import { makePaypalNotifyHandler, makePaypalStore } from "./paypal-notify.js";
+import { ORDER_ACTIONS, runOrderAction } from "./order-actions.js";
 import { ipaymuTransition } from "./ipaymu-transition.js";
 import { reclaimVoucherOnRevive } from "./voucher-claims.js";
 import { handleMirrorRequest } from "./image-mirror.js";
@@ -552,6 +553,15 @@ const handleGopayNotify = makeGopayNotifyHandler({
   respond,
 });
 
+// PayPal auto-confirm (MacroDroid, notif aplikasi PayPal → here). Same confirm
+// path as the admin panel (runOrderAction → ORDER_ACTIONS.confirm_paid).
+const handlePaypalNotify = makePaypalNotifyHandler({
+  store: makePaypalStore(supabase),
+  confirmPaid: (id, actor) => runOrderAction("confirm_paid", id, "", actor),
+  notifyAdmin,
+  respond,
+});
+
 async function handleRequest(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
@@ -592,6 +602,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/gopay/notify") {
       return handleGopayNotify(req, res);
+    }
+    if (req.method === "POST" && url.pathname === "/paypal/notify") {
+      return handlePaypalNotify(req, res);
     }
     if (req.method === "POST" && url.pathname === "/client-error") {
       return handleClientError(req, res);
