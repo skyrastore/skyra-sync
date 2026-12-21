@@ -39,6 +39,7 @@ export function _setDeps(d = {}) {
   settingsCache = null;
   othersCache = null;
   payCache = null;
+  extrasReady = null;
 }
 const sb = () => D.db || supabase;
 const bucket = () => (D.storage || sb().storage).from(BUCKET);
@@ -154,6 +155,37 @@ async function proofsOf(orderIds, { withDeleted = false } = {}) {
     out.push(...(await pageAll(q)));
   }
   return out;
+}
+// ── Foto tambahan per slot (jsky_proof_extras, migrasi 2026122101) ──
+// Tabel belum ada (migrasi belum di-apply) → dianggap tidak ada foto tambahan & fitur mati;
+// semua alur lama tetap jalan.
+export function isMissingTable(error) {
+  const m = `${error?.code || ""} ${error?.message || ""}`;
+  return /PGRST205|42P01|could not find the table|relation .* does not exist/i.test(m);
+}
+let extrasReady = null; // null = belum dicek, false = tabel belum ada (dicek ulang tiap 60 dtk)
+let extrasCheckedAt = 0;
+function noteExtras(ready) {
+  extrasReady = ready;
+  extrasCheckedAt = Date.now();
+}
+/** Foto tambahan aktif milik bukti-bukti ini → { ready, rows }. Tidak pernah melempar. */
+async function extrasOf(proofIds) {
+  const ids = [...new Set((proofIds || []).map(Number).filter((x) => Number.isInteger(x) && x > 0))];
+  if (extrasReady === false && Date.now() - extrasCheckedAt < 60_000) return { ready: false, rows: [] };
+  if (!ids.length) return { ready: extrasReady !== false, rows: [] };
+  const out = [];
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await sb().from("jsky_proof_extras").select("id, proof_id, order_id, worker_id, storage_path, notes, uploaded_at").in("proof_id", ids.slice(i, i + 200)).is("deleted_at", null).order("uploaded_at").order("id").limit(5000);
+    if (error) {
+      if (isMissingTable(error)) noteExtras(false);
+      else console.warn("[joki] baca foto tambahan gagal:", error.message);
+      return { ready: false, rows: [] };
+    }
+    out.push(...(data || []));
+  }
+  noteExtras(true);
+  return { ready: true, rows: out };
 }
 const nameMap = (workers) => Object.fromEntries((workers || []).map((w) => [w.id, w.name]));
 /** Slot per order dari bukti (port getSlotsForOrder). */
@@ -398,25 +430,45 @@ async function ownJ(w, orderId) {
 }
 /** Bukti → baris tampilan + URL sementara (storage) / URL lama apa adanya. */
 async function proofViews(proofs, names, { resetHour = null, forWorkerId = null } = {}) {
-  const paths = proofs.filter((p) => p.storage_path).map((p) => p.storage_path);
+  // Foto tambahan slot (bukan slot baru): ikut ditampilkan di semua tampilan bukti.
+  const ex = await extrasOf(proofs.map((p) => p.id));
+  const byProof = {};
+  for (const e of ex.rows) (byProof[e.proof_id] ||= []).push(e);
+  const paths = [...proofs.filter((p) => p.storage_path).map((p) => p.storage_path), ...ex.rows.map((e) => e.storage_path)];
   const urls = {};
-  if (paths.length) {
-    const { data } = await bucket().createSignedUrls(paths, SIGNED_TTL);
+  for (let i = 0; i < paths.length; i += 100) {
+    const { data } = await bucket().createSignedUrls(paths.slice(i, i + 100), SIGNED_TTL);
     for (const r of data || []) if (r?.signedUrl) urls[r.path] = r.signedUrl;
   }
   const now = nowDate();
-  return proofs.map((p) => ({
-    id: p.id,
-    service: p.service,
-    day: p.day ?? p.legacy_day,
-    is_bonus: !!p.is_bonus,
-    worker: names[p.worker_id] || null,
-    url: p.storage_path ? urls[p.storage_path] || null : p.legacy_url || null,
-    legacy: !p.storage_path,
-    notes: p.notes || null,
-    uploaded_at: p.uploaded_at,
-    ...(forWorkerId ? { can_delete: p.worker_id === forWorkerId && !!p.storage_path && LG.canDeleteByTime(p.uploaded_at, now, resetHour ?? 14) } : {}),
-  }));
+  return proofs.map((p) => {
+    const mine = byProof[p.id] || [];
+    return {
+      id: p.id,
+      service: p.service,
+      day: p.day ?? p.legacy_day,
+      is_bonus: !!p.is_bonus,
+      worker: names[p.worker_id] || null,
+      url: p.storage_path ? urls[p.storage_path] || null : p.legacy_url || null,
+      legacy: !p.storage_path,
+      notes: p.notes || null,
+      uploaded_at: p.uploaded_at,
+      extras: mine.map((e) => ({
+        id: e.id,
+        url: urls[e.storage_path] || null,
+        notes: e.notes || null,
+        uploaded_at: e.uploaded_at,
+        ...(forWorkerId ? { can_delete: e.worker_id === forWorkerId && LG.canDeleteByTime(e.uploaded_at, now, resetHour ?? 14) } : {}),
+      })),
+      ...(forWorkerId
+        ? {
+            can_delete: p.worker_id === forWorkerId && !!p.storage_path && LG.canDeleteByTime(p.uploaded_at, now, resetHour ?? 14),
+            // "Tambah foto": slot milik sendiri (hari berapa pun), belum mencapai batas, fitur aktif.
+            can_add_extra: ex.ready && p.worker_id === forWorkerId && p.day != null && mine.length < L.JOKI_EXTRA_PHOTOS_MAX,
+          }
+        : {}),
+    };
+  });
 }
 async function workerOrderDetail(w, p) {
   const { j, error } = await ownJ(w, p.order_id);
@@ -590,8 +642,98 @@ async function proofDelete(w, p, actor) {
   }
   if (pr.storage_path) await side(bucket().remove([pr.storage_path]), "hapus file foto");
   payCache = null;
-  await audit(actor, "jsky_worker", "jsky_proof_delete", pr.order_id, { proof_id: id, service: pr.service, day: pr.day }, null);
-  return ok("Slot dihapus.");
+  // Slot punya foto tambahan → foto tambahan tertua naik jadi foto utama, slot tetap terisi.
+  await audit(actor, "jsky_worker", "jsky_proof_delete", pr.order_id, { proof_id: id, service: pr.service, day: pr.day }, del.promoted ? { promoted_extra_id: del.promoted_extra_id ?? null, slot_kept: true } : null);
+  return ok(del.promoted ? "Foto dihapus. Foto tambahan berikutnya jadi foto utama — slot tetap terisi." : "Slot dihapus.", { promoted: !!del.promoted });
+}
+
+// ── Foto tambahan untuk slot yang SUDAH terisi (bukan slot baru) ──
+// Aturan sama dengan upload bukti: order running + dibayar, dipegang worker efektif, belum
+// di-refund; boleh untuk slot hari sebelumnya (melengkapi screenshot yang terlupa). Hanya slot
+// yang diisi worker itu sendiri. Maks L.JOKI_EXTRA_PHOTOS_MAX foto tambahan per slot.
+const EXTRA_OFF_MSG = "Fitur foto tambahan belum aktif di server.";
+async function extraContext(w, p) {
+  const lock = workerCanAct(w);
+  if (lock) return { error: refuse(lock, 403) };
+  const { j, error } = await ownJ(w, p.order_id);
+  if (error) return { error };
+  const order = await loadOrder(j.order_id);
+  if (j.queue_status !== "running" || !order || !["paid", "fulfilling"].includes(order.status)) return { error: refuse(`Order sudah ${j.queue_status === "done" ? "selesai" : j.queue_status}, tidak bisa upload.`) };
+  if (j.complaint === "refund") return { error: refuse("Order sudah di-refund, tidak bisa upload.") };
+  const id = Number(p.proof_id);
+  if (!Number.isInteger(id) || id <= 0) return { error: refuse("proof_id tidak valid", 400) };
+  const { data: pr } = await sb().from("jsky_proofs").select("id, order_id, worker_id, service, day, is_bonus, deleted_at").eq("id", id).maybeSingle();
+  if (!pr || pr.deleted_at || pr.order_id !== j.order_id) return { error: refuse("Slot belum terisi — upload foto utama dulu.", 404) };
+  if (pr.worker_id !== w.id) return { error: refuse("Slot ini diisi worker lain — foto tambahan hanya untuk slot milikmu.", 403) };
+  if (pr.day == null) return { error: refuse("Slot lama tanpa nomor hari tidak bisa ditambah foto.") };
+  const ex = await extrasOf([pr.id]);
+  if (!ex.ready) return { error: refuse(EXTRA_OFF_MSG, 503) };
+  if (ex.rows.length >= L.JOKI_EXTRA_PHOTOS_MAX) return { error: refuse(extraLimitMessage(pr), 409) };
+  return { j, pr, isBonus: !!pr.is_bonus };
+}
+const extraLimitMessage = (pr) => `Maksimal ${L.JOKI_EXTRA_PHOTOS_MAX} foto tambahan per slot (${pr.is_bonus ? "bonus " : ""}${pr.service} hari ${pr.day}).`;
+async function proofExtraUploadUrl(w, p) {
+  if (uploadRateLimited(w.id)) return refuse("Terlalu banyak permintaan unggah. Tunggu 1 menit lalu coba lagi.", 429);
+  const c = await extraContext(w, p);
+  if (c.error) return c.error;
+  const path = L.proofPath(c.j.order_id, c.pr.service, c.pr.day, c.isBonus, crypto.randomUUID());
+  const { data, error } = await bucket().createSignedUploadUrl(path);
+  if (error || !data) return refuse(`Gagal membuat URL unggah: ${String(error?.message || "?").slice(0, 120)}`, 502);
+  return ok("upload_url", { path, signed_url: data.signedUrl, token: data.token, max_bytes: 5 * 1024 * 1024 });
+}
+async function proofExtraCommit(w, p, actor) {
+  const c = await extraContext(w, p);
+  if (c.error) return c.error;
+  const path = String(p.path || "");
+  if (!L.proofPathValid(path, c.j.order_id, c.pr.service, c.pr.day, c.isBonus)) return refuse("Path foto tidak valid", 400);
+  const dir = path.slice(0, path.lastIndexOf("/"));
+  const file = path.slice(path.lastIndexOf("/") + 1);
+  const { data: listed } = await bucket().list(dir, { search: file, limit: 5 });
+  if (!(listed || []).some((f) => f.name === file)) return refuse("Foto belum terunggah — ulangi unggah.", 400);
+  const [notes] = redactText(String(p.notes || "").slice(0, 200));
+  const { data: ins, error } = await sb().rpc("jsky_proof_extra_insert", { p_proof: c.pr.id, p_worker: w.id, p_path: path, p_notes: notes || null, p_by: by(actor), p_uploaded_at: nowIso(), p_max: L.JOKI_EXTRA_PHOTOS_MAX });
+  if (error || !ins?.ok) {
+    await side(bucket().remove([path]), "hapus foto tambahan ditolak");
+    if (error) return isMissingRpcSignature(error) ? refuse(EXTRA_OFF_MSG, 503) : refuse(`Gagal menyimpan: ${String(error.message).slice(0, 120)}`);
+    const msg = {
+      slot_empty: "Slot sudah kosong (foto utama dihapus) — muat ulang.",
+      extra_limit: extraLimitMessage(c.pr),
+      duplicate: "Foto ini sudah tercatat.",
+      not_owner: "Slot ini diisi worker lain — foto tambahan hanya untuk slot milikmu.",
+      refunded: "Order sudah di-refund, tidak bisa upload.",
+      not_running: `Order sudah ${ins?.status === "done" ? "selesai" : ins?.status || "berubah"}, tidak bisa upload.`,
+      not_holder: "Order ini sudah tidak kamu pegang.",
+      worker_inactive: "Akun worker tidak aktif.",
+      order_status: "Status order berubah, tidak bisa upload.",
+    }[ins?.code];
+    return refuse(msg || "Gagal menyimpan, muat ulang.", ["not_holder", "not_owner"].includes(ins?.code) ? 403 : 409);
+  }
+  await audit(actor, "jsky_worker", "jsky_proof_extra_upload", c.j.order_id, null, { extra_id: ins.id, proof_id: c.pr.id, service: c.pr.service, day: c.pr.day, bonus: c.isBonus, count: ins.count });
+  // Sengaja TANPA auto-selesai / payCache: foto tambahan tidak mengubah slot maupun upah.
+  return ok("Foto tambahan terunggah!", { extra_id: ins.id, proof_id: c.pr.id, count: ins.count });
+}
+// Hapus foto tambahan: aturan yang sama dengan foto utama (milik sendiri, masih memegang order,
+// order berjalan, sebelum reset Sky berikutnya). Slot tidak berubah.
+async function proofExtraDelete(w, p, actor) {
+  const lock = workerCanAct(w);
+  if (lock) return refuse(lock, 403);
+  const id = Number(p.extra_id);
+  if (!Number.isInteger(id) || id <= 0) return refuse("extra_id tidak valid", 400);
+  const st = await getSettings();
+  const late = `Sudah lewat reset (${String(st.resetHour).padStart(2, "0")}:00 WIB), tidak bisa hapus.`;
+  const { data: exRow, error: fe } = await sb().from("jsky_proof_extras").select("id, order_id, worker_id, uploaded_at, deleted_at").eq("id", id).maybeSingle();
+  if (fe && isMissingTable(fe)) return refuse(EXTRA_OFF_MSG, 503);
+  if (!exRow || exRow.deleted_at) return refuse("Foto tidak ditemukan", 404);
+  if (exRow.worker_id !== w.id) return refuse("Bukan milikmu.", 403);
+  if (!LG.canDeleteByTime(exRow.uploaded_at, nowDate(), st.resetHour)) return refuse(late);
+  const { data: del, error: de } = await sb().rpc("jsky_proof_extra_delete", { p_id: id, p_worker: w.id, p_since: skyDayStart(nowDate(), st.resetHour).toISOString(), p_at: nowIso(), p_admin: false });
+  if (de || !del?.ok) {
+    const msg = { not_found: "Foto sudah dihapus.", not_owner: "Bukan milikmu.", not_holder: "Order ini sudah tidak kamu pegang, foto tidak bisa dihapus.", not_running: del?.status === "done" ? "Order sudah selesai, foto tidak bisa dihapus." : "Order tidak sedang berjalan, foto tidak bisa dihapus.", refunded: "Order sudah di-refund, foto tidak bisa dihapus.", too_late: late }[del?.code];
+    return refuse(msg || "Gagal menghapus, muat ulang.", ["not_owner", "not_holder"].includes(del?.code) ? 403 : 409);
+  }
+  if (del.storage_path) await side(bucket().remove([del.storage_path]), "hapus file foto tambahan");
+  await audit(actor, "jsky_worker", "jsky_proof_extra_delete", del.order_id, { extra_id: id, proof_id: del.proof_id, service: del.service, day: del.day }, null);
+  return ok("Foto tambahan dihapus.");
 }
 // markDone lama: worker efektif, status running, semua slot (termasuk bonus) terisi.
 async function markDone(w, p, actor, source = "jsky_worker") {
@@ -780,6 +922,9 @@ export const JOKI_WORKER_ACTIONS = {
   proof_upload_url: (w, p, a) => proofUploadUrl(w, p, a),
   proof_commit: (w, p, a) => proofCommit(w, p, a),
   proof_delete: (w, p, a) => proofDelete(w, p, a),
+  proof_extra_upload_url: (w, p) => proofExtraUploadUrl(w, p),
+  proof_extra_commit: (w, p, a) => proofExtraCommit(w, p, a),
+  proof_extra_delete: (w, p, a) => proofExtraDelete(w, p, a),
   mark_done: (w, p, a) => markDone(w, p, a),
   set_note: (w, p, a) => setNote(w, p, a),
   set_status: (w, p, a) => setWorkStatus(w, p, a),
@@ -1670,9 +1815,11 @@ async function adminOrderDetail(p) {
 // Admin hapus foto bukti yang salah (kapan saja selama order masih berjalan, tanpa batas reset),
 // tercatat di audit. Slot kembali kosong; file dibuang dari bucket.
 async function adminProofDelete(p, actor) {
+  const reason = String(p.reason ?? "").trim().slice(0, 200);
+  // extra_id → hapus SATU foto tambahan (slot tidak berubah).
+  if (p.extra_id != null && p.extra_id !== "") return adminExtraDelete(p, actor, reason);
   const id = Number(p.proof_id);
   if (!Number.isInteger(id) || id <= 0) return refuse("proof_id tidak valid", 400);
-  const reason = String(p.reason ?? "").trim().slice(0, 200);
   if (reason.length < 3) return refuse("Alasan hapus foto wajib diisi", 400);
   const { data: pr } = await sb().from("jsky_proofs").select("*").eq("id", id).maybeSingle();
   if (!pr || pr.deleted_at) return refuse("Foto tidak ditemukan (mungkin sudah dihapus)", 404);
@@ -1681,19 +1828,52 @@ async function adminProofDelete(p, actor) {
   if (!j) return refuse("Order tidak ditemukan", 404);
   if (j.queue_status !== "running") return refuse(`Order ${j.queue_status === "done" ? "sudah selesai" : j.queue_status} — foto hanya bisa dihapus selama order berjalan.`);
   if (j.complaint === "refund") return refuse("Order sudah di-refund, foto tidak bisa dihapus.");
-  const { data: del } = await sb().from("jsky_proofs").update({ deleted_at: nowIso() }).eq("id", id).is("deleted_at", null).select("id").maybeSingle();
-  if (!del) return refuse("Foto sudah dihapus admin/worker lain — muat ulang.");
-  // Cek ulang setelah update: bila order berubah bersamaan (selesai/refund), kembalikan.
-  const after = await loadJ(pr.order_id);
-  if (!after || after.queue_status !== "running" || after.complaint === "refund") {
-    await sb().from("jsky_proofs").update({ deleted_at: null }).eq("id", id);
-    return refuse("Order berubah bersamaan — foto tidak dihapus. Muat ulang.");
+  // RPC atomik (migrasi 2026122101): slot yang punya foto tambahan → foto tambahan tertua naik
+  // jadi foto utama (slot tetap terisi). Fungsi belum ada → alur lama (tanpa foto tambahan).
+  let promoted = false;
+  const rp = await sb().rpc("jsky_proof_delete_admin", { p_id: id, p_at: nowIso() });
+  if (rp.error && !isMissingRpcSignature(rp.error)) return refuse(`Gagal menghapus: ${String(rp.error.message).slice(0, 120)}`);
+  if (!rp.error) {
+    if (!rp.data?.ok) {
+      const msg = { not_found: "Foto sudah dihapus admin/worker lain — muat ulang.", not_running: "Order berubah bersamaan — foto tidak dihapus. Muat ulang.", refunded: "Order sudah di-refund, foto tidak bisa dihapus." }[rp.data?.code];
+      return refuse(msg || "Gagal menghapus, muat ulang.");
+    }
+    promoted = !!rp.data.promoted;
+  } else {
+    const { data: del } = await sb().from("jsky_proofs").update({ deleted_at: nowIso() }).eq("id", id).is("deleted_at", null).select("id").maybeSingle();
+    if (!del) return refuse("Foto sudah dihapus admin/worker lain — muat ulang.");
+    // Cek ulang setelah update: bila order berubah bersamaan (selesai/refund), kembalikan.
+    const after = await loadJ(pr.order_id);
+    if (!after || after.queue_status !== "running" || after.complaint === "refund") {
+      await sb().from("jsky_proofs").update({ deleted_at: null }).eq("id", id);
+      return refuse("Order berubah bersamaan — foto tidak dihapus. Muat ulang.");
+    }
   }
   if (pr.storage_path) await side(bucket().remove([pr.storage_path]), "hapus file foto (admin)");
   payCache = null;
   const names = nameMap(await loadWorkers());
-  await audit(actor, "jsky_admin", "jsky_proof_delete_admin", pr.order_id, { proof_id: id, service: pr.service, day: pr.day, is_bonus: !!pr.is_bonus, worker: names[pr.worker_id] || null, uploaded_at: pr.uploaded_at, legacy: !pr.storage_path }, { deleted: true, reason });
-  return ok(`Foto ${pr.is_bonus ? "bonus " : ""}${pr.service} hari ${pr.day ?? pr.legacy_day ?? "?"} dihapus. Slot kembali kosong.`);
+  await audit(actor, "jsky_admin", "jsky_proof_delete_admin", pr.order_id, { proof_id: id, service: pr.service, day: pr.day, is_bonus: !!pr.is_bonus, worker: names[pr.worker_id] || null, uploaded_at: pr.uploaded_at, legacy: !pr.storage_path }, { deleted: true, reason, ...(promoted ? { promoted_extra_id: rp.data.promoted_extra_id ?? null, slot_kept: true } : {}) });
+  const label = `${pr.is_bonus ? "bonus " : ""}${pr.service} hari ${pr.day ?? pr.legacy_day ?? "?"}`;
+  return ok(promoted ? `Foto utama ${label} dihapus. Foto tambahan berikutnya jadi foto utama — slot tetap terisi.` : `Foto ${label} dihapus. Slot kembali kosong.`, { promoted });
+}
+async function adminExtraDelete(p, actor, reason) {
+  const id = Number(p.extra_id);
+  if (!Number.isInteger(id) || id <= 0) return refuse("extra_id tidak valid", 400);
+  if (reason.length < 3) return refuse("Alasan hapus foto wajib diisi", 400);
+  const { data: ex, error: fe } = await sb().from("jsky_proof_extras").select("id, order_id, deleted_at").eq("id", id).maybeSingle();
+  if (fe && isMissingTable(fe)) return refuse(EXTRA_OFF_MSG, 503);
+  if (!ex || ex.deleted_at) return refuse("Foto tidak ditemukan (mungkin sudah dihapus)", 404);
+  if (p.order_id && ex.order_id !== p.order_id) return refuse("Foto bukan milik order ini", 400);
+  const { data: del, error } = await sb().rpc("jsky_proof_extra_delete", { p_id: id, p_worker: null, p_since: null, p_at: nowIso(), p_admin: true });
+  if (error) return refuse(`Gagal menghapus: ${String(error.message).slice(0, 120)}`);
+  if (!del?.ok) {
+    const msg = { not_found: "Foto sudah dihapus admin/worker lain — muat ulang.", not_running: `Order ${del?.status === "done" ? "sudah selesai" : del?.status || "berubah"} — foto hanya bisa dihapus selama order berjalan.`, refunded: "Order sudah di-refund, foto tidak bisa dihapus." }[del?.code];
+    return refuse(msg || "Gagal menghapus, muat ulang.");
+  }
+  if (del.storage_path) await side(bucket().remove([del.storage_path]), "hapus file foto tambahan (admin)");
+  const names = nameMap(await loadWorkers());
+  await audit(actor, "jsky_admin", "jsky_proof_extra_delete_admin", del.order_id, { extra_id: id, proof_id: del.proof_id, service: del.service, day: del.day, is_bonus: !!del.is_bonus, worker: names[del.worker_id] || null, uploaded_at: del.uploaded_at }, { deleted: true, reason });
+  return ok(`Foto tambahan ${del.is_bonus ? "bonus " : ""}${del.service} hari ${del.day ?? "?"} dihapus. Slot tetap terisi.`);
 }
 // Rincian upah per order satu worker per bulan (admin; sama dengan tab Upah worker).
 async function adminPayrollDetail(p) {
@@ -1844,6 +2024,10 @@ export async function gcOrphanProofs({ limit = 500 } = {}) {
     const { data: rows, error: le } = await sb().from("jsky_proofs").select("storage_path").in("storage_path", names.slice(i, i + 50)).is("deleted_at", null);
     if (le) throw new Error(`cek ulang orphans: ${le.message}`); // jangan hapus tanpa pengaman
     for (const r of rows || []) live.add(r.storage_path);
+    // Foto tambahan aktif juga bukan yatim (tabel belum ada = tidak ada foto tambahan).
+    const { data: ex, error: ee } = await sb().from("jsky_proof_extras").select("storage_path").in("storage_path", names.slice(i, i + 50)).is("deleted_at", null);
+    if (ee && !isMissingTable(ee)) throw new Error(`cek ulang orphans (foto tambahan): ${ee.message}`);
+    for (const r of ex || []) live.add(r.storage_path);
   }
   const gone = names.filter((n) => !live.has(n));
   let removed = 0;
