@@ -18,6 +18,8 @@ import { handleJokiAdmin } from "./joki/api.js";
 import { sendTestPush } from "./admin-push.js";
 import { handleOps } from "./admin-ops.js";
 import { handleManualProducts } from "./manual-products.js";
+import { revealLoginCred } from "./login-cred-reveal.js";
+import { supabase } from "./supabase.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REPLAY_TTL_MS = 10 * 60 * 1000;
@@ -146,6 +148,21 @@ export async function handleAdminAction(req, res, { readBody, respond }) {
     } catch (e) {
       console.warn("[admin/action] push_test error:", e?.message || e);
       return respond(res, 502, { ok: false, message: "Gagal kirim notif tes" });
+    }
+  }
+
+  // "Lihat password/kode" order login: dekripsi di VPS (src/login-cred-reveal.js).
+  // Respons berisi password → log hanya nama aksi + status, tanpa isi / message.
+  if (action === "login_cred_reveal") {
+    const id = String(body?.order_id || "");
+    if (!UUID_RE.test(id)) return respond(res, 400, { ok: false, message: "order_id tidak valid" });
+    try {
+      const { status = 200, ...rest } = (await revealLoginCred(id, actor, { db: supabase })) || {};
+      console.log(`[admin/action] login_cred_reveal ${id} by ${actor.label || "?"} → ${status}`);
+      return respond(res, status, rest);
+    } catch (e) {
+      console.error(`[admin/action] login_cred_reveal ${id} error:`, e?.message || e);
+      return respond(res, 500, { ok: false, message: "server error" });
     }
   }
 
