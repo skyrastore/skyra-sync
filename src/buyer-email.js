@@ -292,10 +292,14 @@ export function buildEmail(order, event, variant = null, { siteUrl = DEFAULT_SIT
 function buildCartPaidEmail(order, cartItems, { siteUrl }) {
   const code = oneLine(order.cart_code || order.order_code, 60);
   const url = orderUrl({ order_code: code }, siteUrl);
-  const game = oneLine(order.game_name) || "Order";
+  // A cart may hold items of several games: the game is then named on every item line.
+  const games = [...new Set(cartItems.map((it) => oneLine(it.game_name || order.game_name)).filter(Boolean))];
+  const mixed = games.length > 1;
+  const game = mixed ? `${games.length} games` : games[0] || oneLine(order.game_name) || "Order";
   const items = cartItems.map((it) => {
     const qty = Math.max(1, Math.round(Number(it.qty) || 1));
-    return { label: `${oneLine(it.product_name) || "Item"}${qty > 1 ? ` × ${qty}` : ""}`, total: fmtIDR(it.total_idr) };
+    const g = mixed ? oneLine(it.game_name) : "";
+    return { label: `${g ? `${g} — ` : ""}${oneLine(it.product_name) || "Item"}${qty > 1 ? ` × ${qty}` : ""}`, total: fmtIDR(it.total_idr) };
   });
   const total = fmtIDR(order.cart_total_idr ?? cartItems.reduce((n, it) => n + (Number(it.total_idr) || 0), 0));
   const intro = "Thank you for your order! We have received your payment.";
