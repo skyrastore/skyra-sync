@@ -162,6 +162,14 @@ test("Robux SQL: stok sendiri → tahan saat bayar, FIFO lintas lot, lepas saat 
   assert.equal(await left(db), 9200);
   await setStatus(db, c, "refunded");
   assert.equal(await left(db), 10200);
+  // FAILED (belum terkirim) → stok kembali; refund setelahnya tidak mengubah apa pun
+  const f = await rbx(db, "1.000 Robux");
+  await pay(db, f);
+  assert.equal(await left(db), 9200);
+  await setStatus(db, f, "failed");
+  assert.equal(await left(db), 10200);
+  await setStatus(db, f, "refunded");
+  assert.equal(await left(db), 10200);
   // refund setelah dikirim (done) → stok TIDAK kembali (keputusan owner 21/12)
   const d = await rbx(db, "1.000 Robux");
   await pay(db, d);
