@@ -1511,8 +1511,11 @@ async function tambalEvidence({ h, worker, st, plan, dels, pauseEvents }) {
   const items = plan.items.slice(-L.TAMBAL_MAX_DAYS);
   if (!items.length) return [];
   const days = items.map((x) => x.day);
+  // Hanya kiriman HARIAN biasa (reason null) yang jadi bukti "worker aktif hari itu": baris Tambal /
+  // Backfill di order lain tidak dihitung, supaya menambal satu order tidak menghapus peringatan
+  // di order lain pada hari yang sama (QC 21/12).
   const others = {};
-  const { data: sent } = await supabase.from("heart_deliveries").select("order_id, sky_day").eq("worker_id", worker.id).eq("status", "sent").gt("amount", 0).in("sky_day", days).neq("order_id", h.order_id).limit(5000);
+  const { data: sent } = await supabase.from("heart_deliveries").select("order_id, sky_day").eq("worker_id", worker.id).eq("status", "sent").gt("amount", 0).is("reason", null).in("sky_day", days).neq("order_id", h.order_id).limit(5000);
   for (const d of sent || []) (others[String(d.sky_day).slice(0, 10)] ||= new Set()).add(d.order_id);
   const voids = dels.filter((d) => d.status === "adjust").map((d) => ({ at: d.delivered_at, kind: "void" }));
   const ev = [...pauseEvents.map((e) => ({ at: e.at, kind: e.to === "paused" ? "pause" : "resume" })), ...voids].filter((e) => e.at).sort((a, b) => new Date(a.at) - new Date(b.at));

@@ -502,3 +502,9 @@ test("Tambal HANYA aksi admin: tidak ada di aksi worker; ditolak di mode bayanga
   await db.exec(fs.readFileSync(MIG, "utf8"));
   assert.equal((await one(db, `select count(*)::int n from pg_proc where proname='heart_tambal_delivery'`)).n, 1);
 });
+
+test("bukti Tambal: hanya kiriman harian biasa (reason null) di order lain yang dihitung", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/heart/actions.js", import.meta.url), "utf8");
+  assert.match(src, /\.eq\("status", "sent"\)\.gt\("amount", 0\)\.is\("reason", null\)\.in\("sky_day", days\)\.neq\("order_id", h\.order_id\)/);
+});
