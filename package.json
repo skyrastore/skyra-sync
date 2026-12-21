@@ -12,7 +12,9 @@
     "sync:once": "node src/sync.js",
     "test": "node --test --experimental-test-module-mocks test/*.test.js",
     "vapid-keys": "node scripts/vapid-keys.mjs",
-    "joki-cred-keys": "node scripts/joki-cred-keys.mjs"
+    "joki-cred-keys": "node scripts/joki-cred-keys.mjs",
+    "login-cred-keys": "node scripts/login-cred-keys.mjs",
+    "login-cred-backfill": "node scripts/login-cred-backfill.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",

@@ -8,6 +8,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import { reclaimVoucherOnRevive, releaseVoucherClaim } from "./voucher-claims.js";
+import { isSecretKey } from "./login-cred.js";
 import { hasVoucherClaim, loadCartRows } from "./cart.js";
 import { kickHeartRouter, isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder, jokiConfirmBlocked, kickJokiRouter, JOKI_ONLY_MSG } from "./joki/hooks.js";
@@ -261,7 +262,7 @@ export function fmtCart(rows) {
   );
 }
 
-function fmtOrder(o) {
+export function fmtOrder(o) {
   // Layout "B — kartu bersection" (owner pick, 10/12/2026). Order of the
   // sections follows how she works an order:
   //   head      status + order code
@@ -364,7 +365,13 @@ function fmtOrder(o) {
       return !BUYER_KEYS.has(key);
     })
     .sort(([a], [b]) => rank(a.toLowerCase()) - rank(b.toLowerCase()))
-    .map(([k, v]) => `${esc(LABELS[k.toLowerCase()] || k)}: <code>${esc(fmtVal(v))}</code>`);
+    // Password / backup code: never in Telegram (plain text or "lc1:" ciphertext alike).
+    // Admin opens it in the panel ("Lihat password/kode", decrypted on this VPS, audit-logged).
+    .map(([k, v]) =>
+      isSecretKey(k)
+        ? `${esc(LABELS[k.toLowerCase()] || k)}: 🔒 <i>lihat di panel admin</i>`
+        : `${esc(LABELS[k.toLowerCase()] || k)}: <code>${esc(fmtVal(v))}</code>`,
+    );
 
   if (o.game_slug === "sky-via-gift") {
     if (cd.gifter_changed_from && cd.gifter_code) {
