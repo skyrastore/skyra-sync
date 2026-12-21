@@ -824,7 +824,7 @@ async function workerOrderDetail(worker, p) {
   for (const d of dels || []) if (d.adjusts_id) adj[d.adjusts_id] = (adj[d.adjusts_id] || 0) + Number(d.amount);
   const deliveries = (dels || []).map((d) => {
     const effective = d.status === "sent" ? Number(d.amount) + (adj[d.id] || 0) : null;
-    return { ...d, effective, adjustable: d.status === "sent" && effective > 0 && workerAdjustGuard(d.worker_id ? d : { ...d, worker_id: worker.id }, h, worker).ok };
+    return { ...d, tambal: L.isTambalDelivery(d), effective, adjustable: d.status === "sent" && effective > 0 && workerAdjustGuard(d.worker_id ? d : { ...d, worker_id: worker.id }, h, worker).ok };
   });
   const prev = await prevCodes([h]);
   return ok("detail", { order: L.workerOrderView(h, meta[h.order_id], new Date(), st.resetHour, { prevCode: prev[h.reorder_of] }), deliveries });
@@ -896,6 +896,7 @@ async function workerHistory(worker, p) {
     late: d.late,
     wage_idr: Math.round(eff.has(d.id) ? eff.get(d.id) : Number(d.wage_idr) || 0),
     reason: d.reason || null,
+    tambal: L.isTambalDelivery(d),
   }));
   return ok("history", { rows, next_before: rows.length === limit ? rows[rows.length - 1].id : null });
 }
@@ -930,10 +931,11 @@ async function workerPayrollDetail(worker, p, { admin = false } = {}) {
   const byOrder = {};
   for (const d of dels) {
     const k = d.order_id;
-    const r = (byOrder[k] ||= { order_id: k, order_code: meta[k]?.order_code || String(k).slice(0, 8).toUpperCase(), legacy_record_id: hs[k]?.legacy_record_id || null, customer_name: hs[k]?.customer_name || null, product_type: d.product_type, hearts: 0, wage_idr: 0, late: 0, count: 0 });
+    const r = (byOrder[k] ||= { order_id: k, order_code: meta[k]?.order_code || String(k).slice(0, 8).toUpperCase(), legacy_record_id: hs[k]?.legacy_record_id || null, customer_name: hs[k]?.customer_name || null, product_type: d.product_type, hearts: 0, wage_idr: 0, late: 0, count: 0, tambal: 0 });
     r.hearts += Number(d.amount) || 0;
     r.wage_idr += Number(d.wage_eff) || 0;
     if (L.isLateDelivery(d)) r.late += 1;
+    if (L.isTambalDelivery(d)) r.tambal += 1; // kiriman susulan yang dicatat admin
     r.count += 1;
   }
   const { data: adj } = await supabase.from("heart_payroll_adjustments").select("kind, amount_idr, note, created_at").eq("worker_id", worker.id).eq("month", `${month}-01`).order("created_at");
@@ -1154,10 +1156,10 @@ async function payrollDeliveryRows(workerId, orderIds = null) {
   if (orderIds) {
     for (let i = 0; i < orderIds.length; i += 200) {
       const chunk = orderIds.slice(i, i + 200);
-      dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).in("order_id", chunk).order("delivered_at").order("id"))));
+      dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late, reason").eq("worker_id", workerId).in("order_id", chunk).order("delivered_at").order("id"))));
     }
   } else {
-    dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late").eq("worker_id", workerId).order("delivered_at").order("id"))));
+    dels.push(...(await pageAll(() => supabase.from("heart_deliveries").select("id, order_id, delivered_at, amount, wage_idr, status, source, product_type, late, reason").eq("worker_id", workerId).order("delivered_at").order("id"))));
   }
   const ids = [...new Set(dels.map((d) => d.order_id))];
   const meta = {};
@@ -1452,6 +1454,191 @@ async function adminSetWorkStatus(p, actor) {
   const w = await loadWorker(p.worker_id);
   if (!w) return refuse("Worker tidak ditemukan", 404);
   return setWorkStatus(w, p, actor, "heart_admin");
+}
+
+// ═══ TAMBAL (21/12/2026) — kiriman susulan hari terlewat, KHUSUS ADMIN, order Reguler ═══
+// Kenapa perlu: kirim harian hanya sekali per hari Sky (canSendToday + p_require_can_send_before
+// + indeks heart_deliveries_daily_once) dan jumlahnya satu limit harian — hari yang terlewat
+// tidak bisa dicatat lagi lewat alur biasa. Tambal mencatat SATU baris per hari terlewat atas
+// nama worker pemegang order, upah NORMAL (aturan rate sama dengan kiriman biasa; order lama
+// bertipe Migrated tetap Rp0), tanpa memakai jatah kirim hari ini. Lihat L.tambalPlan.
+// Fungsi RPC Tambal ada? (migrasi 2026122102). Dicek sekali dengan argumen kosong (jawaban
+// 'not_found' = ada); hasil "ada" disimpan, "belum ada" dicek ulang tiap 60 dtk. Dipakai supaya
+// tombol Tambal tidak tampil sebelum migrasi (tanpa error / alert).
+let tambalRpc = { ready: null, at: 0 };
+export function _resetTambalProbe() {
+  tambalRpc = { ready: null, at: 0 };
+}
+const TAMBAL_OFF_MSG = "Fitur Tambal belum aktif di database (migrasi 2026122102 belum di-apply).";
+async function tambalRpcReady() {
+  if (tambalRpc.ready === true) return true;
+  if (tambalRpc.ready === false && Date.now() - tambalRpc.at < 60_000) return false;
+  const { error } = await supabase.rpc("heart_tambal_delivery", { p_order: null, p_worker: null, p_amount: null, p_rate: null, p_days: [], p_today: null, p_min_day: null, p_reset_hour: null, p_bot: null, p_by: null, p_expected_sent: null, p_client_req: null });
+  // Hanya "fungsi tidak ada" yang berarti belum aktif; error lain (jaringan) tidak menyimpulkan apa pun.
+  if (error && !isMissingRpcSignature(error)) return true;
+  tambalRpc = { ready: !error, at: Date.now() };
+  return tambalRpc.ready;
+}
+const TAMBAL_AUDIT_ACTIONS = ["heart_pause_toggle", "heart_reassign", "heart_split", "heart_daily_limit", "heart_edit"];
+async function tambalContext(orderId) {
+  const h = await loadHeart(orderId);
+  if (!h) return { error: refuse("Order tidak ditemukan", 404) };
+  if (!h.worker_id) return { error: refuse("Order belum punya worker", 409) };
+  const worker = await loadWorker(h.worker_id);
+  if (!worker) return { error: refuse("Worker tidak ditemukan", 404) };
+  const st = await getSettings();
+  const dels = await pageAll(() => supabase.from("heart_deliveries").select("id, worker_id, delivered_at, sky_day, amount, status, source, reason, adjusts_id").eq("order_id", h.order_id).order("id"));
+  const { data: au } = await supabase.from("admin_audit_log").select("created_at, action, before, after").eq("order_id", h.order_id).in("action", TAMBAL_AUDIT_ACTIONS).order("created_at").limit(2000);
+  const rows = au || [];
+  const pauseEvents = rows.filter((a) => a.action === "heart_pause_toggle").map((a) => ({ at: a.created_at, to: a.after?.queue_status })).filter((e) => e.to);
+  const moveEvents = rows.filter((a) => a.action === "heart_reassign" || a.action === "heart_split").map((a) => ({ at: a.created_at }));
+  // Riwayat limit harian (worker: heart_daily_limit, admin: heart_edit) → limit yang berlaku per hari.
+  const dailyChanges = rows.filter((a) => (a.action === "heart_daily_limit" || a.action === "heart_edit") && a.after?.daily_limit != null).map((a) => ({ at: a.created_at, before: a.before?.daily_limit, after: a.after?.daily_limit }));
+  // Paket harian produk (batas atas jumlah per hari).
+  const { data: o } = await supabase.from("orders").select("product_id").eq("id", h.order_id).maybeSingle();
+  const { data: product } = o?.product_id ? await supabase.from("products").select("notes").eq("id", o.product_id).maybeSingle() : { data: null };
+  const productDailyMax = L.regulerDaily(h.qty, productDaily(product));
+  const now = new Date();
+  const pauseIntervals = L.tambalPauseIntervals(await statusLog(worker.id), pauseEvents, now);
+  const plan = L.tambalPlan({ h, deliveries: dels, pauseIntervals, moveEvents, dailyChanges, productDaily: productDailyMax, now, resetHour: st.resetHour });
+  const rate = L.deliveryRateFor(h, Number(h.worker_rate_snap) || 0);
+  return { h, worker, st, plan, rate, now, dels, pauseEvents, productDailyMax };
+}
+// Bukti per hari terlewat untuk dialog admin: jendela hari Sky (WIB), berapa order LAIN yang
+// dikirim worker itu pada hari Sky tsb (hanya jumlah — tanpa data pembeli lain), jeda /
+// lanjut / void pada order ini di sekitar hari itu, dan apakah hari itu pernah di-void.
+async function tambalEvidence({ h, worker, st, plan, dels, pauseEvents }) {
+  const items = plan.items.slice(-L.TAMBAL_MAX_DAYS);
+  if (!items.length) return [];
+  const days = items.map((x) => x.day);
+  // Hanya kiriman HARIAN biasa (reason null) yang jadi bukti "worker aktif hari itu": baris Tambal /
+  // Backfill di order lain tidak dihitung, supaya menambal satu order tidak menghapus peringatan
+  // di order lain pada hari yang sama (QC 21/12).
+  const others = {};
+  const { data: sent } = await supabase.from("heart_deliveries").select("order_id, sky_day").eq("worker_id", worker.id).eq("status", "sent").gt("amount", 0).is("reason", null).in("sky_day", days).neq("order_id", h.order_id).limit(5000);
+  for (const d of sent || []) (others[String(d.sky_day).slice(0, 10)] ||= new Set()).add(d.order_id);
+  const voids = dels.filter((d) => d.status === "adjust").map((d) => ({ at: d.delivered_at, kind: "void" }));
+  const ev = [...pauseEvents.map((e) => ({ at: e.at, kind: e.to === "paused" ? "pause" : "resume" })), ...voids].filter((e) => e.at).sort((a, b) => new Date(a.at) - new Date(b.at));
+  const DAY = 864e5;
+  return items.map((x) => {
+    const start = Date.parse(`${x.day}T00:00:00Z`) - L.WIB_OFFSET_MS + st.resetHour * 3600e3; // hari Sky D = D jam reset WIB s.d. D+1
+    return {
+      day: x.day,
+      amount: x.amount,
+      window_start: new Date(start).toISOString(),
+      window_end: new Date(start + DAY).toISOString(),
+      other_orders_sent: others[x.day]?.size || 0,
+      voided: plan.voided_days.includes(x.day),
+      events: ev.filter((e) => new Date(e.at).getTime() >= start - DAY && new Date(e.at).getTime() < start + 2 * DAY).slice(0, 10),
+    };
+  });
+}
+function tambalView({ h, worker, plan, rate }, { ready = true, evidence = [] } = {}) {
+  const items = plan.items.slice(-L.TAMBAL_MAX_DAYS);
+  return {
+    order_id: h.order_id,
+    available: ready && plan.ok,
+    blocked_reason: !ready ? TAMBAL_OFF_MSG : plan.ok ? null : plan.why,
+    missed: plan.missed,
+    days: plan.days,
+    items, // [{day, amount}] urut naik; menambal n hari = n TERAKHIR
+    max_days: Math.min(plan.missed, L.TAMBAL_MAX_DAYS),
+    amount_per_day: plan.amount,
+    daily_limit: plan.daily,
+    product_daily: plan.max_daily,
+    left: plan.left,
+    due_days: plan.due_days,
+    paused_days: plan.paused_days,
+    covered_days: plan.covered_days,
+    from_day: plan.from_day,
+    holder_since: plan.holder_since,
+    evidence,
+    worker_id: worker.id,
+    worker_name: worker.name,
+    worker_status: worker.status,
+    rate_per_100: rate,
+    wage_per_day: L.wageFor(plan.amount, rate),
+    unpaid_migrated: h.source === "migrated",
+    expected_sent: Number(h.sent) || 0,
+  };
+}
+// Baca saja (untuk "Hari terlewat: N" + dialog konfirmasi di detail order admin).
+async function tambalInfo(p) {
+  if (!isUuid(p.order_id)) return refuse("order_id tidak valid", 400);
+  const c = await tambalContext(p.order_id);
+  if (c.error) return c.error;
+  const ready = await tambalRpcReady();
+  return ok("tambal_info", tambalView(c, { ready, evidence: ready && c.plan.ok ? await tambalEvidence(c) : [] }));
+}
+async function tambal(p, actor) {
+  if (!isUuid(p.order_id)) return refuse("order_id tidak valid", 400);
+  const want = p.days == null || p.days === "" ? 1 : Number(p.days);
+  if (!Number.isInteger(want) || want < 1 || want > L.TAMBAL_MAX_DAYS) return refuse(`Jumlah hari harus 1–${L.TAMBAL_MAX_DAYS}.`, 400);
+  // Pengaman klik ganda / dua tab: id unik per klik + nilai "terkirim" yang dilihat admin (wajib).
+  if (!isUuid(p.client_req_id)) return refuse("client_req_id tidak valid", 400);
+  const clientReq = String(p.client_req_id).toLowerCase();
+  const expectedSent = Number(p.expected_sent);
+  if (p.expected_sent == null || p.expected_sent === "" || !Number.isInteger(expectedSent) || expectedSent < 0) return refuse("expected_sent tidak valid", 400);
+  const note = String(p.note ?? "").trim().slice(0, 200);
+  const c = await tambalContext(p.order_id);
+  if (c.error) return c.error;
+  const { h, worker, st, plan, rate, now, productDailyMax } = c;
+  const source = "heart_admin";
+  // Permintaan yang sama diulang (mis. setelah timeout) → jawab "sudah tercatat", jangan dobel.
+  const { data: prior } = await supabase.from("heart_deliveries").select("id, order_id").eq("client_req_id", clientReq).maybeSingle();
+  if (prior) {
+    if (prior.order_id !== h.order_id) return refuse("client_req_id sudah dipakai order lain", 409);
+    await ensureFinished(h, actor, source);
+    return ok(`Tambal sudah tercatat sebelumnya (${h.sent}/${h.qty}) — tidak dicatat dua kali.`, { duplicate: true, sent: h.sent, qty: h.qty });
+  }
+  const lock = workerCanAct(worker);
+  if (lock) return refuse(`Worker ${worker.name}: ${lock}`, 409);
+  if (!passesTestingFilter(st, h)) return refuse("Mode testing: hanya order test.");
+  if (!plan.ok) return refuse(plan.why || "Tidak bisa ditambal.");
+  if (expectedSent !== Number(h.sent)) return refuse(deliveryRefusal({ code: "stale_sent", sent: h.sent, qty: h.qty }));
+  if (want > plan.missed) return refuse(`Hari terlewat hanya ${plan.missed} — tidak bisa menambal ${want} hari.`);
+  const items = plan.items.slice(-want); // hari terlewat TERBARU lebih dulu
+  const days = items.map((x) => x.day);
+  const { data, error } = await supabase.rpc("heart_tambal_delivery", {
+    p_order: h.order_id,
+    p_worker: worker.id,
+    p_amount: productDailyMax, // batas atas per hari (paket harian produk)
+    p_rate: rate,
+    p_days: items,
+    p_today: L.skyDay(now, st.resetHour),
+    p_min_day: plan.min_day,
+    p_reset_hour: st.resetHour,
+    p_bot: h.bot_number || null,
+    p_by: isUuid(actor?.user_id) ? actor.user_id : null,
+    p_expected_sent: expectedSent,
+    p_client_req: clientReq,
+    p_reason: L.TAMBAL_REASON,
+  });
+  if (error) {
+    // Migrasi belum di-apply: bukan error server (409, tanpa alert owner / heart_error_logs).
+    if (isMissingRpcSignature(error)) return refuse(`Belum bisa: ${TAMBAL_OFF_MSG}`, 409);
+    return refuse(`Gagal mencatat: ${String(error.message).slice(0, 160)}`);
+  }
+  if (data?.code === "duplicate") {
+    const done = !!data.done || (Number(data.qty) > 0 && Number(data.sent) >= Number(data.qty));
+    if (done) await ensureFinished({ order_id: h.order_id, queue_status: "done" }, actor, source);
+    return ok(`Tambal sudah tercatat sebelumnya (${data.sent}/${data.qty}) — tidak dicatat dua kali.`, { duplicate: true, sent: data.sent, qty: data.qty });
+  }
+  if (!data?.ok) {
+    const msg = {
+      not_yours: "Order sudah berpindah worker — muat ulang.",
+      bad_type: "Tambal hanya untuk order Reguler.",
+      no_bot: "Bot belum di-add.",
+      bad_days: "Hari yang ditambal tidak valid — muat ulang.",
+      bad_amount: "Limit harian 0.",
+      day_taken: `Hari Sky ${data?.day || "?"} sudah punya kiriman — muat ulang.`,
+      before_holder: `Hari Sky ${data?.day || "?"} sebelum ${worker.name} memegang order ini — tidak bisa ditambal atas namanya.`,
+    }[data?.code];
+    return refuse(msg || deliveryRefusal(data));
+  }
+  await audit(actor, source, "heart_tambal", h.order_id, { sent: h.sent }, { sent: data.sent, amount: data.amount, days: data.days, sky_days: days, worker: worker.name, worker_id: worker.id, rate, wage_idr: L.wageFor(data.amount, rate), delivery_ids: data.delivery_ids || [], note: note || null });
+  if (data.done) await finishOrder(h.order_id, actor, source);
+  return ok(data.done ? `Tambal ${data.days} hari (${data.amount} heart) atas nama ${worker.name} — order selesai ✅` : `Tambal ${data.days} hari (${data.amount} heart) atas nama ${worker.name} tercatat (${data.sent}/${data.qty}).`, { ...data, sky_days: days, rate });
 }
 
 // Admin mengirim atas nama worker yang memegang order (mis. koreksi lapangan).
@@ -1820,6 +2007,9 @@ export const HEART_ADMIN_ACTIONS = {
   heart_void_delivery: (p, a) => adjustDelivery(null, { ...p, actual: 0, reason: p.reason || "Void (admin)" }, a, "heart_admin"),
   heart_send_hearts: (p, a) => adminAsHolder(sendHearts, p, a),
   heart_send_today: (p, a) => adminAsHolder(sendToday, p, a),
+  // Tambal: kiriman susulan hari terlewat (khusus admin; TIDAK ada di HEART_WORKER_ACTIONS).
+  heart_tambal_info: (p) => tambalInfo(p),
+  heart_tambal: (p, a) => tambal(p, a),
   heart_worker_create: (p, a) => workerCreate(p, a),
   heart_worker_update: (p, a) => workerUpdate(p, a),
   heart_worker_status: (p, a) => adminSetWorkStatus(p, a),

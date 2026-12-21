@@ -496,6 +496,9 @@ export function serviceSegment(service, isBonus = false) {
   const slug = String(service || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "svc";
   return isBonus ? `bonus-${slug}` : slug;
 }
+// Foto tambahan per slot hari (21/12/2026): satu slot = 1 foto utama (jsky_proofs) + maksimal
+// sekian foto tambahan (jsky_proof_extras). Foto tambahan TIDAK pernah dihitung sebagai slot.
+export const JOKI_EXTRA_PHOTOS_MAX = 5;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Path bukti: <order_id>/<service>/<day>-<uuid>.jpg */
 export function proofPath(orderId, service, day, isBonus, uuid) {

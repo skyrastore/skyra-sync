@@ -14,6 +14,8 @@ export const JOKI_BACKUP_TABLES = [
   ["jsky_worker_whitelist", "email"],
   ["jsky_orders", "order_id"],
   ["jsky_proofs", "id"],
+  // Foto tambahan per slot (migrasi 2026122101). Opsional: tabel belum ada → dilewati.
+  ["jsky_proof_extras", "id", "*", true],
   ["jsky_rates", "service"],
   ["jsky_finance", "id"],
   ["jsky_payroll_paid", "month"],
@@ -49,8 +51,13 @@ export async function backupJoki({ now = new Date(), db = null, env = process.en
   }
   const out = { created_at: now.toISOString(), tables: {} };
   const counts = [];
-  for (const [t, order, cols] of JOKI_BACKUP_TABLES) {
-    out.tables[t] = await dumpTable(db, t, order, cols || "*");
+  for (const [t, order, cols, optional] of JOKI_BACKUP_TABLES) {
+    try {
+      out.tables[t] = await dumpTable(db, t, order, cols || "*");
+    } catch (e) {
+      if (!optional || !/PGRST205|42P01|could not find the table|does not exist/i.test(String(e?.message || ""))) throw e;
+      continue; // tabel opsional belum dibuat
+    }
     counts.push(`${t.replace("jsky_", "")}=${out.tables[t].length}`);
   }
   const file = join(dir, backupFileName(now));

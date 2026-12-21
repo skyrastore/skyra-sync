@@ -705,3 +705,186 @@ export function mapLegacyComplaint(v) {
   if (up === "REFUND") return "refund";
   return s.slice(0, 200);
 }
+
+// ═══ TAMBAL (21/12/2026): kiriman susulan hari terlewat, khusus admin, order Reguler ═══
+// Worker kadang lupa menekan "Kirim" untuk satu hari Sky. Kirim harian hanya boleh sekali per
+// hari Sky (canSendToday + heart_deliveries_daily_once), jadi hari yang terlewat tidak bisa
+// dicatat lewat alur biasa. Tambal = baris kiriman 'sent' ber-reason TAMBAL_REASON dengan
+// sky_day = hari yang terlewat, upah normal, tanpa mengubah last_delivery_at.
+export const TAMBAL_REASON = "Tambal (admin)";
+export const TAMBAL_MAX_DAYS = 14; // maksimal hari per satu aksi Tambal
+const TAMBAL_LOOKBACK_DAYS = 400;
+export function isTambalDelivery(d) {
+  return d?.status === "sent" && String(d?.reason || "").startsWith(TAMBAL_REASON);
+}
+
+/**
+ * Selang order tidak bisa dikirim: status kerja worker ≠ running (libur/banwave/update — sama
+ * dengan pausedDays) DAN order dijeda. Jeda order direkam di admin_audit_log
+ * (heart_pause_toggle {queue_status}); jeda otomatis saat banwave tidak punya baris audit
+ * sendiri → dianggap mulai dari masuk banwave terakhir sebelum order dilanjutkan.
+ * statusLog [{status, at}], pauseEvents [{at, to: "paused"|"running"}]. Hasil: [[msAwal, msAkhir]].
+ */
+export function tambalPauseIntervals(statusLog, pauseEvents, now = new Date()) {
+  const end = new Date(now).getTime();
+  const out = [];
+  const log = [...(statusLog || [])].map((e) => ({ status: String(e.status || "running").toLowerCase(), t: new Date(e.at).getTime() })).filter((e) => Number.isFinite(e.t)).sort((a, b) => a.t - b.t);
+  let cur = "running";
+  let curAt = null;
+  for (const e of log) {
+    if (cur !== "running" && curAt != null) out.push([curAt, e.t]);
+    cur = e.status;
+    curAt = e.t;
+  }
+  if (cur !== "running" && curAt != null) out.push([curAt, end]);
+  const ev = [...(pauseEvents || [])].map((e) => ({ to: e.to, t: new Date(e.at).getTime() })).filter((e) => Number.isFinite(e.t) && (e.to === "paused" || e.to === "running")).sort((a, b) => a.t - b.t);
+  let open = null;
+  for (const e of ev) {
+    if (e.to === "paused") {
+      if (open == null) open = e.t;
+    } else {
+      if (open == null) {
+        // Dilanjutkan tanpa catatan jeda → jeda otomatis banwave: mulai dari masuk banwave terakhir.
+        const bw = log.filter((x) => x.status === "banwave" && x.t <= e.t).pop();
+        if (bw) open = bw.t;
+      }
+      if (open != null) out.push([open, e.t]);
+      open = null;
+    }
+  }
+  if (open != null) out.push([open, end]);
+  return out.filter(([a, b]) => b > a);
+}
+
+/** Waktu (ms) worker SEKARANG mulai memegang order: split/reassign terakhir atau kiriman
+ *  terakhir worker lain — mana yang paling baru. null = tidak pernah berpindah. */
+export function tambalHolderSince(h, deliveries = [], moveEvents = []) {
+  let t = null;
+  const up = (x) => {
+    const ms = x instanceof Date ? x.getTime() : Date.parse(x);
+    if (Number.isFinite(ms) && (t == null || ms > t)) t = ms;
+  };
+  for (const e of Array.isArray(h?.split_history) ? h.split_history : []) if (e?.at) up(e.at);
+  for (const e of moveEvents || []) if (e?.at) up(e.at);
+  for (const d of deliveries || []) if (d.worker_id && h?.worker_id && d.worker_id !== h.worker_id && d.delivered_at) up(d.delivered_at);
+  return t;
+}
+/** Limit harian yang berlaku pada waktu `atMs`: riwayat perubahan [{at, before, after}]
+ *  (audit heart_daily_limit / heart_edit) dijalankan mundur dari limit sekarang. */
+export function tambalDailyAt(current, changes, atMs) {
+  const later = [...(changes || [])].map((c) => ({ t: Date.parse(c.at), before: Number(c.before) })).filter((c) => Number.isFinite(c.t) && c.t > atMs).sort((a, b) => a.t - b.t);
+  const v = later.length && Number.isFinite(later[0].before) && later[0].before > 0 ? later[0].before : Number(current);
+  return Math.floor(Number(v) || 0);
+}
+
+/**
+ * Rencana Tambal satu order Reguler (murni). Hari terlewat = hari Sky TANPA kiriman di antara
+ * awal hitungan dan KEMARIN (hari Sky berjalan masih bisa dikirim biasa). Arah aman: bila
+ * ragu, hari itu TIDAK bisa ditambal.
+ *  • Hari yang order-nya SEMPAT dijeda atau status worker SEMPAT bukan running — walau sebentar
+ *    (pauseIntervals) — tidak dihitung terlewat: jeda saat jam kirim berarti heart memang
+ *    sengaja tidak dikirim, bukan lupa menekan tombol.
+ *  • Hari yang sudah tertutup kiriman gabungan (Backfill admin beberapa hari) tidak dihitung.
+ *  • Hanya masa worker SEKARANG memegang order: setelah split / reassign / kiriman terakhir
+ *    worker lain (tambalHolderSince), mulai hari Sky BERIKUTNYA. Hari yang terlewat oleh worker
+ *    sebelumnya tidak pernah dikreditkan ke pemegang baru.
+ *  • Awal hitungan: kiriman LIVE pertama pemegang sekarang; belum ada → sehari setelah kiriman
+ *    lama (migrasi) terakhir; belum ada kiriman sama sekali → hari Sky bot di-add.
+ *  • Jumlah per hari = limit harian yang BERLAKU hari itu (dailyChanges), tidak lebih dari
+ *    paket harian produk (productDaily) — bukan limit hari ini.
+ *  • Dibatasi sisa order; bila hari terlewat lebih banyak, yang dipakai hari TERBARU.
+ *  h: heart_orders; deliveries: SEMUA baris heart_deliveries order ini ({id, worker_id,
+ *  delivered_at, sky_day, amount, status, source, reason, adjusts_id}).
+ *  Hasil { ok, why, missed, days[] (urut naik), items[{day, amount}], min_day, voided_days, ... }.
+ *  Menambal n hari = n hari TERAKHIR dari days.
+ */
+export function tambalPlan({ h, deliveries = [], pauseIntervals = [], moveEvents = [], dailyChanges = [], productDaily = null, now = new Date(), resetHour = 15 }) {
+  const left = Math.max(0, (Number(h?.qty) || 0) - (Number(h?.sent) || 0));
+  const maxDaily = Number(productDaily) > 0 ? Math.floor(Number(productDaily)) : null;
+  const capDaily = (n) => (maxDaily ? Math.min(n, maxDaily) : n);
+  const daily = capDaily(Math.floor(Number(h?.daily_limit) || 0));
+  const base = { ok: false, why: null, missed: 0, days: [], items: [], amount: Math.min(daily, left), daily, max_daily: maxDaily, left, due_days: 0, paused_days: 0, covered_days: 0, start_at: null, from_day: null, min_day: null, holder_since: null, voided_days: [] };
+  const no = (why) => ({ ...base, why });
+  if (!h) return no("Order tidak ditemukan");
+  if (h.product_type !== "reguler") return no("Tambal hanya untuk order Reguler.");
+  if (!h.worker_id) return no("Order belum punya worker.");
+  if (h.queue_status === "paused") return no("Order sedang dijeda — lanjutkan dulu sebelum menambal.");
+  if (h.queue_status !== "running") return no(`Status antrean ${h.queue_status} — tidak bisa ditambal.`);
+  if (!h.bot_added) return no("Bot belum di-add.");
+  if (left <= 0) return no("Tidak ada sisa heart.");
+  if (daily <= 0) return no("Limit harian 0.");
+  const startAt = h.bot_added_at || h.assigned_at || h.created_at;
+  const startMs = startAt ? new Date(startAt).getTime() : NaN;
+  if (!Number.isFinite(startMs)) return no("Tanggal mulai order tidak diketahui.");
+  const todayStart = skyDayStart(now, resetHour).getTime();
+  const botStart = Math.max(skyDayStart(new Date(startMs), resetHour).getTime(), todayStart - TAMBAL_LOOKBACK_DAYS * DAY_MS);
+  const botDay = skyDay(new Date(botStart), resetHour);
+  const nextDay = (day) => new Date(Date.parse(`${day}T00:00:00Z`) + DAY_MS).toISOString().slice(0, 10);
+  // Masa pemegang sekarang: hari Sky setelah ia menerima order.
+  const since = tambalHolderSince(h, deliveries, moveEvents);
+  const holderDay = since == null ? null : nextDay(skyDay(new Date(since), resetHour));
+  // Jumlah efektif per kiriman (kirim + koreksinya).
+  const adj = {};
+  for (const d of deliveries) if (d.status === "adjust" && d.adjusts_id) adj[d.adjusts_id] = (adj[d.adjusts_id] || 0) + (Number(d.amount) || 0);
+  const pos = [];
+  const voided = new Set();
+  for (const d of deliveries) {
+    if (!["sent", "bonus", "legacy"].includes(d.status)) continue;
+    const eff = (Number(d.amount) || 0) + (adj[d.id] || 0);
+    const day = String(d.sky_day || "").slice(0, 10);
+    if (!day || day < botDay) continue;
+    if (eff <= 0) {
+      if (adj[d.id]) voided.add(day);
+      continue;
+    }
+    pos.push({ day, eff, live: (d.source || "live") === "live", tambal: isTambalDelivery(d), mine: !d.worker_id || d.worker_id === h.worker_id });
+  }
+  // Baris tambal tidak ikut menentukan awal hitungan (kalau ikut, menambal hari terbaru akan
+  // "menghapus" hari terlewat yang lebih lama). Kiriman worker lain juga tidak.
+  const inTenure = (x) => !holderDay || x.day >= holderDay;
+  const liveDays = pos.filter((x) => x.live && !x.tambal && x.mine && inTenure(x)).map((x) => x.day).sort();
+  const oldDays = pos.filter((x) => !x.live).map((x) => x.day).sort();
+  let fromDay = liveDays.length ? liveDays[0] : oldDays.length ? nextDay(oldDays[oldDays.length - 1]) : botDay;
+  if (holderDay && fromDay < holderDay) fromDay = holderDay;
+  const covered = new Set();
+  let surplus = 0;
+  for (const x of pos) {
+    if (x.day < fromDay) continue;
+    covered.add(x.day);
+    // Kiriman lebih besar dari limit harian yang berlaku HARI ITU = kiriman gabungan beberapa hari.
+    const dayEnd = Date.parse(`${x.day}T00:00:00Z`) - WIB_OFFSET_MS + resetHour * 3600 * 1000 + DAY_MS - 1;
+    const then = capDaily(tambalDailyAt(h.daily_limit, dailyChanges, dayEnd)) || daily;
+    surplus += Math.max(0, Math.ceil(x.eff / then) - 1);
+  }
+  const touched = (a, b) => (pauseIntervals || []).some(([s, e]) => Math.min(e, b) > Math.max(s, a));
+  let due = 0;
+  let pausedDays = 0;
+  let coveredDays = 0;
+  const open = [];
+  for (let t = botStart; t < todayStart; t += DAY_MS) {
+    const day = skyDay(new Date(t), resetHour);
+    if (day < fromDay) continue;
+    due++;
+    if (covered.has(day)) {
+      coveredDays++;
+      continue;
+    }
+    if (touched(t, t + DAY_MS)) {
+      pausedDays++;
+      continue;
+    }
+    open.push({ day, amount: Math.max(0, capDaily(tambalDailyAt(h.daily_limit, dailyChanges, t + DAY_MS - 1))) });
+  }
+  // Kiriman gabungan menutup hari kosong TERAWAL; batas sisa order memakai hari TERBARU.
+  const rest = open.slice(Math.min(surplus, open.length)).filter((x) => x.amount > 0);
+  const items = [];
+  let room = left;
+  for (let i = rest.length - 1; i >= 0 && room > 0; i--) {
+    items.unshift(rest[i]);
+    room -= rest[i].amount;
+  }
+  const days = items.map((x) => x.day);
+  const out = { ...base, start_at: new Date(startMs).toISOString(), from_day: fromDay, min_day: fromDay, holder_since: since == null ? null : new Date(since).toISOString(), due_days: due, paused_days: pausedDays, covered_days: coveredDays, missed: days.length, days, items, voided_days: days.filter((d) => voided.has(d)) };
+  if (!days.length) return { ...out, why: "Tidak ada hari terlewat." };
+  return { ...out, ok: true };
+}
