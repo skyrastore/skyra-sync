@@ -233,9 +233,14 @@ export function fmtCart(rows) {
   const statuses = [...new Set(list.map((r) => String(r.status)))];
   const statusTxt = statuses.length === 1 ? statuses[0].toUpperCase() : "CAMPURAN";
   const cm = a.payment_meta?.cart || {};
+  // Keranjang bisa berisi item dari beberapa game (keranjang global, 21/12/2026): nama game
+  // ditulis per item bila gamenya lebih dari satu; item supplier otomatis diberi tanda.
+  const gameNames = [...new Set(list.map((r) => String(r.game_name || "")))];
+  const mixed = gameNames.length > 1;
   const items = list.map(
     (r, i) =>
-      `${i + 1}. <b>${esc(r.product_name)}</b>${Number(r.qty) > 1 ? ` ×${Number(r.qty)}` : ""} — ${fmtIDR(r.total_idr)}` +
+      `${i + 1}. ${mixed ? `<i>${esc(r.game_name)}</i> · ` : ""}<b>${esc(r.product_name)}</b>${Number(r.qty) > 1 ? ` ×${Number(r.qty)}` : ""} — ${fmtIDR(r.total_idr)}` +
+      (r.supplier && r.supplier !== "manual" ? " · <i>otomatis</i>" : "") +
       ` · <code>${esc(r.order_code)}</code>${statuses.length > 1 ? ` <i>(${esc(r.status)})</i>` : ""}`,
   );
   const cd = a.custom_data || {};
@@ -246,7 +251,7 @@ export function fmtCart(rows) {
   return (
     `🛒 <b>KERANJANG ${esc(statusTxt)}</b> · <code>${esc(a.cart_code || a.order_code)}</code> · ${list.length} item` +
     `\n━━━━━━━━━━━━━━━` +
-    `\n\n<b>🎮 ITEM</b> — ${esc(a.game_name)}\n${items.join("\n")}` +
+    `\n\n<b>🎮 ITEM</b> — ${mixed ? `${gameNames.length} game` : esc(a.game_name)}\n${items.join("\n")}` +
     `\n\n<b>💳 BAYAR (satu pembayaran)</b>\n<b>${fmtIDR(a.cart_total_idr)}</b> · ${pmMap[a.payment_method] || esc(a.payment_method || "(unknown)")}${cartPaySuffix(a)}` +
     (cm.base_total_idr != null && Number(cm.base_total_idr) !== Number(a.cart_total_idr) ? `\n<i>harga barang ${fmtIDR(cm.base_total_idr)}</i>` : "") +
     (a.voucher_code ? `\n<i>voucher ${esc(a.voucher_code)} −${fmtIDR(cm.voucher_discount_idr ?? 0)}</i>` : "") +
