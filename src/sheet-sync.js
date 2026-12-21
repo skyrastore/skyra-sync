@@ -309,6 +309,12 @@ export async function pokeStockRecompute(source) {
   }
 }
 
+// No. WA untuk sheet: hanya angka dan "+", maks 20 karakter; kosong → null.
+export function sheetPhone(raw) {
+  const t = String(raw == null ? "" : raw).replace(/[^0-9+]/g, "").slice(0, 20);
+  return t || null;
+}
+
 // ─────────────────────────────────────────────
 // Upsert 1 order to ORDER WEB tab (Apps Script tab bukan HARIAN lagi — Nov 2026)
 // Idempotent per order_code: insert kalau belum ada, kalau sudah ada hanya
@@ -316,9 +322,11 @@ export async function pokeStockRecompute(source) {
 // refunded, failed, cancelled). Status pending_payment / expired diabaikan
 // sheet-side kalau belum pernah tercatat.
 //
-// JANGAN kirim custom_data / phone / email customer — modal/USD/laba dihitung
+// JANGAN kirim custom_data / email customer — modal/USD/laba dihitung
 // di sheet via ARRAYFORMULA matching game_slug + product_name ke PRODUK /
-// KATALOG WEB.
+// KATALOG WEB. Pengecualian (permintaan owner 21/12/2026): no. WA pembeli dikirim
+// sebagai `phone` → ORDER WEB kolom AB → tab ORDER BY WEBSITE di INTERNAL, supaya
+// admin bisa menghubungi pembeli dari sheet.
 // ─────────────────────────────────────────────
 // Order Heart TIDAK ditulis ke ORDER WEB (modalnya = upah worker, dibukukan
 // lewat tab HEART WEB — Tahap D). Tanpa ini laba Heart terhitung = total.
@@ -478,6 +486,8 @@ export async function pushOrderToSheet(orderInput) {
       // upsert_order handler needs to write them. Null for non-gift orders.
       friend_added_at: order.friend_added_at || null,
       scheduled_send_at: order.scheduled_send_at || null,
+      // No. WA pembeli → ORDER WEB kolom AB (NO. TELP). Apps Script lama mengabaikan key ini.
+      phone: sheetPhone(order.phone),
       // CCH 11/12: info gift untuk tab ADD LIST di INTERNAL (ORDER WEB Y/Z/AA).
       // Hanya dikirim untuk order gift; Apps Script skip kalau key tidak ada.
       ...(order.custom_data?.friend_code ? {
