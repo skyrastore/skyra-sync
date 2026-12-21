@@ -45,7 +45,11 @@ export const fmtUsdCents = (c) => "$" + (Number(c) / 100).toFixed(2);
 // ── Parser ──────────────────────────────────────────────────
 const APP_NAME_RE = /^paypal( business)?$/i;
 const APP_PKG_RE = /^com\.paypal\.[a-z0-9_.]+$/i;
-const RECEIVED_RE = /^(anda(\s+telah)?\s+menerima|you(\s+have|'ve|’ve)?\s+received)\s+/i;
+const VERB_RE = /^(anda(\s+telah)?\s+menerima|you(\s+have|'ve|’ve)?\s+received)\s+/i;
+// Nominal harus langsung setelah kata kerja ("Anda menerima $15,03 USD").
+const RECEIVED_RE = /^(anda(\s+telah)?\s+menerima|you(\s+have|'ve|’ve)?\s+received)\s+\$/i;
+// Kata yang berarti bukan uang masuk yang bisa dipakai (permintaan, refund, ditahan) → tidak dikonfirmasi otomatis.
+const NOT_PAYMENT_RE = /(permintaan|request|pengembalian|dikembalikan|refund|ditahan|tertahan|on hold|hold|pending|tertunda|penarikan)/i;
 const AMOUNT_RE = /\$\s?([0-9][0-9.,]*)\s*([A-Z]{3})?/;
 const SENDER_RE = /^(dari|from)\s+(.+)$/i;
 
@@ -86,11 +90,15 @@ export function parsePaypalNotif({ title = "", text = "", app = "" } = {}) {
   if (!t && !b) return { kind: "ignore", reason: "empty" };
   if (!paypalAppAllowed(app)) return { kind: "ignore", reason: "app not PayPal" };
   // Beberapa versi MacroDroid menggabungkan judul + teks; terima keduanya.
-  const head = RECEIVED_RE.test(t) ? t : RECEIVED_RE.test(b) ? b.split(/\r?\n/)[0].trim() : "";
-  if (!head) return { kind: "ignore", reason: "not a money-received notification" };
+  const head = VERB_RE.test(t) ? t : VERB_RE.test(b) ? b.split(/\r?\n/)[0].trim() : "";
+  if (!head) {
+    if (NOT_PAYMENT_RE.test(`${t}\n${b}`) && /(menerima|received)/i.test(`${t}\n${b}`)) return { kind: "unparsed", reason: "not a plain payment" };
+    return { kind: "ignore", reason: "not a money-received notification" };
+  }
+  if (NOT_PAYMENT_RE.test(`${t}\n${b}`) || !RECEIVED_RE.test(head)) return { kind: "unparsed", reason: "not a plain payment" };
   const cur = head.match(AMOUNT_RE);
   if (!cur) return { kind: "unparsed", reason: "amount not found" };
-  if (cur[2] && cur[2] !== "USD") return { kind: "unparsed", reason: `currency ${cur[2]}` };
+  if (cur[2] !== "USD") return { kind: "unparsed", reason: `currency ${cur[2] || "tidak tertulis"}` };
   const cents = parseUsdCents(head);
   if (!cents) return { kind: "unparsed", reason: "amount not readable" };
   const lines = [b, ...b.split(/\r?\n/)].map((x) => x.trim());
@@ -128,11 +136,18 @@ export function decidePaypalMatch(bills, cents, key, now = Date.now()) {
   const dup = key ? list.find((b) => b.notify_key === key) : null;
   const exactPending = list.filter((b) => b.cents === cents && isPendingLive(b, now));
   if (dup) return { action: "duplicate", order: dup, others: exactPending };
-  if (exactPending.length === 1) return { action: "confirm", order: exactPending[0] };
-  if (exactPending.length > 1) return { action: "ambiguous", candidates: exactPending };
   const recentPaid = list.find(
     (b) => b.cents === cents && PAID_STATES.includes(b.status) && b.paid_at && now - Date.parse(b.paid_at) <= RECENT_PAID_MS,
   );
+  // Nominal sama baru saja dibayar → notif ini bisa kiriman ulang; jangan pakai untuk order lain.
+  if (recentPaid && exactPending.length) return { action: "ambiguous", candidates: [...exactPending, recentPaid] };
+  // Top-up saldo PayPal yang menunggu dengan nominal sama → bisa jadi uang untuk top-up itu.
+  const topupClash = list.filter((b) => b.kind === "topup" && b.cents === cents && isPendingLive(b, now));
+  if (topupClash.length && exactPending.length) return { action: "ambiguous", candidates: [...exactPending, ...topupClash] };
+  const pendingOrders = exactPending.filter((b) => b.kind !== "topup");
+  if (pendingOrders.length === 1 && exactPending.length === 1) return { action: "confirm", order: pendingOrders[0] };
+  if (exactPending.length > 1) return { action: "ambiguous", candidates: exactPending };
+  if (exactPending.length === 1) return { action: "none", candidates: exactPending }; // hanya top-up: konfirmasi manual
   if (recentPaid) return { action: "already", order: recentPaid };
   const candidates = list.filter(
     (b) => b.cents != null && (
@@ -159,16 +174,27 @@ export function makePaypalStore(db) {
           .gte("created_at", since).limit(300);
       const state = await cartSchemaState(db);
       if (state === "unknown") throw new Error("cek kolom cart gagal");
+      // Top-up saldo PayPal yang menunggu: hanya untuk deteksi bentrok nominal, tidak pernah dikonfirmasi otomatis.
+      async function loadTopups(sinceIso) {
+        const { data, error } = await db.from("wallet_topups").select("midtrans_order_id, status, created_at, payment_meta")
+          .eq("payment_method", "paypal").eq("status", "pending").gte("created_at", sinceIso).limit(100);
+        if (error) throw new Error(error.message);
+        return (data || []).map((r) => ({
+          kind: "topup", id: null, order_code: `top-up ${r.midtrans_order_id || "?"}`,
+          status: "pending_payment", created_at: r.created_at, cents: toCents(r.payment_meta?.usd_total), cart_lines: 0, notify_key: null,
+        }));
+      }
       if (state === "missing") {
         const { data, error } = await base(cols);
         if (error) throw new Error(error.message);
-        return (data || []).map(billFromRow);
+        return [...(data || []).map(billFromRow), ...(await loadTopups(since))];
       }
       const withCart = `${cols}, cart_id, cart_index, cart_size, cart_code`;
       const [singles, carts] = await Promise.all([base(withCart).is("cart_id", null), base(withCart).eq("cart_index", 1)]);
       const err = singles?.error || carts?.error;
       if (err) throw new Error(err.message);
-      return [...(singles.data || []), ...(carts.data || [])].map(billFromRow);
+      const bills = [...(singles.data || []), ...(carts.data || [])].map(billFromRow);
+      return [...bills, ...(await loadTopups(since))];
     },
     // Simpan kunci notif di order yang dikonfirmasi (baris pertama untuk keranjang).
     async markNotified(orderId, mark) {
@@ -191,12 +217,11 @@ function rateLimited(now = Date.now()) {
   return false;
 }
 
-function firstTime(key, now = Date.now()) {
+function seenRecently(key, now = Date.now()) {
   for (const [k, t] of seen) if (now - t > DEDUP_TTL_MS) seen.delete(k);
-  if (seen.has(key)) return false;
-  seen.set(key, now);
-  return true;
+  return seen.has(key);
 }
+const remember = (key, now = Date.now()) => seen.set(key, now);
 
 export function _resetPaypalGuardsForTest() {
   seen.clear();
@@ -262,10 +287,7 @@ export function makePaypalNotifyHandler(deps) {
     const { cents, sender } = parsed;
     const who = sender ? ` dari <b>${esc(sender)}</b>` : "";
     const key = dedupKey(cents, sender, n.posted_at);
-    if (!firstTime(key)) {
-      console.log("[paypal] duplicate notification ignored (memory)");
-      return respond(res, 200, { ok: true, matched: false, duplicate: true });
-    }
+    const repeat = seenRecently(key);
 
     let bills;
     try {
@@ -276,6 +298,15 @@ export function makePaypalNotifyHandler(deps) {
       return respond(res, 200, { ok: false, matched: false, message: "lookup failed" });
     }
 
+    if (repeat) {
+      const pendingSame = bills.filter((b) => b.cents === cents && b.status === "pending_payment");
+      console.log("[paypal] duplicate notification ignored (memory)");
+      if (pendingSame.length) {
+        await alert(`💵 Notif PayPal <b>${fmtUsdCents(cents)}</b>${who} sama dengan notif beberapa menit lalu, jadi dianggap kiriman ulang dan tidak dikonfirmasi. Ada yang menunggu bayar dengan nominal sama: ${codesOf(pendingSame)}. Kalau ini pembayaran baru, konfirmasi manual dari panel admin.`);
+      }
+      return respond(res, 200, { ok: true, matched: false, duplicate: true });
+    }
+    remember(key);
     const d = decidePaypalMatch(bills, cents, key);
     if (d.action === "duplicate") {
       console.log(`[paypal] ${fmtUsdCents(cents)} notif sama sudah pernah cocok (${d.order.order_code}), diabaikan`);
@@ -286,6 +317,7 @@ export function makePaypalNotifyHandler(deps) {
     }
     if (d.action === "already") {
       console.log(`[paypal] ${fmtUsdCents(cents)} sudah dikonfirmasi (${d.order.order_code}), notif diabaikan`);
+      await alert(`ℹ️ Notif PayPal <b>${fmtUsdCents(cents)}</b>${who}: order dengan nominal ini (<code>${esc(d.order.order_code)}</code>) sudah dibayar beberapa menit lalu, notif diabaikan. Kalau ini pembayaran baru, cek manual.`);
       return respond(res, 200, { ok: true, matched: false, already: d.order.order_code });
     }
     if (d.action === "ambiguous") {
@@ -293,7 +325,7 @@ export function makePaypalNotifyHandler(deps) {
       return respond(res, 200, { ok: true, matched: false, candidates: d.candidates.length });
     }
     if (d.action === "none") {
-      const list = d.candidates.length ? ` Kandidat terdekat: ${codesOf(d.candidates)}.` : " Tidak ada order PayPal web yang mirip (order WA/manual?).";
+      const list = d.candidates.length ? ` Kandidat terdekat: ${codesOf(d.candidates)}.` : " Tidak ada order PayPal web yang mirip (order WA/manual, top-up saldo, atau Heart/Joki?).";
       await alert(`💵 Uang masuk <b>${fmtUsdCents(cents)}</b> via PayPal${who}: tidak cocok persis dengan order yang menunggu bayar.${list} Cek manual.`);
       return respond(res, 200, { ok: true, matched: false, candidates: d.candidates.length });
     }
@@ -303,6 +335,10 @@ export function makePaypalNotifyHandler(deps) {
     if (!result?.ok) {
       await alert(`💵 Uang masuk <b>${fmtUsdCents(cents)}</b> via PayPal${who} cocok dengan <code>${esc(order.order_code)}</code>${esc(cartTag(order))} tapi gagal dikonfirmasi (${esc(result?.message || "error")}). Cek manual.`);
       return respond(res, 200, { ok: false, matched: true, order_code: order.order_code, message: result?.message });
+    }
+    if (/sudah dibayar/i.test(String(result?.message || ""))) {
+      await alert(`ℹ️ Uang masuk <b>${fmtUsdCents(cents)}</b> via PayPal${who} cocok dengan <code>${esc(order.order_code)}</code>, tapi order itu sudah dikonfirmasi admin lebih dulu. Tidak ada yang diubah.`);
+      return respond(res, 200, { ok: true, matched: true, already: order.order_code });
     }
     try {
       await store.markNotified(order.id, { key, sender: sender || null, usd: cents / 100, at: new Date().toISOString() });

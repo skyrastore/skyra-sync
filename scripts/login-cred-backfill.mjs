@@ -59,7 +59,13 @@ async function main() {
   let ok = 0, skipped = 0, failed = 0;
   for (const u of updates) {
     // Status sama seperti saat dibaca (kalau berubah, trigger scrub mungkin sudah jalan) → lewati.
-    const { data, error } = await supabase.from("orders").update({ custom_data: u.custom_data }).eq("id", u.id).eq("status", u.status).select("id");
+    // Baca ulang tepat sebelum menulis supaya perubahan lain di custom_data tidak tertimpa.
+    const fresh = await supabase.from("orders").select("status, game_slug, custom_data").eq("id", u.id).maybeSingle();
+    if (fresh.error) { failed++; continue; }
+    if (!fresh.data || fresh.data.status !== u.status) { skipped++; continue; }
+    const resealed = planBackfill([{ id: u.id, ...fresh.data }], pub).updates[0];
+    if (!resealed) { skipped++; continue; }
+    const { data, error } = await supabase.from("orders").update({ custom_data: resealed.custom_data }).eq("id", u.id).eq("status", u.status).select("id");
     if (error) failed++;
     else if (!data || data.length === 0) skipped++;
     else ok++;

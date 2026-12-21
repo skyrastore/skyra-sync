@@ -226,3 +226,36 @@ test("handler: notif bukan uang masuk diabaikan tanpa alert", async () => {
   assert.equal(r.body.ignored, true);
   assert.equal(alerts.length, 0);
 });
+
+// ── QC 21/12: non-payment wording, repeat after payment, top-up clash ──
+import { parsePaypalNotif as _p, decidePaypalMatch as _d } from "../src/paypal-notify.js";
+import _test from "node:test";
+import _assert from "node:assert/strict";
+_test("QC: requests, refunds and holds are never a payment", () => {
+  for (const title of [
+    "You received a payment request for $15.03 USD",
+    "Anda menerima permintaan uang $15,03 USD",
+    "Anda menerima pengembalian dana $15,03 USD",
+    "You received a refund of $15.03 USD",
+    "Anda menerima $15,03 USD (ditahan)",
+  ]) _assert.notEqual(_p({ title, text: "dari X", app: "PayPal" }).kind, "payment", title);
+  _assert.notEqual(_p({ title: "You received A$20.00", text: "from X", app: "PayPal" }).kind, "payment");
+  _assert.equal(_p({ title: "Anda menerima $15,03 USD", text: "dari X", app: "PayPal" }).kind, "payment");
+});
+_test("QC: a same-amount order paid moments ago makes a new match ambiguous", () => {
+  const now = Date.parse("2026-12-21T12:00:00Z");
+  const bills = [
+    { id: 1, order_code: "A", status: "paid", cents: 1503, paid_at: new Date(now - 60_000).toISOString(), created_at: new Date(now - 600_000).toISOString() },
+    { id: 2, order_code: "B", status: "pending_payment", cents: 1503, created_at: new Date(now - 120_000).toISOString() },
+  ];
+  _assert.equal(_d(bills, 1503, "k", now).action, "ambiguous");
+});
+_test("QC: a pending PayPal top-up with the same amount blocks auto-confirm", () => {
+  const now = Date.parse("2026-12-21T12:00:00Z");
+  const t = new Date(now - 120_000).toISOString();
+  const order = { id: 2, order_code: "B", status: "pending_payment", cents: 1503, created_at: t };
+  const topup = { kind: "topup", id: null, order_code: "top-up X", status: "pending_payment", cents: 1503, created_at: t };
+  _assert.equal(_d([order, topup], 1503, "k", now).action, "ambiguous");
+  _assert.notEqual(_d([topup], 1503, "k", now).action, "confirm");
+  _assert.equal(_d([order], 1503, "k", now).action, "confirm");
+});
