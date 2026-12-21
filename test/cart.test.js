@@ -310,6 +310,22 @@ test("email keranjang: satu email mendaftar semua item, total = nominal satu pem
   assert.match(single.text, /Quantity: 1\nTotal paid: Rp1\.000/);
 });
 
+test("email keranjang campur game: nama game di tiap baris item", () => {
+  const anchor = { order_code: "SKY-1", cart_code: "SKY-1", cart_id: "c1", cart_total_idr: 150123, game_name: "Sky via ID", custom_data: {} };
+  const items = [
+    { order_code: "SKY-1", game_name: "Sky via ID", product_name: "Item A", qty: 1, total_idr: 50041 },
+    { order_code: "SKY-2", game_name: "Mobile Legends", product_name: "86 Diamonds", qty: 1, total_idr: 100082 },
+  ];
+  const mail = buildEmail(anchor, "paid", null, { cartItems: items });
+  assert.match(mail.text, /Game: 2 games/);
+  assert.match(mail.text, /Item 1: Sky via ID — Item A — Rp50\.041/);
+  assert.match(mail.text, /Item 2: Mobile Legends — 86 Diamonds — Rp100\.082/);
+  assert.match(mail.text, /Total paid: Rp150\.123/);
+  // satu game → sama seperti sebelumnya
+  const one = buildEmail(anchor, "paid", null, { cartItems: items.map((it) => ({ ...it, game_name: "Sky via ID" })) });
+  assert.match(one.text, /Game: Sky via ID\nItems: 2 items\nItem 1: Item A — Rp50\.041/);
+});
+
 // ── SQL: migrasi 2026121910 di PGlite ────────────────────────
 const DIR = process.env.JOKI_MIGRATION_DIR || path.resolve(process.cwd(), "../skyra-marketplace/supabase");
 const MIG = path.join(DIR, "migrations/2026121910_cart_checkout.sql");

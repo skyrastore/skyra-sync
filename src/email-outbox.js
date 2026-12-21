@@ -381,7 +381,7 @@ export function createEmailOutbox({ db, fetchImpl = fetch, notifyAdmin = async (
       let backoffKeyOf = backoffKey;
       const isCartPaid = d.event === "paid" && !!order.cart_id;
       if (isCartPaid) {
-        const rows = await loadCartRows(db, order.cart_id, "id, order_code, product_name, qty, total_idr, cart_index, status, email_paid_sent_at");
+        const rows = await loadCartRows(db, order.cart_id, "id, order_code, game_name, product_name, qty, total_idr, cart_index, status, email_paid_sent_at");
         const anchor = rows && rows.find((r) => r.id === order.cart_id);
         if (!rows || !anchor || rows.length !== Number(order.cart_size)) {
           // Gagal baca item keranjang → coba lagi di sapuan berikutnya (belum ada yang diklaim).

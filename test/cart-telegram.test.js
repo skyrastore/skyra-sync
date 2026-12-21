@@ -50,3 +50,17 @@ test("refund preview baris keranjang QRIS memakai tier total keranjang", () => {
   assert.deepEqual(TG.refundBreakdown(line), { fee: Math.ceil(50041 * 0.007), net: 50041 - Math.ceil(50041 * 0.007) });
   assert.deepEqual(TG.refundBreakdown({ payment_method: "qris_gopay", total_idr: 50041 }), { fee: 0, net: 50041 });
 });
+
+test("keranjang campur game: nama game per item, item supplier otomatis ditandai, tanpa nama supplier", () => {
+  const list = rows();
+  list[0].game_name = "Mobile Legends"; list[0].game_slug = "mobile-mobile-legends-bang-bang-id"; list[0].supplier = "uniplay"; // baris 3
+  const card = TG.fmtCart(list);
+  assert.match(card, /🎮 ITEM<\/b> — 2 game/);
+  assert.match(card, /1\. <i>Sky: Children of the Light<\/i> · <b>Item &lt;1&gt;<\/b>/);
+  assert.match(card, /3\. <i>Mobile Legends<\/i> · <b>Item &lt;3&gt;<\/b> ×3 — Rp ?50\.041 · <i>otomatis<\/i>/);
+  assert.doesNotMatch(card, /uniplay/i);
+  // satu game → tampilan lama (nama game sekali di judul, tanpa label per item)
+  const one = TG.fmtCart(rows());
+  assert.match(one, /🎮 ITEM<\/b> — Sky: Children of the Light/);
+  assert.doesNotMatch(one, /<i>Sky: Children of the Light<\/i> · /);
+});
