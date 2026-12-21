@@ -5,6 +5,7 @@
 // - Interval: POLL_INTERVAL_MS (default 5000ms)
 // ═══════════════════════════════════════════════════════════
 
+import { sendRobuxStockAlerts } from "./robux-stock.js";
 import { kickHeartRouter } from "./heart/hooks.js";
 import { kickJokiRouter } from "./joki/hooks.js";
 import { supabase } from "./supabase.js";
@@ -269,7 +270,7 @@ async function pollFulfillingOrders() {
 const NOTIFY_PENDING = String(process.env.TG_NOTIFY_PENDING || "").toLowerCase() === "true";
 
 async function tick() {
-  await Promise.allSettled([NOTIFY_PENDING ? pollNewPendingOrders() : Promise.resolve(), pollPaidOrders()]);
+  await Promise.allSettled([NOTIFY_PENDING ? pollNewPendingOrders() : Promise.resolve(), pollPaidOrders(), sendRobuxStockAlerts()]);
 }
 
 async function fulfillingTick() {
