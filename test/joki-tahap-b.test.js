@@ -2196,6 +2196,99 @@ test("Foto tambahan: GC file yatim tidak membuang foto tambahan aktif; backup ik
   assert.match(r2.message, /proof_extras=0/);
 });
 
+// QC 21/12: path foto yang SUDAH dipakai (foto utama / foto tambahan lain) tidak boleh bisa
+// didaftarkan sebagai foto tambahan — kalau bisa, menghapus "foto tambahan" itu membuang file
+// foto utama: slot terisi & dibayar tanpa foto, dan batas waktu hapus terlewati.
+test("QC foto tambahan: path foto utama / path lama ditolak, file sah tidak pernah terhapus (lewat reset, promote hari sama, replay)", { skip: skipExtras }, async () => {
+  const t = await setupExtras();
+  const bayu = await addWorker(t.db, "Bayu");
+  const o = await addOrder(t.db, { services: [{ name: "Eden Run", qty: 3 }] });
+  await route();
+  const W_ = A.JOKI_WORKER_ACTIONS;
+  const has = (p) => t.storage.from("joki-proof")._has(p);
+  const nExtras = async () => (await q1(t.db, `select count(*)::int n from public.jsky_proof_extras`)).n;
+  const c = await upload(t, bayu, o.id, "Eden Run", 1);
+  assert.equal(c.ok, true, c.message);
+  const commitX = (path) => W_.proof_extra_commit(bayu, { order_id: o.id, proof_id: c.data.proof_id, path }, actorOf(bayu));
+
+  // (b) hari yang sama: daftarkan path FOTO UTAMA sebagai foto tambahan lalu hapus foto utama (promote)
+  const same = await commitX(c.path);
+  assert.deepEqual([same.ok, same.status], [false, 400]); // bukan path yang dikeluarkan server
+  assert.deepEqual([has(c.path), await nExtras()], [true, 0]);
+  // … juga bila penyerang lebih dulu meminta URL (path terbitan ≠ path foto utama)
+  const u = await W_.proof_extra_upload_url(bayu, { order_id: o.id, proof_id: c.data.proof_id }, actorOf(bayu));
+  assert.notEqual(u.data.path, c.path);
+  assert.equal((await commitX(c.path)).ok, false);
+  // RPC sendiri menolak path foto utama (pertahanan kedua, tanpa JS)
+  const rpcX = (path) => t.client.rpc("jsky_proof_extra_insert", { p_proof: c.data.proof_id, p_worker: bayu.id, p_path: path, p_notes: null, p_by: null });
+  assert.equal((await rpcX(c.path)).data.code, "path_used");
+  assert.equal((await rpcX("")).data.code, "path_used");
+  const del = await W_.proof_delete(bayu, { proof_id: c.data.proof_id }, actorOf(bayu));
+  assert.deepEqual([del.ok, del.data.promoted], [true, false]); // tidak ada "foto tambahan" palsu → slot kosong biasa
+  assert.equal(has(c.path), false);
+
+  // (c) replay: path foto tambahan yang sudah tercatat dikirim lagi → ditolak, file TETAP ada
+  const c2 = await upload(t, bayu, o.id, "Eden Run", 1);
+  const commit2 = (path) => W_.proof_extra_commit(bayu, { order_id: o.id, proof_id: c2.data.proof_id, path }, actorOf(bayu));
+  const e1 = await addExtra(t, bayu, o.id, c2.data.proof_id);
+  assert.equal(e1.ok, true, e1.message);
+  const replay = await commit2(e1.path);
+  assert.equal(replay.ok, false);
+  assert.deepEqual([has(e1.path), await nExtras()], [true, 1]);
+  assert.equal((await t.client.rpc("jsky_proof_extra_insert", { p_proof: c2.data.proof_id, p_worker: bayu.id, p_path: e1.path, p_notes: null, p_by: null })).data.code, "path_used");
+  assert.equal(has(e1.path), true);
+  // path terbitan untuk slot/worker lain tidak berlaku; path terbitan hanya sekali pakai
+  const u2 = await W_.proof_extra_upload_url(bayu, { order_id: o.id, proof_id: c2.data.proof_id }, actorOf(bayu));
+  t.storage.from("joki-proof")._put(u2.data.path);
+  assert.equal((await commit2(u2.data.path)).ok, true);
+  assert.equal((await commit2(u2.data.path)).ok, false);
+  assert.equal(has(u2.data.path), true);
+  // path foto tambahan yang sudah DIHAPUS juga tidak bisa dicatat ulang
+  assert.equal((await W_.proof_extra_delete(bayu, { extra_id: e1.data.extra_id }, actorOf(bayu))).ok, true);
+  assert.equal((await t.client.rpc("jsky_proof_extra_insert", { p_proof: c2.data.proof_id, p_worker: bayu.id, p_path: e1.path, p_notes: null, p_by: null })).data.code, "path_used");
+
+  // (a) lewat reset: foto utama kemarin tidak bisa dihapus worker; mendaftarkan path-nya sebagai
+  // foto tambahan hari ini (lalu menghapusnya) dulu = jalan pintas. Sekarang ditolak di semua lapis.
+  t.setNow(T0.getTime() + 864e5);
+  assert.match((await W_.proof_delete(bayu, { proof_id: c2.data.proof_id }, actorOf(bayu))).message, /lewat reset/);
+  const mainPath = (await q1(t.db, `select storage_path from public.jsky_proofs where id=$1`, [c2.data.proof_id])).storage_path;
+  await W_.proof_extra_upload_url(bayu, { order_id: o.id, proof_id: c2.data.proof_id }, actorOf(bayu));
+  const late = await commit2(mainPath);
+  assert.equal(late.ok, false);
+  assert.equal((await t.client.rpc("jsky_proof_extra_insert", { p_proof: c2.data.proof_id, p_worker: bayu.id, p_path: mainPath, p_notes: null, p_by: null })).data.code, "path_used");
+  assert.equal(has(mainPath), true);
+  // Pertahanan terakhir: andai baris kembar SUDAH ada (data lama / bug lain), menghapusnya tidak membuang file yang masih dipakai foto utama
+  await t.db.exec(`drop index public.jsky_proof_extras_path`);
+  const rogue = (await q1(t.db, `insert into public.jsky_proof_extras (proof_id, order_id, worker_id, storage_path, uploaded_at) values ($1,$2,$3,$4,$5) returning id`, [c2.data.proof_id, o.id, bayu.id, mainPath, new Date(T0.getTime() + 864e5).toISOString()])).id;
+  assert.equal((await W_.proof_extra_delete(bayu, { extra_id: rogue }, actorOf(bayu))).ok, true);
+  assert.equal(has(mainPath), true);
+  const rogue2 = (await q1(t.db, `insert into public.jsky_proof_extras (proof_id, order_id, worker_id, storage_path) values ($1,$2,$3,$4) returning id`, [c2.data.proof_id, o.id, bayu.id, mainPath])).id;
+  assert.equal((await A.JOKI_ADMIN_ACTIONS.jsky_proof_delete_admin({ extra_id: rogue2, reason: "baris kembar" }, adminActor)).ok, true);
+  assert.equal(has(mainPath), true);
+
+  // Foto UTAMA: lubang yang sama (file dihapus saat RPC menolak 'duplicate') ditutup dengan cara yang sama
+  const o2 = await addOrder(t.db, { services: [{ name: "Shard Run", qty: 2 }], contact: "081200000077" });
+  await route();
+  const holder = (await q1(t.db, `select w.* from public.jsky_orders j join public.jsky_workers w on w.id = j.worker_id where j.order_id=$1`, [o2.id]));
+  const m1 = await upload(t, holder, o2.id, "Shard Run", 1);
+  assert.equal(m1.ok, true, m1.message);
+  // permintaan kembar yang lolos cek JS (balapan): RPC menjawab duplicate → file sah TIDAK dihapus
+  t.setNow(T0.getTime() + 2 * 864e5); // hari Sky berikutnya → slot hari 2 boleh
+  const u3 = await getUrl(t, holder, o2.id, "Shard Run", 2);
+  const dupPath = m1.path.replace("/1-", "/2-");
+  t.storage.from("joki-proof")._put(dupPath);
+  await t.db.query(`insert into public.jsky_proofs (order_id, worker_id, service, day, storage_path, source) values ($1,$2,'Shard Run',2,$3,'live')`, [o2.id, holder.id, dupPath]);
+  await t.db.query(`update public.jsky_proofs set deleted_at = now() where storage_path = $1`, [dupPath]); // slot 2 kosong lagi, path pernah dipakai
+  const reuse = await A.JOKI_WORKER_ACTIONS.proof_commit(holder, { order_id: o2.id, service: "Shard Run", day: 2, path: dupPath }, actorOf(holder));
+  assert.deepEqual([reuse.ok, reuse.status], [false, 409]);
+  assert.match(reuse.message, /sudah tercatat/);
+  // trigger DB: insert foto utama dengan path yang sudah dirujuk → 'duplicate' dari jsky_proof_insert
+  const raw = await t.client.rpc("jsky_proof_insert", { p_order: o2.id, p_worker: holder.id, p_service: "Shard Run", p_day: 2, p_is_bonus: false, p_path: m1.path, p_notes: null, p_by: null, p_day_start: null, p_uploaded_at: null, p_max_slots: null });
+  assert.equal(raw.data.code, "duplicate");
+  assert.equal(has(m1.path), true);
+  assert.equal(u3.ok, true);
+});
+
 test("Foto tambahan hanya aksi panel worker & admin: daftar aksi, mode bayangan menolak tulis", () => {
   for (const a of ["proof_extra_upload_url", "proof_extra_commit", "proof_extra_delete"]) {
     assert.equal(typeof A.JOKI_WORKER_ACTIONS[a], "function", a);

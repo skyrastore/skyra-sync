@@ -187,6 +187,47 @@ async function extrasOf(proofIds) {
   noteExtras(true);
   return { ready: true, rows: out };
 }
+// Satu file = satu baris. taken = path pernah dirujuk baris MANA PUN (aktif / terhapus);
+// live = masih dirujuk baris aktif. Dipakai supaya (a) path lama tidak bisa dicatat ulang dan
+// (b) file yang masih dipakai slot lain TIDAK PERNAH ikut dihapus dari bucket.
+// Gagal membaca = dianggap dirujuk (arah aman: jangan catat, jangan hapus).
+async function pathRefs(path) {
+  const out = { taken: false, live: false };
+  if (!path) return out;
+  const a = await sb().from("jsky_proofs").select("id, deleted_at").eq("storage_path", path).limit(20);
+  if (a.error) return { taken: true, live: true };
+  const b = await sb().from("jsky_proof_extras").select("id, deleted_at").eq("storage_path", path).limit(20);
+  if (b.error && !isMissingTable(b.error)) return { taken: true, live: true };
+  const rows = [...(a.data || []), ...(b.data || [])];
+  out.taken = rows.length > 0;
+  out.live = rows.some((r) => !r.deleted_at);
+  return out;
+}
+/** Hapus file dari bucket HANYA bila tidak ada baris aktif yang masih merujuknya. */
+async function removeFileIfUnused(path, label) {
+  if (!path) return false;
+  if ((await pathRefs(path)).live) return false;
+  await side(bucket().remove([path]), label);
+  return true;
+}
+const PATH_USED_MSG = "Foto ini sudah tercatat — pilih foto lalu unggah lagi.";
+// Path foto tambahan yang DIKELUARKAN server untuk worker + slot ini (proof_extra_upload_url).
+// proof_extra_commit hanya menerima path dari daftar ini → path foto lain (mis. foto utama)
+// tidak bisa "didaftarkan". In-memory (1 proses VPS); VPS restart di sela unggah → ulangi unggah.
+const EXTRA_URL_TTL_MS = 2 * 3600_000;
+const issuedExtra = new Map();
+function issueExtraPath(path, workerId, proofId) {
+  const t = nowDate().getTime();
+  for (const [k, v] of issuedExtra) if (t - v.at > EXTRA_URL_TTL_MS) issuedExtra.delete(k);
+  issuedExtra.set(path, { workerId, proofId, at: t });
+}
+function extraPathIssued(path, workerId, proofId) {
+  const v = issuedExtra.get(path);
+  return !!v && v.workerId === workerId && v.proofId === proofId && nowDate().getTime() - v.at <= EXTRA_URL_TTL_MS;
+}
+export function _resetIssuedExtra() {
+  issuedExtra.clear();
+}
 const nameMap = (workers) => Object.fromEntries((workers || []).map((w) => [w.id, w.name]));
 /** Slot per order dari bukti (port getSlotsForOrder). */
 async function slotsFor(j, proofs = null, names = null) {
@@ -581,13 +622,17 @@ async function proofCommit(w, p, actor) {
   const file = path.slice(path.lastIndexOf("/") + 1);
   const { data: listed } = await bucket().list(dir, { search: file, limit: 5 });
   if (!(listed || []).some((f) => f.name === file)) return refuse("Foto belum terunggah — ulangi unggah.", 400);
+  // File harus BARU: path yang sudah dirujuk baris lain tidak dicatat lagi (dan tidak dihapus).
+  if ((await pathRefs(path)).taken) return refuse(PATH_USED_MSG, 409);
   const [notes] = redactText(String(p.notes || "").slice(0, 200));
   // Insert lewat RPC atomik: order running + dipegang worker efektif + belum di-refund + slot
   // terisi layanan ini < jumlah hari Sky sejak diterima (p_max_slots, migrasi 2026121601) —
   // dicek di bawah kunci baris order.
   const { data: ins, error } = await proofInsertRpc({ p_order: c.j.order_id, p_worker: w.id, p_service: c.service, p_day: c.day, p_is_bonus: c.isBonus, p_path: path, p_notes: notes || null, p_by: by(actor), p_day_start: null, p_uploaded_at: nowIso(), p_max_slots: c.maxSlots });
   if (error || !ins?.ok) {
-    await side(bucket().remove([path]), "hapus foto ditolak");
+    // 'duplicate' = path / slot sudah tercatat (mis. permintaan kembar): file itu mungkin foto
+    // yang SAH → jangan pernah dihapus di sini. Penolakan lain: hapus hanya bila tak dirujuk.
+    if (ins?.code !== "duplicate") await removeFileIfUnused(path, "hapus foto ditolak");
     if (error) return refuse(`Gagal menyimpan: ${String(error.message).slice(0, 120)}`);
     const msg = {
       duplicate: `Hari ${c.day} sudah ada untuk ${c.isBonus ? "bonus " : ""}${c.service}.`,
@@ -640,7 +685,7 @@ async function proofDelete(w, p, actor) {
     const msg = { not_found: "Foto sudah dihapus.", not_owner: "Bukan milikmu.", not_holder: "Order ini sudah tidak kamu pegang, slot tidak bisa dihapus.", not_running: del?.status === "done" ? "Order sudah selesai, slot tidak bisa dihapus." : "Order tidak sedang berjalan, slot tidak bisa dihapus.", refunded: "Order sudah di-refund, slot tidak bisa dihapus.", too_late: `Sudah lewat reset (${String(st.resetHour).padStart(2, "0")}:00 WIB), tidak bisa hapus.` }[del?.code];
     return refuse(msg || "Gagal menghapus, muat ulang.", ["not_owner", "not_holder"].includes(del?.code) ? 403 : 409);
   }
-  if (pr.storage_path) await side(bucket().remove([pr.storage_path]), "hapus file foto");
+  await removeFileIfUnused(pr.storage_path, "hapus file foto");
   payCache = null;
   // Slot punya foto tambahan → foto tambahan tertua naik jadi foto utama, slot tetap terisi.
   await audit(actor, "jsky_worker", "jsky_proof_delete", pr.order_id, { proof_id: id, service: pr.service, day: pr.day }, del.promoted ? { promoted_extra_id: del.promoted_extra_id ?? null, slot_kept: true } : null);
@@ -679,6 +724,7 @@ async function proofExtraUploadUrl(w, p) {
   const path = L.proofPath(c.j.order_id, c.pr.service, c.pr.day, c.isBonus, crypto.randomUUID());
   const { data, error } = await bucket().createSignedUploadUrl(path);
   if (error || !data) return refuse(`Gagal membuat URL unggah: ${String(error?.message || "?").slice(0, 120)}`, 502);
+  issueExtraPath(path, w.id, c.pr.id);
   return ok("upload_url", { path, signed_url: data.signedUrl, token: data.token, max_bytes: 5 * 1024 * 1024 });
 }
 async function proofExtraCommit(w, p, actor) {
@@ -686,6 +732,10 @@ async function proofExtraCommit(w, p, actor) {
   if (c.error) return c.error;
   const path = String(p.path || "");
   if (!L.proofPathValid(path, c.j.order_id, c.pr.service, c.pr.day, c.isBonus)) return refuse("Path foto tidak valid", 400);
+  // Hanya path yang dikeluarkan proof_extra_upload_url untuk worker + slot ini, dan belum
+  // pernah dicatat. Path foto lain (foto utama, foto tambahan lain) ditolak TANPA menyentuh file.
+  if (!extraPathIssued(path, w.id, c.pr.id)) return refuse("Sesi unggah tidak dikenal / kedaluwarsa — pilih foto lalu unggah lagi.", 400);
+  if ((await pathRefs(path)).taken) return refuse(PATH_USED_MSG, 409);
   const dir = path.slice(0, path.lastIndexOf("/"));
   const file = path.slice(path.lastIndexOf("/") + 1);
   const { data: listed } = await bucket().list(dir, { search: file, limit: 5 });
@@ -693,12 +743,14 @@ async function proofExtraCommit(w, p, actor) {
   const [notes] = redactText(String(p.notes || "").slice(0, 200));
   const { data: ins, error } = await sb().rpc("jsky_proof_extra_insert", { p_proof: c.pr.id, p_worker: w.id, p_path: path, p_notes: notes || null, p_by: by(actor), p_uploaded_at: nowIso(), p_max: L.JOKI_EXTRA_PHOTOS_MAX });
   if (error || !ins?.ok) {
-    await side(bucket().remove([path]), "hapus foto tambahan ditolak");
+    // Jangan pernah menghapus file pada 'duplicate' / 'path_used' (file itu milik baris yang sah).
+    if (!["duplicate", "path_used"].includes(ins?.code)) await removeFileIfUnused(path, "hapus foto tambahan ditolak");
     if (error) return isMissingRpcSignature(error) ? refuse(EXTRA_OFF_MSG, 503) : refuse(`Gagal menyimpan: ${String(error.message).slice(0, 120)}`);
     const msg = {
       slot_empty: "Slot sudah kosong (foto utama dihapus) — muat ulang.",
       extra_limit: extraLimitMessage(c.pr),
-      duplicate: "Foto ini sudah tercatat.",
+      duplicate: PATH_USED_MSG,
+      path_used: PATH_USED_MSG,
       not_owner: "Slot ini diisi worker lain — foto tambahan hanya untuk slot milikmu.",
       refunded: "Order sudah di-refund, tidak bisa upload.",
       not_running: `Order sudah ${ins?.status === "done" ? "selesai" : ins?.status || "berubah"}, tidak bisa upload.`,
@@ -708,6 +760,7 @@ async function proofExtraCommit(w, p, actor) {
     }[ins?.code];
     return refuse(msg || "Gagal menyimpan, muat ulang.", ["not_holder", "not_owner"].includes(ins?.code) ? 403 : 409);
   }
+  issuedExtra.delete(path);
   await audit(actor, "jsky_worker", "jsky_proof_extra_upload", c.j.order_id, null, { extra_id: ins.id, proof_id: c.pr.id, service: c.pr.service, day: c.pr.day, bonus: c.isBonus, count: ins.count });
   // Sengaja TANPA auto-selesai / payCache: foto tambahan tidak mengubah slot maupun upah.
   return ok("Foto tambahan terunggah!", { extra_id: ins.id, proof_id: c.pr.id, count: ins.count });
@@ -731,7 +784,7 @@ async function proofExtraDelete(w, p, actor) {
     const msg = { not_found: "Foto sudah dihapus.", not_owner: "Bukan milikmu.", not_holder: "Order ini sudah tidak kamu pegang, foto tidak bisa dihapus.", not_running: del?.status === "done" ? "Order sudah selesai, foto tidak bisa dihapus." : "Order tidak sedang berjalan, foto tidak bisa dihapus.", refunded: "Order sudah di-refund, foto tidak bisa dihapus.", too_late: late }[del?.code];
     return refuse(msg || "Gagal menghapus, muat ulang.", ["not_owner", "not_holder"].includes(del?.code) ? 403 : 409);
   }
-  if (del.storage_path) await side(bucket().remove([del.storage_path]), "hapus file foto tambahan");
+  await removeFileIfUnused(del.storage_path, "hapus file foto tambahan");
   await audit(actor, "jsky_worker", "jsky_proof_extra_delete", del.order_id, { extra_id: id, proof_id: del.proof_id, service: del.service, day: del.day }, null);
   return ok("Foto tambahan dihapus.");
 }
@@ -1849,7 +1902,7 @@ async function adminProofDelete(p, actor) {
       return refuse("Order berubah bersamaan — foto tidak dihapus. Muat ulang.");
     }
   }
-  if (pr.storage_path) await side(bucket().remove([pr.storage_path]), "hapus file foto (admin)");
+  await removeFileIfUnused(pr.storage_path, "hapus file foto (admin)");
   payCache = null;
   const names = nameMap(await loadWorkers());
   await audit(actor, "jsky_admin", "jsky_proof_delete_admin", pr.order_id, { proof_id: id, service: pr.service, day: pr.day, is_bonus: !!pr.is_bonus, worker: names[pr.worker_id] || null, uploaded_at: pr.uploaded_at, legacy: !pr.storage_path }, { deleted: true, reason, ...(promoted ? { promoted_extra_id: rp.data.promoted_extra_id ?? null, slot_kept: true } : {}) });
@@ -1870,7 +1923,7 @@ async function adminExtraDelete(p, actor, reason) {
     const msg = { not_found: "Foto sudah dihapus admin/worker lain — muat ulang.", not_running: `Order ${del?.status === "done" ? "sudah selesai" : del?.status || "berubah"} — foto hanya bisa dihapus selama order berjalan.`, refunded: "Order sudah di-refund, foto tidak bisa dihapus." }[del?.code];
     return refuse(msg || "Gagal menghapus, muat ulang.");
   }
-  if (del.storage_path) await side(bucket().remove([del.storage_path]), "hapus file foto tambahan (admin)");
+  await removeFileIfUnused(del.storage_path, "hapus file foto tambahan (admin)");
   const names = nameMap(await loadWorkers());
   await audit(actor, "jsky_admin", "jsky_proof_extra_delete_admin", del.order_id, { extra_id: id, proof_id: del.proof_id, service: del.service, day: del.day, is_bonus: !!del.is_bonus, worker: names[del.worker_id] || null, uploaded_at: del.uploaded_at }, { deleted: true, reason });
   return ok(`Foto tambahan ${del.is_bonus ? "bonus " : ""}${del.service} hari ${del.day ?? "?"} dihapus. Slot tetap terisi.`);

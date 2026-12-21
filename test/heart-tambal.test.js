@@ -132,13 +132,78 @@ test("tambalPlan: dibatasi sisa order (tidak bisa mengirim lebih cepat); hari je
   // sisa 30, limit 25 → paling banyak 2 hari (25 + 5); yang dipakai hari TERBARU
   const p = L.tambalPlan({ h: { ...hBase, qty: 80, sent: 50 }, deliveries: [row(1, "2026-12-15")], now: NOW, resetHour: 15 });
   assert.deepEqual([p.missed, p.days, p.left], [2, ["2026-12-18", "2026-12-19"], 30]);
-  // jeda dari 17/12 16:00 WIB s.d. 19/12 16:00 WIB → hari Sky 17 & 18 (≥ 12 jam) dimaafkan, 16 & 19 tidak
+  // jeda dari 17/12 16:00 WIB s.d. 19/12 16:00 WIB → hari Sky 17, 18 DAN 19 (tersentuh 1 jam) dimaafkan
   const pause = [[Date.parse("2026-12-17T09:00:00Z"), Date.parse("2026-12-19T09:00:00Z")]];
   const q = L.tambalPlan({ h: hBase, deliveries: [row(1, "2026-12-15")], pauseIntervals: pause, now: NOW, resetHour: 15 });
-  assert.deepEqual([q.days, q.paused_days], [["2026-12-16", "2026-12-19"], 2]);
-  // jeda singkat (< 12 jam) tidak memaafkan
-  const short = [[Date.parse("2026-12-17T09:00:00Z"), Date.parse("2026-12-17T12:00:00Z")]];
-  assert.equal(L.tambalPlan({ h: hBase, deliveries: [row(1, "2026-12-15")], pauseIntervals: short, now: NOW, resetHour: 15 }).missed, 4);
+  assert.deepEqual([q.days, q.paused_days], [["2026-12-16"], 3]);
+  // jeda SINGKAT pun memaafkan harinya (arah aman: ragu = tidak bisa ditambal)
+  const short = [[Date.parse("2026-12-17T09:00:00Z"), Date.parse("2026-12-17T09:05:00Z")]];
+  assert.deepEqual(L.tambalPlan({ h: hBase, deliveries: [row(1, "2026-12-15")], pauseIntervals: short, now: NOW, resetHour: 15 }).days, ["2026-12-16", "2026-12-18", "2026-12-19"]);
+  // jeda yang berakhir tepat di batas hari tidak menyentuh hari berikutnya
+  const edge = [[Date.parse("2026-12-17T07:00:00Z"), Date.parse("2026-12-17T08:00:00Z")]]; // 14:00–15:00 WIB = hari Sky 16
+  assert.deepEqual(L.tambalPlan({ h: hBase, deliveries: [row(1, "2026-12-15")], pauseIntervals: edge, now: NOW, resetHour: 15 }).days, ["2026-12-17", "2026-12-18", "2026-12-19"]);
+});
+
+// Dua linimasa NYATA (QC 21/12, data disamarkan): order dijeda tepat saat worker mengirim order
+// lain → hari itu BUKAN "lupa tekan kirim" dan tidak boleh bisa ditambal.
+test("tambalPlan linimasa produksi: jeda singkat saat jam kirim / jeda lintas hari → hari itu tidak terlewat", () => {
+  const wib = (s) => new Date(`2026-${s}:00+07:00`).toISOString();
+  const mig = (id, d) => row(id, d, 25, { source: "migrated", worker_id: "w", delivered_at: `${d}T10:00:00Z` });
+  const live = (id, d) => row(id, d, 25, { source: "live", worker_id: "w", delivered_at: `${d}T10:00:00Z` });
+  // Order A: jeda 16/12 12:36 → 15:32 WIB (hari Sky 15, selesai 32 menit masuk hari Sky 16).
+  const hA = { ...hBase, qty: 250, sent: 125, bot_added_at: wib("12-13T00:00") };
+  const dA = [mig(1, "2026-12-13"), live(2, "2026-12-14"), live(3, "2026-12-16"), live(4, "2026-12-17"), live(5, "2026-12-19")];
+  const ivA = L.tambalPauseIntervals([], [{ at: wib("12-16T12:36"), to: "paused" }, { at: wib("12-16T15:32"), to: "running" }], NOW);
+  const a = L.tambalPlan({ h: hA, deliveries: dA, pauseIntervals: ivA, now: NOW, resetHour: 15 });
+  assert.deepEqual(a.days, ["2026-12-18"]); // 15/12 TIDAK ikut (dulu ikut); 18/12 memang terlewat
+  assert.equal(a.paused_days, 1);
+  // Order B: jeda 18/12 13:33 → 19/12 19:09 WIB (menyentuh hari Sky 17, 18, 19).
+  const hB = { ...hBase, qty: 550, sent: 425, bot_added_at: wib("11-29T00:00") };
+  const dB = [mig(1, "2026-12-10"), mig(2, "2026-12-12"), mig(3, "2026-12-13"), live(4, "2026-12-14"), live(5, "2026-12-15"), live(6, "2026-12-16"), live(7, "2026-12-19")];
+  const ivB = L.tambalPauseIntervals([], [{ at: wib("12-18T13:33"), to: "paused" }, { at: wib("12-19T19:09"), to: "running" }], NOW);
+  const b = L.tambalPlan({ h: hB, deliveries: dB, pauseIntervals: ivB, now: NOW, resetHour: 15 });
+  assert.deepEqual([b.ok, b.days, b.paused_days], [false, [], 2]); // 17 & 18 dijeda, 19 terkirim
+  // status worker sempat bukan running (libur 2 jam) → hari itu juga tidak bisa ditambal
+  const ivW = L.tambalPauseIntervals([{ status: "holiday", at: wib("12-18T16:00") }, { status: "running", at: wib("12-18T18:00") }], [], NOW);
+  assert.deepEqual(L.tambalPlan({ h: hA, deliveries: dA, pauseIntervals: ivW, now: NOW, resetHour: 15 }).days, ["2026-12-15"]); // 18 dimaafkan; 15 (tanpa jeda di skenario ini) terlewat
+});
+
+test("tambalPlan split/reassign: hari yang terlewat worker LAMA tidak dikreditkan ke pemegang baru", () => {
+  const A = "wa", B = "wb";
+  const d = (id, day, w) => row(id, day, 25, { worker_id: w, delivered_at: `${day}T10:00:00Z`, source: "live" });
+  // A kirim hari Sky 14–15, melewatkan 16; split ke B pada hari Sky 17 (17/12 20:00 WIB)
+  const splitAt = "2026-12-17T13:00:00Z";
+  const h = { ...hBase, worker_id: B, bot_added_at: "2026-12-14T10:00:00Z", split_history: [{ from: "A", from_id: A, to: "B", to_id: B, my_done: 50, remaining: 450, at: splitAt }] };
+  const p = L.tambalPlan({ h, deliveries: [d(1, "2026-12-14", A), d(2, "2026-12-15", A)], now: NOW, resetHour: 15 });
+  assert.equal(p.days.includes("2026-12-16"), false);
+  assert.deepEqual([p.min_day, p.days, p.holder_since], ["2026-12-18", ["2026-12-18", "2026-12-19"], new Date(splitAt).toISOString()]);
+  // B sudah mulai kirim hari Sky 19 → awal hitungan = kiriman live pertama B
+  const p2 = L.tambalPlan({ h, deliveries: [d(1, "2026-12-14", A), d(2, "2026-12-15", A), d(3, "2026-12-19", B)], now: NOW, resetHour: 15 });
+  assert.deepEqual([p2.min_day, p2.days], ["2026-12-19", []]);
+  // reassign tanpa split_history: dari audit (moveEvents) atau dari kiriman terakhir worker lain
+  const h2 = { ...h, split_history: [] };
+  assert.deepEqual(L.tambalPlan({ h: h2, deliveries: [d(1, "2026-12-14", A), d(2, "2026-12-15", A)], moveEvents: [{ at: splitAt }], now: NOW, resetHour: 15 }).days, ["2026-12-18", "2026-12-19"]);
+  const byRows = L.tambalPlan({ h: h2, deliveries: [d(1, "2026-12-14", A), d(2, "2026-12-15", A)], now: NOW, resetHour: 15 });
+  assert.deepEqual([byRows.min_day, byRows.days.includes("2026-12-15"), byRows.days.includes("2026-12-16")], ["2026-12-16", false, true]); // tanpa jejak perpindahan lain: setelah kiriman terakhir A
+  assert.equal(L.tambalHolderSince({ worker_id: B, split_history: [] }, [], []), null);
+});
+
+test("tambalPlan jumlah per hari: limit harian yang BERLAKU hari itu (riwayat audit), tidak lebih dari paket harian produk", () => {
+  // limit sekarang 10; diubah 25 → 10 pada 18/12 10:00 WIB (hari Sky 17). Hari Sky 16 masih 25.
+  const h = { ...hBase, daily_limit: 10 };
+  const ch = [{ at: "2026-12-18T03:00:00Z", before: 25, after: 10 }];
+  const p = L.tambalPlan({ h, deliveries: [row(1, "2026-12-15")], dailyChanges: ch, productDaily: 25, now: NOW, resetHour: 15 });
+  assert.deepEqual(p.items, [{ day: "2026-12-16", amount: 25 }, { day: "2026-12-17", amount: 10 }, { day: "2026-12-18", amount: 10 }, { day: "2026-12-19", amount: 10 }]);
+  // limit pernah 50 tetapi paket produk 25 → dibatasi 25
+  const p2 = L.tambalPlan({ h: { ...hBase, daily_limit: 25 }, deliveries: [row(1, "2026-12-15")], dailyChanges: [{ at: "2026-12-18T03:00:00Z", before: 50, after: 25 }], productDaily: 25, now: NOW, resetHour: 15 });
+  assert.deepEqual(p2.items.map((x) => x.amount), [25, 25, 25, 25]);
+  // tanpa riwayat → limit sekarang
+  assert.equal(L.tambalDailyAt(25, [], Date.parse("2026-12-16T00:00:00Z")), 25);
+  assert.equal(L.tambalDailyAt(10, ch, Date.parse("2026-12-17T00:00:00Z")), 25);
+  assert.equal(L.tambalDailyAt(10, ch, Date.parse("2026-12-19T00:00:00Z")), 10);
+  // hari yang pernah di-void ditandai (boleh ditambal lagi)
+  const v = L.tambalPlan({ h: hBase, deliveries: [row(1, "2026-12-15"), row(2, "2026-12-18"), { id: 3, sky_day: "2026-12-19", amount: -25, status: "adjust", adjusts_id: 2 }], now: NOW, resetHour: 15 });
+  assert.deepEqual([v.days.includes("2026-12-18"), v.voided_days], [true, ["2026-12-18"]]);
 });
 
 test("tambalPlan: awal hitungan konservatif — kiriman live pertama; masa sistem lama (migrasi) tidak dihitung; tanpa kiriman → hari bot di-add", () => {
@@ -196,17 +261,21 @@ test("tambalPauseIntervals: status kerja worker ≠ running + jeda order (audit)
 });
 
 // ═══ Tanpa migrasi (VPS di-deploy lebih dulu) ═══════════════
-test("VPS sebelum migrasi: info tetap terbaca, Tambal ditolak 'belum aktif', tidak ada yang tercatat", { skip }, async () => {
+test("VPS sebelum migrasi: info → available:false (tombol tidak tampil), Tambal ditolak 409 TANPA error server; tidak ada yang tercatat", { skip }, async () => {
   const id = await newOrder({ startDaysAgo: 3 });
   const info = await ADM.heart_tambal_info({ order_id: id });
   assert.equal(info.ok, true);
-  assert.equal(info.data.missed, 3);
+  assert.deepEqual([info.data.available, info.data.missed, info.data.evidence], [false, 3, []]);
+  assert.match(info.data.blocked_reason, /belum aktif/);
   const r = await ADM.heart_tambal({ order_id: id, days: 1, expected_sent: 0, client_req_id: rid() }, admin);
-  assert.deepEqual([r.ok, r.status], [false, 503]);
+  assert.deepEqual([r.ok, r.status], [false, 409]); // bukan 5xx → tidak masuk heart_error_logs / alert owner
   assert.match(r.message, /belum aktif/);
+  assert.doesNotMatch(r.message, /^Gagal/);
   assert.equal((await one(db, `select count(*)::int n from public.heart_deliveries where order_id=$1`, [id])).n, 0);
   assert.equal((await heart(id)).sent, 0);
   await db.exec(fs.readFileSync(MIG, "utf8"));
+  A._resetTambalProbe();
+  assert.equal((await ADM.heart_tambal_info({ order_id: id })).data.available, true);
 });
 
 // ═══ Aksi + RPC ═════════════════════════════════════════════
@@ -282,7 +351,7 @@ test("Tambal idempoten: client_req_id sama → satu kali; expected_sent basi →
   assert.equal((await heart(id)).sent, 50);
   assert.equal((await one(db, `select count(*)::int n from public.heart_deliveries where order_id=$1`, [id])).n, 2);
   // RPC langsung: hari yang sudah terisi / hari ini / hari dobel / tanpa expected_sent
-  const call = (o) => client.rpc("heart_tambal_delivery", { p_order: id, p_worker: W1, p_amount: 25, p_rate: 10000, p_sky_days: [skyDayAgo(1)], p_today: skyDayAgo(0), p_bot: null, p_by: null, p_expected_sent: 50, p_client_req: null, ...o });
+  const call = ({ p_sky_days, ...o } = {}) => client.rpc("heart_tambal_delivery", { p_order: id, p_worker: W1, p_amount: 25, p_rate: 10000, p_days: p_sky_days || [skyDayAgo(1)], p_today: skyDayAgo(0), p_min_day: null, p_reset_hour: 15, p_bot: null, p_by: null, p_expected_sent: 50, p_client_req: null, ...o });
   assert.equal((await call({})).data.code, "day_taken"); // hari −1 sudah ditambal
   assert.equal((await call({ p_sky_days: [skyDayAgo(3), skyDayAgo(2)] })).data.code, "day_taken"); // salah satu terisi → semua ditolak
   assert.equal((await call({ p_sky_days: [skyDayAgo(0)] })).data.code, "bad_days"); // hari Sky berjalan
@@ -291,6 +360,8 @@ test("Tambal idempoten: client_req_id sama → satu kali; expected_sent basi →
   assert.equal((await call({ p_sky_days: [skyDayAgo(3)], p_expected_sent: null })).data.code, "stale_sent");
   assert.equal((await call({ p_sky_days: [skyDayAgo(3)], p_worker: W2 })).data.code, "not_yours");
   assert.equal((await call({ p_sky_days: [skyDayAgo(3)], p_amount: 0 })).data.code, "bad_amount");
+  assert.equal((await call({ p_sky_days: [{ day: skyDayAgo(3), amount: 0 }] })).data.code, "bad_days");
+  assert.equal((await call({ p_sky_days: [skyDayAgo(3)], p_min_day: skyDayAgo(2) })).data.code, "before_holder");
   assert.equal((await heart(id)).sent, 50);
   // validasi input aksi
   assert.equal((await ADM.heart_tambal({ order_id: id, days: 1, expected_sent: 50 }, admin)).status, 400); // tanpa client_req_id
@@ -360,6 +431,59 @@ test("Tambal ditolak: order dijeda / bukan reguler / bot belum / tanpa worker / 
   assert.deepEqual([pi.missed, pi.paused_days, pi.days], [2, 1, [skyDayAgo(3), skyDayAgo(1)]]);
 });
 
+test("Tambal setelah split: hari worker lama ditolak (rencana + RPC); bukti per hari untuk dialog admin", { skip }, async () => {
+  // A (W1) kirim hari −5 dan −4, melewatkan −3; split ke B (W2) pada hari −2.
+  const id = await newOrder({ startDaysAgo: 5, worker: W1 });
+  await deliver(id, 5);
+  await deliver(id, 4);
+  const splitAt = midDayAgo(2).toISOString();
+  await db.query(`update public.heart_orders set worker_id=$2, split_history=$3::jsonb where order_id=$1`, [id, W2, JSON.stringify([{ from: "Budi", from_id: W1, to: "Sari", to_id: W2, my_done: 50, remaining: 450, at: splitAt }])]);
+  const info = (await ADM.heart_tambal_info({ order_id: id })).data;
+  assert.deepEqual([info.worker_name, info.days, info.from_day], ["Sari", [skyDayAgo(1)], skyDayAgo(1)]); // −3 (milik A) & −2 (hari split) tidak ikut
+  // RPC sendiri menolak hari sebelum masa pemegang, walau VPS "lupa" mengirim p_min_day
+  const raw = (day, o = {}) => client.rpc("heart_tambal_delivery", { p_order: id, p_worker: W2, p_amount: 25, p_rate: 10000, p_days: [day], p_today: skyDayAgo(0), p_min_day: null, p_reset_hour: 15, p_bot: null, p_by: null, p_expected_sent: 50, p_client_req: null, ...o });
+  assert.equal((await raw(skyDayAgo(3))).data.code, "before_holder");
+  assert.equal((await raw(skyDayAgo(2))).data.code, "before_holder"); // hari split
+  await db.query(`update public.heart_orders set split_history='[]'::jsonb where order_id=$1`, [id]);
+  assert.equal((await raw(skyDayAgo(4))).data.code, "before_holder"); // ≤ kiriman terakhir worker lain
+  assert.equal((await heart(id)).sent, 50);
+  await db.query(`update public.heart_orders set split_history=$2::jsonb where order_id=$1`, [id, JSON.stringify([{ from: "Budi", from_id: W1, to: "Sari", to_id: W2, at: splitAt }])]);
+  // bukti: jendela hari Sky, jumlah order LAIN yang dikirim worker hari itu (hanya angka), void
+  const other = await newOrder({ startDaysAgo: 3, worker: W2 });
+  await deliver(other, 1, 25, { worker: W2 });
+  const ev = (await ADM.heart_tambal_info({ order_id: id })).data.evidence;
+  assert.equal(ev.length, 1);
+  assert.deepEqual([ev[0].day, ev[0].amount, ev[0].other_orders_sent, ev[0].voided], [skyDayAgo(1), 25, 1, false]);
+  assert.equal(new Date(ev[0].window_end) - new Date(ev[0].window_start), DAY);
+  assert.equal(new Date(ev[0].window_end).getTime(), L.skyDayStart(new Date(), RESET).getTime());
+  assert.doesNotMatch(JSON.stringify(ev), new RegExp(other)); // tanpa id / data order lain
+  const ok1 = await ADM.heart_tambal({ order_id: id, days: 1, expected_sent: 50, client_req_id: rid() }, admin);
+  assert.equal(ok1.ok, true, ok1.message);
+  assert.equal((await one(db, `select worker_id from public.heart_deliveries where order_id=$1 and reason is not null`, [id])).worker_id, W2);
+  // void kiriman tambal → hari itu boleh ditambal lagi dan diberi tanda "pernah di-void"
+  const did = (await one(db, `select id from public.heart_deliveries where order_id=$1 and reason is not null`, [id])).id;
+  assert.equal((await ADM.heart_void_delivery({ delivery_id: did }, admin)).ok, true);
+  const again = (await ADM.heart_tambal_info({ order_id: id })).data;
+  assert.deepEqual([again.days, again.evidence[0].voided, again.evidence[0].events.some((e) => e.kind === "void")], [[skyDayAgo(1)], true, true]);
+});
+
+test("Tambal jumlah per hari: limit yang berlaku hari itu (audit), dibatasi paket harian produk", { skip }, async () => {
+  const id = await newOrder({ startDaysAgo: 3, daily: 10, qty: 500 }); // paket qty 500 → 25/hari
+  // limit diubah 25 → 10 pada hari −1; hari −3 dan −2 masih 25
+  await db.query(`insert into public.admin_audit_log (admin_label, source, action, order_id, before, after, created_at) values ('worker:Budi','heart_worker','heart_daily_limit',$1,'{"daily_limit":25}','{"daily_limit":10}',$2)`, [id, midDayAgo(1).toISOString()]);
+  const info = (await ADM.heart_tambal_info({ order_id: id })).data;
+  assert.deepEqual(info.items, [{ day: skyDayAgo(3), amount: 25 }, { day: skyDayAgo(2), amount: 25 }, { day: skyDayAgo(1), amount: 10 }]);
+  assert.equal(info.product_daily, 25);
+  const r = await ADM.heart_tambal({ order_id: id, days: 2, expected_sent: 0, client_req_id: rid() }, admin);
+  assert.equal(r.ok, true, r.message);
+  const rows = (await db.query(`select amount, sky_day::text d from public.heart_deliveries where order_id=$1 order by sky_day`, [id])).rows;
+  assert.deepEqual(rows, [{ amount: 25, d: skyDayAgo(2) }, { amount: 10, d: skyDayAgo(1) }]);
+  // RPC memotong jumlah per hari ke p_amount (paket harian) walau diminta lebih
+  const id2 = await newOrder({ startDaysAgo: 2 });
+  const big = await client.rpc("heart_tambal_delivery", { p_order: id2, p_worker: W1, p_amount: 25, p_rate: 10000, p_days: [{ day: skyDayAgo(1), amount: 500 }], p_today: skyDayAgo(0), p_min_day: null, p_reset_hour: 15, p_bot: null, p_by: null, p_expected_sent: 0, p_client_req: null });
+  assert.deepEqual([big.data.ok, big.data.amount], [true, 25]);
+});
+
 test("Tambal HANYA aksi admin: tidak ada di aksi worker; ditolak di mode bayangan; rollback bersih & bisa di-apply ulang", { skip }, async () => {
   for (const k of Object.keys(A.HEART_WORKER_ACTIONS)) assert.doesNotMatch(k, /tambal/i);
   assert.equal(typeof ADM.heart_tambal, "function");
@@ -367,7 +491,7 @@ test("Tambal HANYA aksi admin: tidak ada di aksi worker; ditolak di mode bayanga
   const API = await import("../src/heart/api.js");
   assert.equal(API.shadowRefusesAdmin("heart_tambal", true), true);
   assert.equal(API.shadowRefusesAdmin("heart_tambal_info", true), true);
-  const fn = `public.heart_tambal_delivery(uuid,uuid,int,numeric,jsonb,date,text,uuid,int,uuid,text)`;
+  const fn = `public.heart_tambal_delivery(uuid,uuid,int,numeric,jsonb,date,date,int,text,uuid,int,uuid,text)`;
   const a = await one(db, `select has_function_privilege('anon','${fn}','execute') a, has_function_privilege('authenticated','${fn}','execute') b, has_function_privilege('service_role','${fn}','execute') c`);
   assert.deepEqual([a.a, a.b, a.c], [false, false, true]);
   const kept = (await one(db, `select count(*)::int n from public.heart_deliveries where reason like 'Tambal (admin)%'`)).n;
