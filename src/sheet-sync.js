@@ -5,6 +5,7 @@
 // pushOrderToSheet(): POST Apps Script → upsert row in ORDER WEB tab
 // ═══════════════════════════════════════════════════════════
 
+import { markSheetSynced } from "./sheet-resync.js";
 import { ownStockModalIdr } from "./robux-stock.js";
 import { isHeartOrder } from "./heart/hooks.js";
 import { isJokiOrder } from "./joki/hooks.js";
@@ -353,7 +354,24 @@ export function shouldPushOrderToSheet(order) {
   return !isHeartOrder(order) && !isJokiOrder(order) && !isManualOrder(order);
 }
 
+// Pembungkus: catat status yang sudah sampai ke sheet (order_sheet_sync) supaya
+// src/sheet-resync.js bisa mengulang push yang gagal. Status dicatat dari potret SEBELUM
+// push: kalau status berubah di tengah jalan, job akan mengirim sekali lagi (aman, upsert).
 export async function pushOrderToSheet(orderInput) {
+  let snap = null;
+  try {
+    if (orderInput?.id || orderInput?.order_code) {
+      const q = supabase.from("orders").select("id, status");
+      const { data } = await (orderInput.id ? q.eq("id", orderInput.id) : q.eq("order_code", orderInput.order_code)).maybeSingle();
+      snap = data || null;
+    }
+  } catch { snap = null; }
+  const r = await pushOrderToSheetRaw(orderInput);
+  if (r?.success && snap?.id && snap.status) await markSheetSynced(snap.id, snap.status);
+  return r;
+}
+
+async function pushOrderToSheetRaw(orderInput) {
   if (orderInput && isHeartOrder(orderInput)) return { success: true, skipped: "heart" };
   // Joki Sky TIDAK ke ORDER WEB (modal = upah worker, dibukukan lewat tab JOKI WEB — Tahap B/D).
   if (orderInput && isJokiOrder(orderInput)) return { success: true, skipped: "joki" };

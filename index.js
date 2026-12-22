@@ -9,8 +9,9 @@ import "dotenv/config"; // auto-load .env
 import cron from "node-cron";
 import { runSync } from "./src/sync.js";
 import { startPoller } from "./src/poller.js";
-import { startBot } from "./src/telegram.js";
-import { startSheetPoller } from "./src/sheet-sync.js";
+import { startBot, notifyAdmin } from "./src/telegram.js";
+import { startSheetPoller, pushOrderToSheet } from "./src/sheet-sync.js";
+import { startSheetResync } from "./src/sheet-resync.js";
 import { startHttpServer } from "./src/http-server.js";
 import { startReconcile } from "./src/reconcile.js";
 import { startExpirer } from "./src/expirer.js";
@@ -75,6 +76,8 @@ startReconcile(23);
 // 7. Order expirer — flip pending_payment orders older than 24h to expired,
 //    release their voucher reservations, push the row update to ORDER WEB.
 startExpirer();
+// Ulangi push Sheet yang gagal (status order di ORDER WEB / ORDER BY MANUAL tertinggal).
+startSheetResync({ push: (o) => pushOrderToSheet(o), alert: (text, o) => notifyAdmin(text, {}, { kind: "sheet_sync", level: "important", orderCode: o.order_code }) });
 // Impor order manual lama (ORDER BY MANUAL sejak 03/12) tiap 30 menit, read-only.
 startManualImportPoller();
 
