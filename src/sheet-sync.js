@@ -501,7 +501,8 @@ export async function pushOrderToSheet(orderInput) {
       phone: sheetPhone(order.phone),
       // CCH 11/12: info gift untuk tab ADD LIST di INTERNAL (ORDER WEB Y/Z/AA).
       // Hanya dikirim untuk order gift; Apps Script skip kalau key tidak ada.
-      ...(order.custom_data?.friend_code ? {
+      // 22/12: order "sudah berteman" tidak punya friend code tetapi nama Sky tetap dikirim.
+      ...(order.custom_data?.friend_code || (order.game_slug === "sky-via-gift" && order.custom_data?.buyer_name) ? {
         buyer_name: order.custom_data?.buyer_name || null,
         friend_code: order.custom_data?.friend_code || null,
         addon_friendship: !!order.custom_data?.addon_friendship_opened,
