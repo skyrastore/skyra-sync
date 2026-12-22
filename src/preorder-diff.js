@@ -10,6 +10,21 @@ export function preorderDiffIdr(order, finalPriceIdr) {
   return final * qty - paid;
 }
 
+/** Pembeli membayar harga VIP: per item lebih murah dari harga daftar saat order (orders.product_price_idr). */
+export function preorderPaidVip(order) {
+  const list = Math.round(Number(order.product_price_idr) || 0);
+  const qty = Math.max(1, Math.floor(Number(order.qty)) || 1);
+  const addon = Math.max(0, Math.round(Number(order.custom_data?.addon_friendship_price_idr) || 0));
+  const paid = Math.max(0, Math.round(Number(order.subtotal_idr) || 0) - addon);
+  return list > 0 && paid < list * qty;
+}
+
+/** Harga asli yang berlaku untuk order ini: harga VIP kalau order VIP dan admin mengisinya. */
+export function preorderFinalFor(order, price) {
+  const vip = Math.round(Number(price?.final_price_vip_idr));
+  return preorderPaidVip(order) && Number.isFinite(vip) && vip > 0 ? vip : Math.round(Number(price?.final_price_idr)) || 0;
+}
+
 export function isPreorderOrder(createdAt, eventStart) {
   const c = createdAt ? Date.parse(createdAt) : NaN;
   const s = eventStart ? Date.parse(eventStart) : NaN;

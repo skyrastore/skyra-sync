@@ -1602,7 +1602,7 @@ async function handleCallback(cb) {
     // Sharing: tidak bisa digagalkan sejak 3 hari sebelum season mulai (sama dengan panel, order-guards.js).
     {
       const { data: lockOrder } = await supabase.from("orders").select("*").eq("id", orderId).maybeSingle();
-      const lockWhy = lockOrder && ["paid", "fulfilling"].includes(lockOrder.status) ? await sharingRefundBlock(lockOrder) : null;
+      const lockWhy = lockOrder && ["paid", "fulfilling"].includes(lockOrder.status) ? await sharingRefundBlock(lockOrder, { telegram: true }) : null;
       if (lockWhy) {
         await answerCallback(cb.id, lockWhy.slice(0, 190));
         return;
@@ -1643,7 +1643,7 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Order not found");
       return;
     }
-    const startBlock = refundMethodBlock(order) || (await sharingRefundBlock(order));
+    const startBlock = refundMethodBlock(order) || (await sharingRefundBlock(order, { telegram: true }));
     if (startBlock) {
       await answerCallback(cb.id, startBlock.slice(0, 190));
       return;
@@ -1707,7 +1707,8 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Sudah di-refund");
       return;
     }
-    const confirmBlock = refundModeBlock(order, mode);
+    // Kartu yang dibuka sebelum H-3 tidak boleh me-refund order Sharing sesudahnya.
+    const confirmBlock = refundModeBlock(order, mode) || (await sharingRefundBlock(order, { telegram: true }));
     if (confirmBlock) {
       await answerCallback(cb.id, confirmBlock.slice(0, 190));
       return;
@@ -1774,8 +1775,9 @@ async function handleCallback(cb) {
 
     // Aturan metode bayar (Wise/legacy ditolak, PayPal manual butuh USD tercatat)
     // dicek dulu supaya admin dapat pesan yang jelas; RPC tetap penjaga terakhir.
-    const { data: doOrder } = await supabase.from("orders").select("payment_method, payment_meta, refunded_at").eq("id", orderId).maybeSingle();
-    const doBlock = doOrder && !doOrder.refunded_at ? refundModeBlock(doOrder, mode) : null;
+    // Kunci refund Sharing dicek ulang di langkah terakhir (kartu lama / tombol basi).
+    const { data: doOrder } = await supabase.from("orders").select("*").eq("id", orderId).maybeSingle();
+    const doBlock = doOrder && !doOrder.refunded_at ? refundModeBlock(doOrder, mode) || (await sharingRefundBlock(doOrder, { telegram: true })) : null;
     if (doBlock) {
       await answerCallback(cb.id, doBlock.slice(0, 190));
       return;

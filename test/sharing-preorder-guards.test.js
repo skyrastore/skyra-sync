@@ -21,6 +21,9 @@ const db = makeDb({
   ],
   preorder_prices: [],
   preorder_adjustments: [],
+  sharing_teams: [],
+  sharing_team_members: [],
+  sharing_refund_unlocks: [],
 });
 const sent = [];
 mock.module("../src/supabase.js", { namedExports: { supabase: db } });
@@ -55,14 +58,18 @@ test("deteksi produk sharing sama dengan web: nama + game", () => {
   assert.equal(S.isSharingMember({ game_slug: "sky-via-gift", product_name: "Gift Pass Gathering" }), false);
 });
 
-test("kunci refund sharing: sejak 72 jam sebelum event_start, hanya order sharing", () => {
-  const lead = { game_slug: "sky-via-id", product_name: "Sharing Lead Gathering" };
+test("kunci refund sharing (murni): jendela H-3 + harus sudah satu tim dengan orang lain", () => {
   const t = Date.parse(START);
-  assert.equal(S.sharingRefundLocked(lead, START, t - 72 * 3600e3 - 1), false);
-  assert.equal(S.sharingRefundLocked(lead, START, t - 72 * 3600e3), true);
-  assert.equal(S.sharingRefundLocked(lead, START, t + 5 * 86400e3), true);
-  assert.equal(S.sharingRefundLocked(lead, null, t), false);
-  assert.equal(S.sharingRefundLocked({ game_slug: "sky-via-id", product_name: "Triple Pass Gathering" }, START, t), false);
+  assert.equal(S.sharingRefundWindowClosed(START, t - 72 * 3600e3 - 1), false);
+  assert.equal(S.sharingRefundWindowClosed(START, t - 72 * 3600e3), true);
+  assert.equal(S.sharingRefundWindowClosed(null, t), false);
+  const inWindow = { eventStart: START, nowMs: t - 3600e3 };
+  assert.equal(S.sharingRefundLocked({ role: "member", inTeam: true, hasLead: true, members: 1, ...inWindow }), true);
+  assert.equal(S.sharingRefundLocked({ role: "member", inTeam: false, hasLead: false, members: 0, ...inWindow }), false, "member tanpa tim");
+  assert.equal(S.sharingRefundLocked({ role: "member", inTeam: true, hasLead: false, members: 2, ...inWindow }), false, "tim tanpa lead");
+  assert.equal(S.sharingRefundLocked({ role: "lead", inTeam: true, hasLead: true, members: 1, ...inWindow }), true);
+  assert.equal(S.sharingRefundLocked({ role: "lead", inTeam: true, hasLead: true, members: 0, ...inWindow }), false, "lead belum punya member");
+  assert.equal(S.sharingRefundLocked({ role: "lead", inTeam: true, hasLead: true, members: 2, eventStart: START, nowMs: t - 10 * 86400e3 }), false, "sebelum H-3");
 });
 
 test("selisih pre-order: kurang / lebih / pas, add-on tidak dihitung, order setelah rilis bukan pre-order", () => {
@@ -77,10 +84,17 @@ test("selisih pre-order: kurang / lebih / pas, add-on tidak dihitung, order sete
   assert.equal(D.preorderDueIdr(o, 160000, START, "waived"), 0);
   assert.equal(D.preorderDueIdr(o, 70000, START, null), 0);
   assert.equal(D.preorderDueIdr({ ...o, created_at: "2027-01-19T00:00:00Z" }, 160000, START, null), 0);
+  // Harga VIP: per item di bawah harga daftar saat order → dibandingkan dengan harga asli VIP kalau diisi.
+  const vip = { qty: 1, subtotal_idr: 75000, product_price_idr: 80000, custom_data: {} };
+  assert.equal(D.preorderPaidVip(vip), true);
+  assert.equal(D.preorderPaidVip({ ...vip, subtotal_idr: 80000 }), false);
+  assert.equal(D.preorderFinalFor(vip, { final_price_idr: 160000, final_price_vip_idr: 150000 }), 150000);
+  assert.equal(D.preorderFinalFor(vip, { final_price_idr: 160000, final_price_vip_idr: null }), 160000);
+  assert.equal(D.preorderFinalFor({ ...vip, subtotal_idr: 80000 }, { final_price_idr: 160000, final_price_vip_idr: 150000 }), 160000);
 });
 
 test("mark_done: kursi Sharing Member tidak diminta gifter; Sky Gift biasa tetap diminta", async () => {
-  put({ id: MEMBER, order_code: "SKY-M", game_slug: "sky-via-gift", product_name: "Sharing Member Gathering", product_id: P_MEMBER, status: "paid", custom_data: { friend_code: "ABCD-1234-EFGH", buyer_name: "Rina" } });
+  put({ id: MEMBER, order_code: "SKY-M0", game_slug: "sky-via-gift", product_name: "Sharing Member Gathering", product_id: P_MEMBER, status: "paid", custom_data: { friend_code: "ABCD-1234-EFGH", buyer_name: "Rina" } });
   const r = await ACTIONS.mark_done(MEMBER, "", actor);
   assert.equal(r.ok, true, r.message);
   put({ id: MEMBER, order_code: "SKY-G", game_slug: "sky-via-gift", product_name: "Season Pass", product_id: null, status: "paid", custom_data: {} });
@@ -89,28 +103,87 @@ test("mark_done: kursi Sharing Member tidak diminta gifter; Sky Gift biasa tetap
   assert.match(g.message, /Pilih gifter/);
 });
 
-test("mark_failed + refund: order sharing ditolak sejak H-3, boleh sebelum itu; order lain tidak terpengaruh", async () => {
-  put({ id: LEAD, order_code: "SKY-L", game_slug: "sky-via-id", product_name: "Sharing Lead Gathering", product_id: P_LEAD, status: "paid" });
+const TEAM = "44444444-4444-4444-8444-444444444401";
+const seat = (members = [MEMBER], lead = LEAD) => {
+  db.tables.sharing_teams = [{ id: TEAM, team_key: "gathering", lead_order_id: lead }];
+  db.tables.sharing_team_members = members.map((order_id, i) => ({ team_id: TEAM, order_id, slot: i + 1 }));
+  db.tables.sharing_refund_unlocks = [];
+};
+const putLead = (o = {}) => put({ id: LEAD, order_code: "SKY-L", game_slug: "sky-via-id", product_name: "Sharing Lead Gathering", product_id: P_LEAD, status: "paid", ...o });
+const putMember = (o = {}) => put({ id: MEMBER, order_code: "SKY-M", game_slug: "sky-via-gift", product_name: "Sharing Member Gathering", product_id: P_MEMBER, status: "paid", custom_data: { friend_code: "ABCD-1234-EFGH" }, ...o });
+const row = (id) => db.tables.orders.find((x) => x.id === id);
+
+test("H-3: lead dan member yang sudah setim ditolak (gagal + refund); pesan menyebut jalan keluarnya", async () => {
+  putLead(); putMember(); seat();
   at("2027-01-16T08:00:00.000Z"); // 48 jam sebelum mulai
-  const locked = await ACTIONS.mark_failed(LEAD, "", actor);
-  assert.equal(locked.ok, false);
-  assert.match(locked.message, /3 hari sebelum season mulai/);
-  assert.equal(db.tables.orders.find((x) => x.id === LEAD).status, "paid");
-  assert.equal(await G.sharingRefundBlock({ ...db.tables.orders.find((x) => x.id === LEAD), status: "done" }), S.SHARING_REFUND_LOCK_MSG);
-  const refund = await ACTIONS.refund_preview(LEAD, "manual");
-  assert.equal(refund.ok, false);
+  for (const id of [LEAD, MEMBER]) {
+    const r = await ACTIONS.mark_failed(id, "", actor);
+    assert.equal(r.ok, false);
+    assert.equal(r.message, S.SHARING_REFUND_LOCK_MSG);
+    assert.match(r.message, /Owner bisa membuka kuncinya/);
+    assert.equal(row(id).status, "paid");
+  }
+  // Order DONE yang masih setim juga tidak bisa di-refund.
+  putLead({ status: "done" });
+  const prev = await ACTIONS.refund_preview(LEAD, "manual");
+  assert.equal(prev.ok, false);
+  assert.equal(prev.message, S.SHARING_REFUND_LOCK_MSG);
+  const doit = await ACTIONS.refund_do(LEAD, "manual", actor);
+  assert.equal(doit.ok, false);
+  assert.equal(doit.message, S.SHARING_REFUND_LOCK_MSG);
+});
 
-  at("2027-01-10T08:00:00.000Z"); // 8 hari sebelum mulai
-  assert.equal(await G.sharingRefundBlock(db.tables.orders.find((x) => x.id === LEAD)), null);
-  const okFail = await ACTIONS.mark_failed(LEAD, "", actor);
+test("H-3: tetap bisa kalau tidak merugikan siapa pun (tanpa tim, tim tanpa lead, lead tanpa member, belum dibayar, sebelum H-3)", async () => {
+  at("2027-01-16T08:00:00.000Z");
+  putLead(); putMember();
+  seat([]); // lead sendirian
+  assert.equal(await G.sharingRefundBlock(row(LEAD)), null, "lead belum punya member");
+  db.tables.sharing_teams = []; db.tables.sharing_team_members = [];
+  assert.equal(await G.sharingRefundBlock(row(MEMBER)), null, "member tanpa tim");
+  seat([MEMBER], null);
+  assert.equal(await G.sharingRefundBlock(row(MEMBER)), null, "tim tanpa lead");
+  seat(); putLead({ status: "cancelled" });
+  assert.equal(await G.sharingRefundBlock(row(MEMBER)), null, "lead-nya sudah tidak aktif");
+  putLead(); seat();
+  assert.equal(await G.sharingRefundBlock({ ...row(LEAD), paid_at: null }), null, "belum pernah dibayar");
+  at("2027-01-10T08:00:00.000Z");
+  assert.equal(await G.sharingRefundBlock(row(LEAD)), null, "sebelum H-3");
+  const okFail = await ACTIONS.mark_failed(MEMBER, "", actor);
   assert.equal(okFail.ok, true, okFail.message);
-
+  // Order lain (bukan sharing) tidak pernah terkena.
   at("2027-01-17T08:00:00.000Z");
   put({ id: PRE, order_code: "SKY-T", game_slug: "sky-via-id", product_name: "Triple Pass Gathering", product_id: P_ITEM, status: "paid" });
-  const other = await ACTIONS.mark_failed(PRE, "", actor);
-  assert.equal(other.ok, true, other.message);
-  // Belum pernah dibayar → tidak dikunci.
-  assert.equal(await G.sharingRefundBlock({ game_slug: "sky-via-id", product_name: "Sharing Lead Gathering", product_id: P_LEAD, paid_at: null }), null);
+  assert.equal((await ACTIONS.mark_failed(PRE, "", actor)).ok, true);
+});
+
+test("H-3: order yang sudah GAGAL sebelum kunci tetap bisa di-refund", async () => {
+  at("2027-01-16T08:00:00.000Z");
+  putLead({ status: "failed" }); putMember(); seat(); // (trigger DB sudah melepasnya; di sini sengaja masih tercatat setim)
+  assert.equal(await G.sharingRefundBlock(row(LEAD)), null);
+  const prev = await ACTIONS.refund_preview(LEAD, "manual");
+  assert.notEqual(prev.message, S.SHARING_REFUND_LOCK_MSG);
+});
+
+test("H-3: owner membuka kunci → jalur panel boleh, jalur Telegram tetap menolak", async () => {
+  at("2027-01-16T08:00:00.000Z");
+  putLead(); putMember(); seat();
+  assert.equal(await G.sharingRefundBlock(row(LEAD)), S.SHARING_REFUND_LOCK_MSG);
+  assert.equal(await G.sharingRefundBlock(row(LEAD), { telegram: true }), S.SHARING_REFUND_LOCK_TG_MSG);
+  db.tables.sharing_refund_unlocks.push({ order_id: LEAD, reason: "lead sakit, tim setuju", unlocked_by: "owner" });
+  assert.equal(await G.sharingRefundBlock(row(LEAD)), null);
+  assert.equal(await G.sharingRefundBlock(row(LEAD), { telegram: true }), S.SHARING_REFUND_LOCK_TG_MSG, "Telegram: minta owner lewat panel");
+  assert.match(S.SHARING_REFUND_LOCK_TG_MSG, /Minta owner lewat panel/);
+  assert.equal(await G.sharingRefundBlock(row(MEMBER)), S.SHARING_REFUND_LOCK_MSG, "kunci dibuka per order");
+  const r = await ACTIONS.mark_failed(LEAD, "", actor);
+  assert.equal(r.ok, true, r.message);
+  assert.equal(row(LEAD).status, "failed");
+});
+
+test("Telegram: mulai, pilih, dan konfirmasi refund semuanya mengecek ulang kunci", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/telegram.js", import.meta.url), "utf8");
+  assert.equal((src.match(/sharingRefundBlock\((?:lockOrder|order|doOrder), \{ telegram: true \}\)/g) || []).length, 4, "mark_failed, refund_start, refund_confirm, refund_do");
+  assert.ok(!/sharingRefundBlock\((?:lockOrder|order|doOrder)\)/.test(src), "tidak ada jalur Telegram yang menghormati kunci owner");
 });
 
 test("mark_done: pre-order yang masih kurang bayar ditolak; lunas / dilewati owner / tanpa harga asli → boleh", async () => {
