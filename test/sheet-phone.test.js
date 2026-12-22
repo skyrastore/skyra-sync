@@ -16,3 +16,9 @@ test("sheet: no. WA pembeli dikirim sebagai phone (angka dan + saja), kosong = n
   const src = readFileSync(new URL("../src/sheet-sync.js", import.meta.url), "utf8");
   assert.match(src, /phone: sheetPhone\(order\.phone\),/);
 });
+
+test("sheet: order gift 'sudah berteman' (tanpa friend code) tetap mengirim nama Sky", () => {
+  const src = readFileSync(new URL("../src/sheet-sync.js", import.meta.url), "utf8");
+  assert.match(src, /order\.custom_data\?\.friend_code \|\| \(order\.game_slug === "sky-via-gift" && order\.custom_data\?\.buyer_name\) \? \{/);
+  assert.match(src, /buyer_name: order\.custom_data\?\.buyer_name \|\| null,/);
+});
