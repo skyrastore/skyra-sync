@@ -39,6 +39,8 @@ import {
   refundBreakdown,
 } from "./telegram.js";
 import { refundMethodBlock, refundModeBlock, isPaypalRefund, paypalRefundUsd, fmtUsd } from "./money.js";
+import { isSharingMember } from "./sharing.js";
+import { preorderDueBlock, sharingRefundBlock } from "./order-guards.js";
 
 // Order manual (panel): tanpa kartu/notif Telegram dan tanpa notif HP
 // (keputusan owner 13/12). pushOrderToSheet tetap dipanggil — ia
@@ -396,8 +398,14 @@ async function markDone(id, extra, actor) {
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (isHeartOrder(cur)) return refuseHeart();
   if (isJokiOrder(cur)) return refuseJoki();
-  if (cur.game_slug === "sky-via-gift" && !cur.custom_data?.gifter_code) {
+  // Kursi Sharing Member: gift dikirim lead (pembeli), tidak ada gifter Skyra.
+  if (cur.game_slug === "sky-via-gift" && !isSharingMember(cur) && !cur.custom_data?.gifter_code) {
     return refuse("Pilih gifter dulu sebelum DONE");
+  }
+  // Pre-order yang harga aslinya lebih tinggi: tambahan bayar harus beres dulu (atau dilewati owner).
+  if (["paid", "fulfilling"].includes(cur.status)) {
+    const dueWhy = await preorderDueBlock(cur);
+    if (dueWhy) return refuse(dueWhy, 409);
   }
   // Jadwal kirim (pre-order / 72 jam) belum lewat → hanya kalau dikonfirmasi eksplisit.
   if (cur.scheduled_send_at && Date.parse(cur.scheduled_send_at) > Date.now() && extra !== "force" && ["paid", "fulfilling"].includes(cur.status)) {
@@ -428,6 +436,11 @@ async function markFailed(id, _extra, actor) {
   if (!cur) return refuse("Order tidak ditemukan", 404);
   if (isHeartOrder(cur)) return refuseHeart();
   if (isJokiOrder(cur)) return refuseJoki();
+  // Sharing: tidak bisa digagalkan sejak 3 hari sebelum season mulai.
+  if (["paid", "fulfilling"].includes(cur.status)) {
+    const lockWhy = await sharingRefundBlock(cur);
+    if (lockWhy) return refuse(lockWhy, 409);
+  }
   const { data: order } = await supabase
     .from("orders")
     .update({ status: "failed" })
@@ -614,7 +627,7 @@ async function refundPreview(id, extra) {
   const mode = String(extra || "");
   const cur = await load(id);
   if (!cur) return refuse("Order tidak ditemukan", 404);
-  const why = refundGuard(cur);
+  const why = refundGuard(cur) || (await sharingRefundBlock(cur));
   if (why) return refuse(why);
   if (mode === "wallet" && !cur.user_id) return refuse("Order tamu (tanpa akun), pakai mode manual");
   const modeWhy = refundModeBlock(cur, mode);
@@ -650,7 +663,7 @@ export async function refundDoCore(id, extra, actor) {
   if (!cur) return refuse("Order tidak ditemukan", 404);
   // Retried click after a timeout: the refund already went through.
   if (cur.refunded_at) return ok("Sudah di-refund", cur);
-  const why = refundGuard(cur);
+  const why = refundGuard(cur) || (await sharingRefundBlock(cur));
   if (why) return refuse(why);
   // PayPal manual tanpa USD tercatat / USD tidak wajar → tolak sebelum RPC (pesan Indonesia).
   const modeWhy = refundModeBlock(cur, mode);

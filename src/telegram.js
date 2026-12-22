@@ -19,6 +19,8 @@ import { recordAlert, isPriceGuardReason } from "./admin-alerts.js";
 import { invoiceLinkFor } from "./wa-invoice.js";
 import { recheckUniPlayOrder } from "./fulfill.js";
 import { getSaldo } from "./uniplay.js";
+import { isSharingMember, isSharingLead } from "./sharing.js";
+import { preorderDueBlock, sharingRefundBlock } from "./order-guards.js";
 import { pushOrderToSheet, pullPricelist, fetchGifters, pokeStockRecompute } from "./sheet-sync.js";
 import {
   isAwaitingBalance,
@@ -634,7 +636,9 @@ export async function notifyPaid(order) {
   }
   if (order.cart_id && order.id === order.cart_id && !order.tg_paid_notified_at) await sendCartPaidSummary(order);
   const isManual = order.supplier === "manual" || order.supplier === "lapakgaming";
-  const isSkyGift = order.game_slug === "sky-via-gift";
+  // Kursi Sharing Member: bukan alur gifter (lead yang kirim gift) → kartu order manual biasa.
+  const sharingMember = isSharingMember(order);
+  const isSkyGift = order.game_slug === "sky-via-gift" && !sharingMember;
   const hasGifter = !!order.custom_data?.gifter_code;
   const needsFriendAdd =
     isSkyGift && hasGifter && !order.friend_added_at && !order.custom_data?.friend_preselected;
@@ -648,7 +652,9 @@ export async function notifyPaid(order) {
   } else if (isSkyGift && order.custom_data?.friend_preselected) {
     msg = `💰 <b>PAYMENT RECEIVED</b> — buyer sudah berteman, bisa langsung kirim\n\n${fmtOrder(order)}`;
   } else {
-    msg = isManual
+    msg = sharingMember || isSharingLead(order)
+      ? `💰 <b>PAYMENT RECEIVED</b> — ${sharingMember ? "Sharing Member (gift dikirim lead)" : "Sharing Lead"}, atur tim di panel › Lainnya › Tim Sharing\n\n${fmtOrder(order)}`
+      : isManual
       ? `💰 <b>PAYMENT RECEIVED</b> — perlu fulfillment manual\n\n${fmtOrder(order)}`
       : `💰 <b>PAYMENT RECEIVED</b> — auto-fulfilling…\n\n${fmtOrder(order)}`;
   }
@@ -1341,9 +1347,17 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Order not found");
       return;
     }
-    if (curOrder.game_slug === "sky-via-gift" && !curOrder.custom_data?.gifter_code) {
+    if (curOrder.game_slug === "sky-via-gift" && !isSharingMember(curOrder) && !curOrder.custom_data?.gifter_code) {
       await showPickGifter(cb, curOrder);
       return;
+    }
+    // Pre-order yang masih kurang bayar: sama dengan panel (order-guards.js).
+    if (["paid", "fulfilling"].includes(curOrder.status)) {
+      const dueWhy = await preorderDueBlock(curOrder);
+      if (dueWhy) {
+        await answerCallback(cb.id, dueWhy.slice(0, 190));
+        return;
+      }
     }
 
     const { data: order } = await supabase
@@ -1585,6 +1599,15 @@ async function handleCallback(cb) {
   }
 
   if (action === "mark_failed") {
+    // Sharing: tidak bisa digagalkan sejak 3 hari sebelum season mulai (sama dengan panel, order-guards.js).
+    {
+      const { data: lockOrder } = await supabase.from("orders").select("*").eq("id", orderId).maybeSingle();
+      const lockWhy = lockOrder && ["paid", "fulfilling"].includes(lockOrder.status) ? await sharingRefundBlock(lockOrder, { telegram: true }) : null;
+      if (lockWhy) {
+        await answerCallback(cb.id, lockWhy.slice(0, 190));
+        return;
+      }
+    }
     // Only paid/fulfilling orders can be failed. A stale button must not
     // turn a done (delivered) or refunded/cancelled order into "failed"
     // — that zeroes its laba and re-opens Retry.
@@ -1620,7 +1643,7 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Order not found");
       return;
     }
-    const startBlock = refundMethodBlock(order);
+    const startBlock = refundMethodBlock(order) || (await sharingRefundBlock(order, { telegram: true }));
     if (startBlock) {
       await answerCallback(cb.id, startBlock.slice(0, 190));
       return;
@@ -1684,7 +1707,8 @@ async function handleCallback(cb) {
       await answerCallback(cb.id, "Sudah di-refund");
       return;
     }
-    const confirmBlock = refundModeBlock(order, mode);
+    // Kartu yang dibuka sebelum H-3 tidak boleh me-refund order Sharing sesudahnya.
+    const confirmBlock = refundModeBlock(order, mode) || (await sharingRefundBlock(order, { telegram: true }));
     if (confirmBlock) {
       await answerCallback(cb.id, confirmBlock.slice(0, 190));
       return;
@@ -1751,8 +1775,9 @@ async function handleCallback(cb) {
 
     // Aturan metode bayar (Wise/legacy ditolak, PayPal manual butuh USD tercatat)
     // dicek dulu supaya admin dapat pesan yang jelas; RPC tetap penjaga terakhir.
-    const { data: doOrder } = await supabase.from("orders").select("payment_method, payment_meta, refunded_at").eq("id", orderId).maybeSingle();
-    const doBlock = doOrder && !doOrder.refunded_at ? refundModeBlock(doOrder, mode) : null;
+    // Kunci refund Sharing dicek ulang di langkah terakhir (kartu lama / tombol basi).
+    const { data: doOrder } = await supabase.from("orders").select("*").eq("id", orderId).maybeSingle();
+    const doBlock = doOrder && !doOrder.refunded_at ? refundModeBlock(doOrder, mode) || (await sharingRefundBlock(doOrder, { telegram: true })) : null;
     if (doBlock) {
       await answerCallback(cb.id, doBlock.slice(0, 190));
       return;
@@ -2218,6 +2243,7 @@ async function handleCommand(msg) {
     if (error) return await send(`❌ Query gagal: ${esc(error.message)}`);
     const rows = (data || []).filter((o) => {
       const cd = o.custom_data || {};
+      if (isSharingMember({ ...o, game_slug: "sky-via-gift" })) return false; // di-add oleh lead, bukan gifter
       if (isAddon) return !!cd.addon_friendship_opened;
       return !o.friend_added_at && !cd.friend_preselected;
     });
