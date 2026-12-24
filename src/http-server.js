@@ -17,6 +17,7 @@
 // ═══════════════════════════════════════════════════════════
 
 import http from "node:http";
+import { readBody } from "./read-body.js";
 import { reviveServiceQueue } from "./revive-service-queue.js";
 import crypto from "node:crypto";
 import { URL } from "node:url";
@@ -62,15 +63,6 @@ function timingSafeEqualStr(a, b) {
   } catch {
     return false;
   }
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
-  });
 }
 
 function respond(res, status, body) {
@@ -573,44 +565,45 @@ async function handleRequest(req, res) {
       return handleMirrorRequest(req, res, { respond });
     }
     if (req.method === "POST" && url.pathname === "/ipaymu/create") {
-      return handleIpaymuCreate(req, res);
+      return await handleIpaymuCreate(req, res);
     }
     if (req.method === "POST" && url.pathname === "/ipaymu/notify") {
-      return handleIpaymuNotify(req, res);
+      return await handleIpaymuNotify(req, res);
     }
     if (req.method === "GET" && url.pathname === "/ipaymu/notify") {
       return respond(res, 200, { ok: true, info: "iPaymu webhook endpoint (POST expected)" });
     }
     if (req.method === "POST" && url.pathname === "/uniplay/inquiry") {
-      return handleUniplayInquiry(req, res);
+      return await handleUniplayInquiry(req, res);
     }
     if (req.method === "GET" && url.pathname.startsWith("/wa/")) {
-      return handleWaInvoice(res, url);
+      return await handleWaInvoice(res, url);
     }
     if (req.method === "POST" && url.pathname === "/admin/action") {
-      return handleAdminAction(req, res, { readBody, respond });
+      return await handleAdminAction(req, res, { readBody, respond });
     }
     if (req.method === "POST" && url.pathname === "/worker/action") {
-      return handleWorkerAction(req, res, { readBody, respond });
+      return await handleWorkerAction(req, res, { readBody, respond });
     }
     // Joki (Sky): panel worker Joki & aksi pembeli (HMAC path sendiri; 503 bila JOKI_ENABLED != true).
     if (req.method === "POST" && url.pathname === "/worker/joki/action") {
-      return handleJokiWorkerAction(req, res, { readBody, respond });
+      return await handleJokiWorkerAction(req, res, { readBody, respond });
     }
     if (req.method === "POST" && url.pathname === "/joki/buyer") {
-      return handleJokiBuyer(req, res, { readBody, respond });
+      return await handleJokiBuyer(req, res, { readBody, respond });
     }
     if (req.method === "POST" && url.pathname === "/gopay/notify") {
-      return handleGopayNotify(req, res);
+      return await handleGopayNotify(req, res);
     }
     if (req.method === "POST" && url.pathname === "/paypal/notify") {
-      return handlePaypalNotify(req, res);
+      return await handlePaypalNotify(req, res);
     }
     if (req.method === "POST" && url.pathname === "/client-error") {
-      return handleClientError(req, res);
+      return await handleClientError(req, res);
     }
     return respond(res, 404, { error: "not found" });
   } catch (err) {
+    if (err?.code === 413) return res.destroyed || res.headersSent ? undefined : respond(res, 413, { error: "body too large" });
     console.error("[http] unhandled:", err);
     return respond(res, 500, { error: "server error" });
   }
