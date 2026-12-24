@@ -86,3 +86,28 @@ test("runOrderAction (dipakai cocokkan mutasi): confirm_paid lewat legacyGuard",
   assert.equal(db.tables.orders[0].status, "expired", "order legacy tidak berubah");
   assert.equal((await runOrderAction("nope", ID, "", actor)).status, 400);
 });
+
+test("ganti gifter mematikan 'sudah berteman' pembeli; friend_reset mengosongkan Friend Added + jadwal", async () => {
+  reset();
+  Object.assign(db.tables.orders[0], { custom_data: { gifter_code: "OLD", friend_preselected: true }, friend_added_at: "2026-12-24T03:00:00Z", scheduled_send_at: "2026-12-24T03:00:00Z" });
+  assert.equal((await ORDER_ACTIONS.change_gifter(ID, "SELRA", actor)).ok, true);
+  let o = db.tables.orders[0];
+  assert.equal(o.custom_data.friend_preselected, false);
+  assert.equal(o.friend_added_at, null);
+  assert.equal(o.scheduled_send_at, null);
+
+  assert.equal((await ORDER_ACTIONS.friend_added(ID, "", actor)).ok, true);
+  assert.ok(db.tables.orders[0].friend_added_at);
+  const r = await ORDER_ACTIONS.friend_reset(ID, "", actor);
+  assert.equal(r.ok, true);
+  o = db.tables.orders[0];
+  assert.equal(o.friend_added_at, null);
+  assert.equal(o.scheduled_send_at, null);
+  assert.equal(o.custom_data.friend_preselected, false);
+  assert.equal(o.custom_data.gifter_code, "SELRA"); // gifter tidak berubah
+  assert.equal((await ORDER_ACTIONS.friend_reset(ID, "", actor)).ok, true); // ulang = aman
+
+  o.status = "done";
+  assert.equal((await ORDER_ACTIONS.friend_reset(ID, "", actor)).ok, false);
+  await _drainSideEffects();
+});
