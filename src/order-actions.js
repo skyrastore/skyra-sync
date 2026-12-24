@@ -531,6 +531,9 @@ async function changeGifter(id, extra, actor, opts = {}) {
     gifter_sisa_usd_at_pick: Number(picked.sisa_usd) || null,
     gifter_changed_from: oldGifter,
     gifter_changed_at: nowIso,
+    // "Sudah berteman" dari pembeli hanya berlaku untuk gifter pilihannya. Gifter baru =
+    // pertemanan baru, jadi tombol Friend Added harus muncul lagi.
+    friend_preselected: false,
   };
   const { data: order } = await guardCustom(
     supabase.from("orders").update({ custom_data: newCustom, friend_added_at: null, scheduled_send_at: null }).eq("id", id).in("status", ["paid", "fulfilling"]),
@@ -583,6 +586,34 @@ async function friendAdded(id, _extra, actor) {
   sideEffect(id, "notifyPaid", () => notifyPaid(order));
   // scheduled_send_at as stored (DB trigger clamps it to the event start).
   return ok("Friend Added", order, { scheduled_send_at: order.scheduled_send_at });
+}
+
+// ── friend_reset (Batal berteman) ──
+// Ternyata belum berteman: kosongkan Friend Added + jadwal 72 jam tanpa ganti gifter.
+// Juga mematikan "sudah berteman" dari pembeli, supaya tombol Friend Added muncul lagi.
+async function friendReset(id, _extra, actor) {
+  const cur = await load(id);
+  if (!cur) return refuse("Order tidak ditemukan", 404);
+  if (cur.game_slug !== "sky-via-gift") return refuse("Bukan order Sky Gift");
+  if (!["paid", "fulfilling"].includes(cur.status)) return refuse(`Status ${cur.status}, Batal berteman hanya untuk order dibayar`);
+  const pre = cur.custom_data?.friend_preselected === true;
+  if (!cur.friend_added_at && !cur.scheduled_send_at && !pre) return ok("Memang belum berteman", cur);
+  const newCustom = { ...(cur.custom_data || {}), friend_preselected: false, friend_reset_at: new Date().toISOString() };
+  const { data: order } = await guardCustom(
+    supabase.from("orders").update({ custom_data: newCustom, friend_added_at: null, scheduled_send_at: null }).eq("id", id).in("status", ["paid", "fulfilling"]),
+    cur,
+  )
+    .select()
+    .maybeSingle();
+  if (!order) {
+    const fresh = (await load(id)) || cur;
+    if (!["paid", "fulfilling"].includes(fresh.status)) return refuse(`Gagal (status: ${fresh.status})`);
+    return refuse(STALE_MSG, 409);
+  }
+  await audit(actor, "friend_reset", id, snap(cur), snap(order));
+  sideEffect(id, "pushOrderToSheet", () => pushOrderToSheet(order));
+  sideEffect(id, "notifyPaid", () => notifyPaid(order));
+  return ok("Batal berteman. Tekan Friend Added lagi kalau sudah berteman.", order);
 }
 
 // ── addon_joki (explicit on/off, not a blind toggle) ──
@@ -723,6 +754,7 @@ export const ORDER_ACTIONS = {
   assign_gifter: assignGifter,
   change_gifter: changeGifter,
   friend_added: friendAdded,
+  friend_reset: friendReset,
   addon_joki: addonJoki,
   refund_preview: refundPreview,
   refund_do: refundDo,

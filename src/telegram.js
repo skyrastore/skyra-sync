@@ -313,7 +313,7 @@ export function fmtOrder(o) {
   const INTERNAL_KEYS = new Set([
     "gifter_rate_idr_at_pick", "gifter_sisa_usd_at_pick", "gifter_usd_needed",
     "friend_preselected", "addon_friendship_price_idr", "addon_friendship_opened",
-    "gifter_changed_from", "gifter_changed_at", "gifter_fetch_failed",
+    "gifter_changed_from", "gifter_changed_at", "friend_reset_at", "gifter_fetch_failed",
     "needs_admin_pick", "boost_breakdown", "boost_current", "boost_target",
     "boost_method", "boost_ui_method", "gifter_code", "preselected_gifter_name",
   ]);
@@ -1506,6 +1506,7 @@ async function handleCallback(cb) {
       gifter_sisa_usd_at_pick: Number(picked.sisa_usd) || null,
       gifter_changed_from: oldGifter,
       gifter_changed_at: nowIso,
+      friend_preselected: false,
     };
 
     // Guard on status so a race with mark_done / mark_failed can't flip
