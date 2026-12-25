@@ -22,6 +22,7 @@ import cron from "node-cron";
 import { callScript } from "./manual-order.js";
 import { callWithLockRetry } from "./apps-script-lock-retry.js";
 import { recordAlert } from "./admin-alerts.js";
+import { checkMissing } from "./adstore-missing.js";
 
 export const ADSTORE_SOURCES = [
   { slug: "roblox-username", sheet: "ROBLOX USN", label: "Robux USN", mode: "per100" },
@@ -212,6 +213,10 @@ export async function checkSource(src, deps = {}) {
     await alertOnce(src, "coverage", `Cek harga adstore: ${src.label}\nBanyak paket di sheet tidak ditemukan di adstore (${data.matched}/${data.rows}). Mungkin nama paket berubah — cek manual https://adstore.id/games/${src.slug}`, deps);
   }
   await reportNewItems(src, data, deps);
+  // deps.callScript hanya diisi oleh tes
+  if (read.prices && !deps.callScript) {
+    await checkMissing(src, Object.keys(read.prices)).catch((e) => console.error("[adstore] cek item hilang:", e.message));
+  }
   if (changed.length) console.log(`💲 adstore ${src.label}: ${changed.length} harga berubah → ${changed.map((c) => `${c.paket} ${c.old}→${c.new}`).join(", ")}`);
   return { slug: src.slug, ok: true, changed: changed.length, held: held.length };
 }
